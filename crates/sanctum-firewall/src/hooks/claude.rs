@@ -405,6 +405,31 @@ const CREDENTIAL_FILE_PATTERNS: &[&str] = &[
     "application-default-credentials.json",
 ];
 
+/// Filename suffixes that mark a dotfile as a non-sensitive template:
+/// `.env.example` ships placeholder values, not secrets. The suffix must
+/// terminate the filename token for the exemption to apply, so `.env.local`
+/// and `.env.example.bak` still match as credential files. Mirrors the
+/// implicit exemption `pre_read` already grants via exact-suffix matching.
+const TEMPLATE_FILE_SUFFIXES: &[&str] = &[".example", ".sample", ".template", ".dist"];
+
+/// Check whether the command text immediately after a matched credential
+/// pattern (e.g. `.env`) continues into a template filename.
+///
+/// The filename token continues while characters are alphanumeric, `.`,
+/// `_`, or `-`; the file is a template when that token ends with one of
+/// `TEMPLATE_FILE_SUFFIXES` (`.env.example`, `.env.local.example`, ...).
+fn is_template_remainder(rest: &str) -> bool {
+    let token_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        .count();
+    let token = &rest[..token_len];
+    !token.is_empty()
+        && TEMPLATE_FILE_SUFFIXES
+            .iter()
+            .any(|suffix| token.ends_with(suffix))
+}
+
 /// Patterns from `CREDENTIAL_FILE_PATTERNS` that need exact-filename matching
 /// rather than substring matching. These short names (`.env`, `.netrc`, etc.)
 /// must not match `.envrc`, `.environment`, `.netrc_backup`, etc.
@@ -469,7 +494,10 @@ fn matches_credential_pattern(command: &str, pattern: &str) -> bool {
                     || prev == b'@'
                     || prev == b':'
             };
-            if after_ok && before_ok {
+            // A template file (`.env.example`) is not a credential; keep
+            // scanning in case a real credential file appears later in the
+            // same command.
+            if after_ok && before_ok && !is_template_remainder(&command[after..]) {
                 return true;
             }
             start = abs_pos + 1;
@@ -652,7 +680,13 @@ fn matches_d7_path(command: &str, pattern: &str) -> bool {
             return true;
         }
         let next = command.as_bytes()[after];
-        if !next.is_ascii_alphanumeric() && next != b'_' && next != b'-' {
+        // Template files (`/project/.env.example`) are placeholders, not
+        // credentials - skip them but keep scanning the rest of the command.
+        if !next.is_ascii_alphanumeric()
+            && next != b'_'
+            && next != b'-'
+            && !is_template_remainder(&command[after..])
+        {
             return true;
         }
         start = abs_pos + 1;
@@ -5236,6 +5270,50 @@ mod tests {
         assert_eq!(output.decision, HookDecision::Block);
     }
 
+    // ---- template files (.env.example etc.) are not credentials ----
+
+    #[test]
+    fn pre_bash_allows_cat_env_example() {
+        let output = pre_bash(&bash_input("cat .env.example"));
+        assert_eq!(output.decision, HookDecision::Allow);
+    }
+
+    #[test]
+    fn pre_bash_allows_grep_env_example_absolute_path() {
+        let output = pre_bash(&bash_input(
+            "grep -n BACKEND /home/user/project/.env.example",
+        ));
+        assert_eq!(output.decision, HookDecision::Allow);
+    }
+
+    #[test]
+    fn pre_bash_allows_env_template_variants() {
+        for file in [".env.sample", ".env.template", ".env.dist", ".env.local.example"] {
+            let output = pre_bash(&bash_input(&format!("cat {file}")));
+            assert_eq!(
+                output.decision,
+                HookDecision::Allow,
+                "template file {file} should be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_bash_still_blocks_env_next_to_template() {
+        // The template exemption must not mask a real credential file that
+        // appears elsewhere in the same command.
+        let output = pre_bash(&bash_input("cat .env.example .env"));
+        assert_eq!(output.decision, HookDecision::Block);
+    }
+
+    #[test]
+    fn pre_bash_blocks_template_named_backup() {
+        // `.env.example.bak` does not end in a template suffix - treat as
+        // a credential backup, not a template.
+        let output = pre_bash(&bash_input("cat .env.example.bak"));
+        assert_eq!(output.decision, HookDecision::Block);
+    }
+
     // ---- pre_write blocks systemd user service path ----
 
     #[test]
@@ -5754,6 +5832,32 @@ mod tests {
         let pip_pkgs = extract_all_packages("pip install requests flask django");
         assert_eq!(pip_pkgs.len(), 3);
         assert!(pip_pkgs.iter().all(|(_, r)| *r == Registry::PyPI));
+    }
+
+    #[test]
+    fn pip_requirements_file_short_flag_is_not_a_package() {
+        // `-r requirements.txt` installs from a file; the filename must not
+        // be treated as a package name (it would fail the PyPI existence
+        // check and block a completely legitimate install).
+        assert!(extract_all_packages("pip install -r requirements.txt").is_empty());
+        assert!(extract_all_packages("pip install --requirement requirements.txt").is_empty());
+        assert!(extract_all_packages("pip3 install -c constraints.txt -r reqs.txt").is_empty());
+    }
+
+    #[test]
+    fn pip_short_value_flags_do_not_swallow_real_packages() {
+        let pkgs = extract_all_packages("pip install -r reqs.txt requests");
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].0, "requests");
+    }
+
+    #[test]
+    fn npm_force_flag_still_checks_package() {
+        // npm's `-f` is the boolean --force: its successor is a real package
+        // and must still be checked (the pip-only short flags must not apply).
+        let pkgs = extract_all_packages("npm install -f left-pad");
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].0, "left-pad");
     }
 
     #[test]

@@ -659,7 +659,14 @@ fn parse_package_args(args: &str, registry: &Registry) -> Vec<(String, Registry)
                 "--only-binary",
                 "--no-binary",
             ];
-            if value_flags.contains(&token) {
+            // pip's short value flags (`-r reqs.txt`, `-c constraints.txt`,
+            // `-i index-url`, `-f find-links`, `-t target`). These must NOT
+            // apply to npm, where `-f` is the boolean `--force` and skipping
+            // its successor would leave a real package unchecked.
+            let pypi_value_flags: &[&str] = &["-r", "-c", "-i", "-f", "-t"];
+            if value_flags.contains(&token)
+                || (*registry == Registry::PyPI && pypi_value_flags.contains(&token))
+            {
                 skip_next = true;
             }
             continue;

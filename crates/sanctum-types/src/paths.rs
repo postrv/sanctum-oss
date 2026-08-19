@@ -7,6 +7,13 @@ use std::path::PathBuf;
 
 use crate::ipc_transport::IpcEndpoint;
 
+/// Name of the dot directory that holds a Sanctum config, both in a project
+/// (`<repo>/.sanctum/`) and in the user's home (`~/.sanctum/`).
+pub const DOT_CONFIG_DIR_NAME: &str = ".sanctum";
+
+/// Name of the config file inside a config directory.
+pub const CONFIG_FILE_NAME: &str = "config.toml";
+
 /// Well-known paths for credential files and Sanctum data.
 #[derive(Debug, Clone)]
 pub struct WellKnownPaths {
@@ -65,6 +72,27 @@ impl WellKnownPaths {
             pid_file,
             socket_path,
         })
+    }
+
+    /// Path of the user's global config file.
+    ///
+    /// `~/.sanctum/config.toml` wins when it exists, and the platform config
+    /// directory is used otherwise. Both locations are in the wild: `sanctum
+    /// status`, `sanctum doctor`, and every published example point at the dot
+    /// directory, while the platform directory is what [`Self::detect`]
+    /// computes. Resolving that split in one place is what stops a user's
+    /// global config from being written in one location and read from another —
+    /// a silent failure in which every MCP allowlist entry the user wrote is
+    /// simply never seen, and every tool it named is denied.
+    #[must_use]
+    pub fn global_config_path(&self) -> PathBuf {
+        if let Some(dot_config) = home_dir().map(|home| home.join(DOT_CONFIG_DIR_NAME)) {
+            let candidate = dot_config.join(CONFIG_FILE_NAME);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        self.config_dir.join(CONFIG_FILE_NAME)
     }
 
     /// Return the platform IPC endpoint.
@@ -271,6 +299,26 @@ mod tests {
             msg.contains("HOME environment variable not set"),
             "unexpected error message: {msg}"
         );
+    }
+
+    #[test]
+    fn global_config_path_prefers_the_dot_directory_when_present() {
+        let paths = WellKnownPaths::default();
+        let resolved = paths.global_config_path();
+        assert!(resolved.ends_with(CONFIG_FILE_NAME));
+
+        let dot_config = home_dir()
+            .expect("HOME should be set in test")
+            .join(DOT_CONFIG_DIR_NAME)
+            .join(CONFIG_FILE_NAME);
+        if dot_config.exists() {
+            assert_eq!(
+                resolved, dot_config,
+                "an existing ~/.sanctum/config.toml must be the one that is read"
+            );
+        } else {
+            assert_eq!(resolved, paths.config_dir.join(CONFIG_FILE_NAME));
+        }
     }
 
     #[test]

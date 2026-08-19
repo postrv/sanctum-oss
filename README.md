@@ -95,12 +95,12 @@ Detects outbound connections on unusual ports, to blocklisted destinations, or f
 
 Tracks cumulative bytes sent per destination host within a sliding time window. Configurable thresholds trigger warnings (default 5MB) or blocks (default 20MB) with desktop notifications and audit logging. Alert suppression prevents notification floods, and a 10K host cap bounds memory usage.
 
-## Claude Code integration
+## Agent integration
 
-Sanctum provides pre- and post-tool hooks for [Claude Code](https://claude.ai/code):
+Sanctum provides pre- and post-tool hooks for [Claude Code](https://claude.ai/code), [Grok CLI](https://github.com/xai-org), and [Cursor](https://cursor.com):
 
 ```bash
-sanctum hooks install claude
+sanctum hooks install all        # or: claude | grok | cursor
 ```
 
 This installs five hook handlers:
@@ -113,7 +113,17 @@ This installs five hook handlers:
 | `pre-mcp` | Enforces MCP tool policies, audits all invocations |
 | `post-bash` | Scans command output for leaked credentials, cargo build.rs warnings, extracts API spend |
 
-A malicious repo config cannot disable these protections -- Sanctum enforces a security floor that project-local configs cannot lower.
+Each agent gets the registration it reads, in the dialect it speaks:
+
+| Agent | Hook file | Events | How a block is reported |
+|-------|-----------|--------|-------------------------|
+| Claude Code | `~/.claude/settings.json` | `PreToolUse`, `PostToolUse` | exit code 2 + stderr |
+| Grok CLI | `~/.grok/hooks/sanctum.json` | `PreToolUse`, `PostToolUse` | `{"decision":"deny","reason":…}` + exit code 2 |
+| Cursor | `~/.cursor/hooks.json` | `beforeShellExecution`, `afterShellExecution`, `beforeReadFile`, `beforeMCPExecution`, `preToolUse` | `{"permission":"deny", …}` + exit code 2 |
+
+Tool names differ between agents and are matched across spellings: an MCP rule written for `mcp__narsil__find_symbols` also governs `narsil__find_symbols` (Grok, Cursor) and `narsil.find_symbols`. `sanctum doctor` reports which agents are covered.
+
+A malicious repo config cannot disable these protections -- Sanctum enforces a security floor that project-local configs cannot lower. A project's `.sanctum/config.toml` is merged onto the user's global config and may only tighten it: keys it does not mention keep the global value, keys it does mention take the stricter value, and MCP rules from both files apply.
 
 ## Usage
 
@@ -137,9 +147,9 @@ sanctum budget set           # Set session/daily limits
 sanctum budget extend        # Extend session budget
 sanctum budget reset         # Reset counters
 
-sanctum hook <action>        # Hook handler (called by Claude Code, not you)
-sanctum hooks install claude # Install Claude Code hooks
-sanctum hooks remove claude  # Remove Claude Code hooks
+sanctum hook <action>        # Hook handler (called by your agent, not you)
+sanctum hooks install all    # Install hooks for claude, grok, and cursor
+sanctum hooks remove all     # Remove them again (or name one agent)
 
 sanctum daemon start|stop|restart
 
@@ -251,8 +261,8 @@ The installer verifies SHA-256 checksums (mandatory) and Sigstore signatures (if
 # Add to your ~/.zshrc (or ~/.bashrc, ~/.config/fish/config.fish):
 eval "$(sanctum init --shell zsh)"
 
-# Install Claude Code hooks:
-sanctum hooks install claude
+# Install agent hooks (Claude Code, Grok CLI, Cursor):
+sanctum hooks install all
 ```
 
 See the [Getting Started guide](docs/GETTING_STARTED.md) for a complete walkthrough.

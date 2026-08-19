@@ -73,13 +73,15 @@ eval "$(sanctum init --shell bash)"
 sanctum init --shell fish | source
 ```
 
-## Step 4: Install Claude Code hooks
+## Step 4: Install agent hooks
 
 ```bash
-sanctum hooks install claude
+sanctum hooks install all      # or: claude | grok | cursor
 ```
 
-This configures Claude Code to route tool calls through Sanctum's AI firewall. The hooks intercept:
+This configures Claude Code (`~/.claude/settings.json`), Grok CLI
+(`~/.grok/hooks/sanctum.json`), and Cursor (`~/.cursor/hooks.json`) to route
+tool calls through Sanctum's AI firewall. The hooks intercept:
 - **pre-bash**: blocks credential exfiltration via shell commands
 - **pre-write**: blocks credentials from being written to files
 - **pre-read**: blocks reading of sensitive files (SSH keys, `.env`, etc.)
@@ -140,11 +142,11 @@ sudo cp target/release/sanctum target/release/sanctum-daemon /usr/local/bin/
 ```
 
 **Hook not firing**
-Verify hooks are installed:
+Verify hooks are installed for every agent you use:
 ```bash
-cat ~/.claude/settings.json | grep sanctum
+sanctum doctor        # reports Claude, Grok, and Cursor hook status
 ```
-If missing, reinstall: `sanctum hooks install claude`
+If any is missing, reinstall: `sanctum hooks install all`
 
 **Config issues**
 Validate your configuration:

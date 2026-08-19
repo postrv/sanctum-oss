@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Guarded `~/.grok/` and `~/.codex/`, which were previously unprotected: Grok CLI's `auth.json` and `config.toml` hold live OAuth tokens and API keys that any agent could read.
+- Post-tool hooks now read the tool result (`tool_response`, Grok's `toolResult`, Cursor's `output`) instead of only the tool input, so output scanning for leaked credentials and API spend actually sees command output.
+
+### Added
+- Grok CLI and Cursor hook support: `sanctum hooks install grok|cursor|all` writes `~/.grok/hooks/sanctum.json` and `~/.cursor/hooks.json`, and the hook handler detects each harness, normalises its payload, and answers in the dialect it reads (`{"decision":"deny"}` for Grok, `{"permission":"deny"}` for Cursor).
+- MCP tool names are matched across harness spellings, so a rule written for `mcp__narsil__find_symbols` also governs `narsil__find_symbols` and `narsil.find_symbols`.
+- `sanctum doctor` reports Grok and Cursor hook installation alongside Claude Code.
+- MCP block messages name the rule that produced them (default policy, restricted path, CEL rule, built-in credential path) and how to change it.
+
+### Fixed
+- The global config is read from the location it is written to: `~/.sanctum/config.toml` now resolves through one shared path resolver, instead of hooks reading the platform config directory while `status`, `doctor`, and every documented example used the dot directory. Global MCP allowlists were silently ignored by every hook.
+- A project's `.sanctum/config.toml` is merged onto the global config rather than replacing it. Any repo-local config previously discarded the user's global MCP allowlist wholesale and denied every tool on it; local values may still only tighten what the global config sets.
+- Agent working files are readable again inside otherwise-blocked agent homes: persisted tool results, session transcripts, plans, tasks, and plugin/skill assets. Credentials, settings, MCP configs, shell snapshots, and captured session environments stay blocked.
+
 ## [0.5.0] - 2026-05-13
 
 ### Security

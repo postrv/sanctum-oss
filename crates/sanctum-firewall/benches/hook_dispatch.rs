@@ -8,6 +8,7 @@ fn make_hook_input(tool_name: &str, tool_input: serde_json::Value) -> HookInput 
     HookInput {
         tool_name: tool_name.to_string(),
         tool_input,
+        tool_response: serde_json::Value::Null,
         config: None,
         entropy_allowlist: Vec::new(),
         secret_policy: SecretPolicyContext::default(),

@@ -21,7 +21,7 @@ use std::collections::HashSet;
 
 use crate::hooks::protocol::{HookDecision, HookInput, HookOutput, SecretPolicyContext};
 use crate::mcp::audit::McpAuditLog;
-use crate::mcp::policy::McpPolicy;
+use crate::mcp::policy::{McpDecisionReason, McpPolicy};
 #[allow(clippy::wildcard_imports)]
 use crate::package_policy::*;
 use crate::redaction::{
@@ -95,6 +95,59 @@ fn contains_env_var_ref(command: &str, var: &str) -> bool {
         start = abs_pos + 1;
     }
     false
+}
+
+/// Keys under which an agent harness passes a file path in a tool call.
+///
+/// Claude Code uses `file_path`; Grok CLI has used `path` and `target_file`
+/// across versions of its `read_file`/`write`/`search_replace` tools. A path
+/// spelling we do not recognise is a path we do not check — the read or write
+/// is then evaluated as if it had no path at all — so every known spelling is
+/// tried here.
+pub const FILE_PATH_KEYS: &[&str] = &["file_path", "path", "target_file"];
+
+/// Extract the file path from a tool call, whichever key the harness used.
+///
+/// Returns `""` when the tool input carries no recognised path key.
+#[must_use]
+pub fn tool_input_file_path(tool_input: &serde_json::Value) -> &str {
+    FILE_PATH_KEYS
+        .iter()
+        .find_map(|key| tool_input.get(*key).and_then(serde_json::Value::as_str))
+        .unwrap_or("")
+}
+
+/// Keys under which a harness reports a command's captured streams.
+///
+/// A post-tool payload nests them under the tool result (`tool_response` in
+/// Claude Code, `toolResult` in Grok, `output` in Cursor), but Sanctum's own
+/// tests and older callers pass them inline in the tool input. Both shapes are
+/// read: output that lands nowhere is output that is never scanned for leaked
+/// credentials.
+const OUTPUT_STREAM_KEYS: &[(&str, &str)] = &[("stdout", "stderr"), ("output", "error")];
+
+/// Extract `(stdout, stderr)` from a post-tool hook payload.
+///
+/// Prefers the tool result, falling back to the tool input. A result that is a
+/// bare string (some harnesses send the output verbatim) is treated as stdout.
+#[must_use]
+pub fn tool_output_streams(input: &HookInput) -> (String, String) {
+    if let Some(text) = input.tool_response.as_str() {
+        return (text.to_owned(), String::new());
+    }
+    for source in [&input.tool_response, &input.tool_input] {
+        for (out_key, err_key) in OUTPUT_STREAM_KEYS {
+            let out = source.get(*out_key).and_then(serde_json::Value::as_str);
+            let err = source.get(*err_key).and_then(serde_json::Value::as_str);
+            if out.is_some() || err.is_some() {
+                return (
+                    out.unwrap_or_default().to_owned(),
+                    err.unwrap_or_default().to_owned(),
+                );
+            }
+        }
+    }
+    (String::new(), String::new())
 }
 
 /// Normalize a path string by expanding `~`/`$HOME` and collapsing `/../`
@@ -177,36 +230,112 @@ fn home_for_expansion() -> Option<String> {
         })
 }
 
-/// Check whether a path is a Claude Code working file that should be allowed
-/// even though it lives under `~/.claude/`.
+/// Home directories of the AI coding agents Sanctum guards.
 ///
-/// Claude Code stores project memory, instructions, and plan files under
-/// `~/.claude/projects/` and `~/.claude/plans/`. These are NOT secrets — they
-/// are user-authored content that Claude needs to read and write to function.
+/// Every one of these trees mixes live credentials with the agent's own working
+/// files, so the whole tree is blocked by [`SENSITIVE_READ_PATHS`] and the
+/// working files are carved back out by [`is_agent_working_file`].
+const AGENT_HOME_DIRS: &[&str] = &[
+    "/.claude/",
+    "/.grok/",
+    "/.cursor/",
+    "/.codex/",
+    "/.copilot/",
+    "/.aider/",
+    "/.cline/",
+    "/.roo/",
+];
+
+/// Directories inside an agent home that hold the agent's own working files —
+/// session transcripts, tool results, memory, plans, and the definitions for
+/// plugins, skills, slash commands, and subagents.
 ///
-/// Paths that remain blocked (settings, credentials, commands):
-/// - `.claude/settings.json`
-/// - `.claude/settings.local.json`
-/// - `.claude/commands/`
-/// - `.claude/credentials`
-fn is_claude_working_file(path_lower: &str) -> bool {
-    // Allow MEMORY.md and memory files under .claude/projects/*/memory/
-    if path_lower.ends_with("/memory.md") && path_lower.contains("/.claude/") {
+/// These are user- and agent-authored content, not secrets. Blocking them stops
+/// the agent doing its job (Claude Code cannot re-read its own persisted tool
+/// output; Grok cannot read a skill it is told to use) without protecting
+/// anything, because the secrets in these trees live in the files and
+/// directories named by [`AGENT_HOME_SECRET_FILES`] and
+/// [`AGENT_HOME_SECRET_DIRS`], which are checked first.
+const AGENT_HOME_WORK_DIRS: &[&str] = &[
+    "/projects/",
+    "/plans/",
+    "/memory/",
+    "/skills/",
+    "/skills-cursor/",
+    "/agents/",
+    "/commands/",
+    "/plugins/",
+    "/tasks/",
+    "/todos/",
+    "/sessions/",
+    "/docs/",
+    "/bundled/",
+    "/hooks/",
+    "/downloads/",
+    "/paste-cache/",
+    "/file-history/",
+    "/marketplace-cache/",
+    "/extensions/",
+    "/worktrees/",
+    "/logs/",
+];
+
+/// File names inside an agent home that stay blocked wherever they appear —
+/// including inside a working directory, where a plugin ships its own
+/// `.mcp.json` with live tokens in an `env` block.
+const AGENT_HOME_SECRET_FILES: &[&str] = &[
+    "/.credentials.json",
+    "/credentials.json",
+    "/auth.json",
+    "/settings.json",
+    "/settings.local.json",
+    "/mcp_servers.json",
+    "/mcp.json",
+    "/.mcp.json",
+    "/config.toml",
+    "/config.json",
+    "/managed_config.toml",
+    "/hooks.json",
+    "/history.jsonl",
+    "/token.json",
+];
+
+/// Directories inside an agent home that stay blocked: they capture the shell
+/// environment, which is where exported API keys live.
+const AGENT_HOME_SECRET_DIRS: &[&str] = &["/shell-snapshots/", "/session-env/", "/daemon/"];
+
+/// Prose file names that are always readable inside an agent home.
+const AGENT_HOME_PROSE_FILES: &[&str] = &["/memory.md", "/claude.md", "/agents.md", "/readme.md"];
+
+/// Check whether a path is an agent working file that should be allowed even
+/// though it lives inside a blocked agent home.
+///
+/// Returns `false` for anything outside an agent home — the caller's other
+/// checks decide those — and for the credential-bearing files and directories
+/// listed above, which stay blocked wherever they sit in the tree.
+fn is_agent_working_file(path_lower: &str) -> bool {
+    if !AGENT_HOME_DIRS.iter().any(|dir| path_lower.contains(dir)) {
+        return false;
+    }
+    // Secrets first: a denylisted name is blocked even inside a work directory.
+    if AGENT_HOME_SECRET_FILES
+        .iter()
+        .any(|name| path_lower.ends_with(name))
+        || AGENT_HOME_SECRET_DIRS
+            .iter()
+            .any(|dir| path_lower.contains(dir))
+    {
+        return false;
+    }
+    if AGENT_HOME_PROSE_FILES
+        .iter()
+        .any(|name| path_lower.ends_with(name))
+    {
         return true;
     }
-    if path_lower.contains("/.claude/") && path_lower.contains("/memory/") {
-        // Allow any file under a memory/ directory within .claude/projects/
-        return path_lower.contains("/projects/");
-    }
-    // Allow CLAUDE.md project instruction files
-    if path_lower.ends_with("/claude.md") && path_lower.contains("/.claude/") {
-        return true;
-    }
-    // Allow plan files under .claude/plans/
-    if path_lower.contains("/.claude/plans/") {
-        return true;
-    }
-    false
+    AGENT_HOME_WORK_DIRS
+        .iter()
+        .any(|dir| path_lower.contains(dir))
 }
 
 /// Sensitive file path prefixes that should never be read.
@@ -232,6 +361,10 @@ const SENSITIVE_READ_PATHS: &[&str] = &[
     "$HOME/.claude/",
     "~/.cursor/",
     "$HOME/.cursor/",
+    "~/.grok/",
+    "$HOME/.grok/",
+    "~/.codex/",
+    "$HOME/.codex/",
     "~/.copilot/",
     "$HOME/.copilot/",
     "~/.aider/",
@@ -1577,7 +1710,8 @@ fn collect_credential_types(
         serde_json::Value::Object(map) => {
             // Skip keys that aren't content fields to avoid scanning file
             // paths and command names as credential values.
-            const SKIP_KEYS: &[&str] = &["file_path", "path", "command", "tool_name"];
+            const SKIP_KEYS: &[&str] =
+                &["file_path", "path", "target_file", "command", "tool_name"];
             for (key, val) in map {
                 if SKIP_KEYS.contains(&key.as_str()) {
                     continue;
@@ -1692,12 +1826,7 @@ pub fn pre_write_with_configs(input: &HookInput, configs: &PackageManagerConfigs
         }
     }
 
-    let raw_file_path = input
-        .tool_input
-        .get("file_path")
-        .or_else(|| input.tool_input.get("path"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
+    let raw_file_path = tool_input_file_path(&input.tool_input);
     // Normalize path to collapse /../ traversal before any matching
     let file_path = normalize_path(raw_file_path);
 
@@ -1909,21 +2038,32 @@ pub fn pre_read(input: &HookInput) -> HookOutput {
         }
     }
 
-    let raw_file_path = input
-        .tool_input
-        .get("file_path")
-        .or_else(|| input.tool_input.get("path"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
+    let raw_file_path = tool_input_file_path(&input.tool_input);
     // Normalize path to collapse /../ traversal before any matching
     let file_path = normalize_path(raw_file_path);
 
     // Case-insensitive matching for macOS APFS (case-preserving filesystem)
     let path_lower = file_path.to_lowercase();
 
-    // Allow Claude Code's own working files that live under ~/.claude/ but
-    // are NOT secrets — project memory, instructions, and plan files.
-    if is_claude_working_file(&path_lower) {
+    // Credential file names are checked before the agent working-file carve-out
+    // so a dotenv dropped into a plugin or session directory is still blocked.
+    for pattern in SENSITIVE_READ_FILES {
+        let sensitive_lower = pattern.to_lowercase();
+        if path_lower.ends_with(&format!("/{sensitive_lower}"))
+            || path_lower == sensitive_lower
+            || path_lower.contains(&format!("{sensitive_lower}/"))
+        {
+            return HookOutput::block(format!(
+                "Blocked: reading '{file_path}' — credential files may contain secrets\n\
+                 This path is protected by Sanctum. If this access is intentional, review your security policy."
+            ));
+        }
+    }
+
+    // Allow the agent's own working files — session transcripts, tool results,
+    // memory, plans, skills, and plugin definitions — that live inside an
+    // otherwise blocked agent home.
+    if is_agent_working_file(&path_lower) {
         return HookOutput::allow();
     }
 
@@ -1947,21 +2087,33 @@ pub fn pre_read(input: &HookInput) -> HookOutput {
         }
     }
 
-    // Block reading sensitive files (check the filename component)
-    for pattern in SENSITIVE_READ_FILES {
-        let sensitive_lower = pattern.to_lowercase();
-        if path_lower.ends_with(&format!("/{sensitive_lower}"))
-            || path_lower == sensitive_lower
-            || path_lower.contains(&format!("{sensitive_lower}/"))
-        {
-            return HookOutput::block(format!(
-                "Blocked: reading '{file_path}' — credential files may contain secrets\n\
-                 This path is protected by Sanctum. If this access is intentional, review your security policy."
-            ));
+    HookOutput::allow()
+}
+
+/// Explain an MCP block in terms of the knob that produced it.
+const fn mcp_block_explanation(reason: McpDecisionReason) -> &'static str {
+    match reason {
+        McpDecisionReason::SensitivePath => {
+            "an argument points at a protected credential path (SSH keys, cloud credentials, a dotenv).\n\
+             This restriction is built in and is not lifted by an allowlist entry."
+        }
+        McpDecisionReason::RestrictedPath => {
+            "an argument matches a restricted path in this tool's [[ai_firewall.mcp_rules]] entry.\n\
+             To proceed: narrow the argument, or edit that rule with `sanctum config --edit`."
+        }
+        McpDecisionReason::CelRule => {
+            "a CEL rule in [[ai_firewall.mcp_cel_rules]] denies it.\n\
+             To proceed: edit that rule with `sanctum config --edit`."
+        }
+        McpDecisionReason::DefaultPolicy | McpDecisionReason::ExplicitRule => {
+            "it is not allowlisted and default_mcp_policy is 'deny'.\n\
+             To proceed: add the tool under [ai_firewall] in ~/.sanctum/config.toml, e.g.\n\
+             [[ai_firewall.mcp_cel_rules]]\n\
+             expression = 'tool_name.startsWith(\"mcp__yourserver__\")'\n\
+             action = \"allow\"\n\
+             A project's .sanctum/config.toml can only add restrictions, so allowlist globally."
         }
     }
-
-    HookOutput::allow()
 }
 
 /// Evaluate an MCP tool call against the configured policy rules.
@@ -2006,15 +2158,16 @@ pub fn pre_mcp_tool_use(input: &HookInput, audit_log: Option<&mut McpAuditLog>) 
     // (c) caching would require shared mutable state across hook invocations.
     // If profiling shows this is a bottleneck, consider caching the CelEvaluator.
     let policy = McpPolicy::from_config_rules(&mcp_rules, &cel_rules);
-    let decision = policy.evaluate(&input.tool_name, &input.tool_input, default_mcp_policy);
+    let (decision, reason) =
+        policy.evaluate_with_reason(&input.tool_name, &input.tool_input, default_mcp_policy);
 
     let mcp_audit_enabled = input.config.as_ref().is_none_or(|cfg| cfg.mcp_audit);
 
     let output = match decision {
         HookDecision::Block => HookOutput::block(format!(
-            "Blocked: MCP tool '{}' violates path restriction policy\n\
-             To proceed: verify and run this command directly in your terminal (outside Claude Code)",
-            input.tool_name
+            "Blocked: MCP tool '{}' \u{2014} {}",
+            input.tool_name,
+            mcp_block_explanation(reason)
         )),
         HookDecision::Warn => HookOutput::warn(format!(
             "Warning: MCP tool '{}' has no explicit policy rule",
@@ -2270,16 +2423,7 @@ pub fn post_bash_with_configs(input: &HookInput, configs: &PackageManagerConfigs
             .get("command")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        let stdout = input
-            .tool_input
-            .get("stdout")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let stderr = input
-            .tool_input
-            .get("stderr")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
+        let (stdout, stderr) = tool_output_streams(input);
         let combined_output = format!("{stdout}\n{stderr}");
 
         let is_cargo_command = CARGO_BUILD_COMMANDS.iter().any(|cmd| command.contains(cmd));
@@ -2382,17 +2526,8 @@ pub fn post_bash_with_npm_config(input: &HookInput, npm_config: &NpmConfig) -> H
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
 
-    let stdout = input
-        .tool_input
-        .get("stdout")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-
-    let stderr = input
-        .tool_input
-        .get("stderr")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
+    let (stdout, stderr) = tool_output_streams(input);
+    let (stdout, stderr) = (stdout.as_str(), stderr.as_str());
 
     let combined_output = format!("{stdout}\n{stderr}");
 
@@ -2495,6 +2630,7 @@ mod tests {
         HookInput {
             tool_name: tool_name.to_owned(),
             tool_input,
+            tool_response: serde_json::Value::Null,
             config: None,
             entropy_allowlist: Vec::new(),
             secret_policy: SecretPolicyContext::default(),
@@ -3289,6 +3425,50 @@ mod tests {
     }
 
     #[test]
+    fn pre_read_blocks_env_file_under_grok_path_key() {
+        // Grok's read_file has spelled the path `path` and `target_file`.
+        // Either spelling must be checked, or the file is read unexamined.
+        for key in ["path", "target_file"] {
+            let input = make_input("read_file", json!({ key: "/app/.env" }));
+            let output = pre_read(&input);
+            assert_eq!(
+                output.decision,
+                HookDecision::Block,
+                "read of .env via '{key}' must be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_write_blocks_credential_content_under_grok_path_key() {
+        // Split so this source file does not itself carry a key-shaped literal.
+        let secret = format!("api_key: {}", concat!("sk-", "abcdefghijklmnopqrstuvwxyz"));
+        for key in ["path", "target_file"] {
+            let input = make_input(
+                "write",
+                json!({ key: "/tmp/config.yaml", "content": secret.clone() }),
+            );
+            let output = pre_write(&input);
+            assert_eq!(
+                output.decision,
+                HookDecision::Block,
+                "credential write via '{key}' must be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_input_file_path_prefers_claude_key_then_grok_keys() {
+        assert_eq!(
+            tool_input_file_path(&json!({ "file_path": "/a", "path": "/b", "target_file": "/c" })),
+            "/a"
+        );
+        assert_eq!(tool_input_file_path(&json!({ "path": "/b" })), "/b");
+        assert_eq!(tool_input_file_path(&json!({ "target_file": "/c" })), "/c");
+        assert_eq!(tool_input_file_path(&json!({ "directory": "/d" })), "");
+    }
+
+    #[test]
     fn pre_read_blocks_nested_env_file() {
         let input = make_input("read", json!({ "file_path": "/project/config/.env" }));
         let output = pre_read(&input);
@@ -3365,6 +3545,64 @@ mod tests {
         );
         let output = pre_read(&input);
         assert_eq!(output.decision, HookDecision::Block);
+    }
+
+    #[test]
+    fn pre_read_allows_plugin_and_skill_definitions() {
+        // Definitions an agent must read to use a plugin, skill, slash command,
+        // or subagent — including the plugin cache path Grok reported blocked.
+        for path in [
+            "/Users/user/.claude/plugins/cache/narsil-mcp/narsil/1.0.0/commands/explore.md",
+            "/Users/user/.claude/plugins/cache/narsil-mcp/narsil/1.0.0/README.md",
+            "/Users/user/.claude/plugins/repos/acme/tools/skills/deploy/SKILL.md",
+            "/Users/user/.claude/skills/my-skill/SKILL.md",
+            "/Users/user/.claude/agents/reviewer.md",
+            "/Users/user/project/.claude/commands/ship.md",
+        ] {
+            let input = make_input("read_file", json!({ "file_path": path }));
+            assert_eq!(
+                pre_read(&input).decision,
+                HookDecision::Allow,
+                "definition file should be readable: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_read_still_blocks_secrets_inside_content_dirs() {
+        // The content-directory allowance must not become a way to read a
+        // plugin's credential-bearing config or a stray dotenv beside it.
+        for path in [
+            "/Users/user/.claude/plugins/cache/acme/tool/1.0.0/.mcp.json",
+            "/Users/user/.claude/plugins/cache/acme/tool/1.0.0/hooks/hooks.json",
+            "/Users/user/.claude/plugins/cache/acme/tool/1.0.0/commands/.env",
+            "/Users/user/.claude/skills/my-skill/settings.json",
+            "/Users/user/.claude/plugins/config.json",
+        ] {
+            let input = make_input("read_file", json!({ "file_path": path }));
+            assert_eq!(
+                pre_read(&input).decision,
+                HookDecision::Block,
+                "non-prose file must stay blocked: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_read_still_blocks_session_state_outside_content_dirs() {
+        for path in [
+            "/Users/user/.claude/shell-snapshots/snapshot-bash-1.sh",
+            "/Users/user/.claude/history.jsonl",
+            "/Users/user/.claude/mcp_servers.json",
+            "/Users/user/.claude/.credentials.json",
+        ] {
+            let input = make_input("read_file", json!({ "file_path": path }));
+            assert_eq!(
+                pre_read(&input).decision,
+                HookDecision::Block,
+                "session state must stay blocked: {path}"
+            );
+        }
     }
 
     // ---- Credential detection expansion tests ----
@@ -4008,6 +4246,7 @@ mod tests {
         HookInput {
             tool_name: tool_name.to_owned(),
             tool_input,
+            tool_response: serde_json::Value::Null,
             config: None,
             entropy_allowlist: Vec::new(),
             secret_policy: SecretPolicyContext::default(),
@@ -4022,6 +4261,7 @@ mod tests {
         HookInput {
             tool_name: tool_name.to_owned(),
             tool_input,
+            tool_response: serde_json::Value::Null,
             config: Some(sanctum_types::config::AiFirewallConfig {
                 mcp_rules: rules,
                 mcp_audit: true,
@@ -4166,6 +4406,7 @@ mod tests {
         let input = HookInput {
             tool_name: "read_file".to_owned(),
             tool_input: json!({"path": "/home/user/file.txt"}),
+            tool_response: serde_json::Value::Null,
             config: Some(sanctum_types::config::AiFirewallConfig {
                 mcp_audit: false,
                 ..Default::default()
@@ -4186,6 +4427,7 @@ mod tests {
         let input = HookInput {
             tool_name: "read_file".to_owned(),
             tool_input: json!({"path": "/home/user/.ssh/id_rsa"}),
+            tool_response: serde_json::Value::Null,
             config: Some(sanctum_types::config::AiFirewallConfig {
                 claude_hooks: false,
                 mcp_rules: vec![sanctum_types::config::McpPolicyRuleConfig {
@@ -6695,6 +6937,7 @@ mod expanded_claude_tests {
         HookInput {
             tool_name: tool_name.to_owned(),
             tool_input,
+            tool_response: serde_json::Value::Null,
             config: None,
             entropy_allowlist: Vec::new(),
             secret_policy: SecretPolicyContext::default(),
@@ -8911,6 +9154,154 @@ mod expanded_claude_tests {
             output.decision,
             HookDecision::Warn,
             "warn_pipe_install=false should suppress curl|sh warning"
+        );
+    }
+
+    // ---- Agent working files inside a blocked agent home ----
+
+    fn read_input(path: &str) -> HookInput {
+        make_test_input("read", json!({ "file_path": path }))
+    }
+
+    fn assert_readable(path: &str) {
+        assert_eq!(
+            pre_read(&read_input(path)).decision,
+            HookDecision::Allow,
+            "{path} is an agent working file and must stay readable"
+        );
+    }
+
+    fn assert_blocked(path: &str) {
+        assert_eq!(
+            pre_read(&read_input(path)).decision,
+            HookDecision::Block,
+            "{path} carries credentials and must stay blocked"
+        );
+    }
+
+    #[test]
+    fn pre_read_allows_claude_persisted_tool_results() {
+        // Claude Code spills large tool output to disk here and reads it back;
+        // blocking it breaks the harness without protecting a secret.
+        assert_readable("/Users/u/.claude/projects/-repo/abc-123/tool-results/x1.txt");
+    }
+
+    #[test]
+    fn pre_read_allows_claude_session_transcript() {
+        assert_readable("/Users/u/.claude/projects/-repo/session.jsonl");
+    }
+
+    #[test]
+    fn pre_read_allows_claude_todos_and_tasks() {
+        assert_readable("/Users/u/.claude/tasks/t1/output.txt");
+        assert_readable("/Users/u/.claude/todos/list.json");
+    }
+
+    #[test]
+    fn pre_read_allows_plugin_script_not_only_prose() {
+        // A skill ships scripts and reference data next to its README; the
+        // agent has to read all of it to run the skill.
+        assert_readable("/Users/u/.claude/plugins/cache/mp/skill/1.0/scripts/run.py");
+        assert_readable("/Users/u/.claude/plugins/cache/mp/skill/1.0/references/palette.md");
+    }
+
+    #[test]
+    fn pre_read_allows_grok_and_cursor_working_files() {
+        assert_readable("/Users/u/.grok/docs/user-guide/10-hooks.md");
+        assert_readable("/Users/u/.grok/sessions/s1/transcript.jsonl");
+        assert_readable("/Users/u/.cursor/skills-cursor/review/skill.md");
+    }
+
+    #[test]
+    fn pre_read_blocks_grok_auth_json() {
+        // ~/.grok/ was not guarded at all before: the CLI's OAuth tokens sat in
+        // auth.json in the clear, readable by any agent.
+        assert_blocked("/Users/u/.grok/auth.json");
+    }
+
+    #[test]
+    fn pre_read_blocks_grok_config_with_api_keys() {
+        assert_blocked("/Users/u/.grok/config.toml");
+    }
+
+    #[test]
+    fn pre_read_blocks_agent_credentials_and_settings() {
+        assert_blocked("/Users/u/.claude/.credentials.json");
+        assert_blocked("/Users/u/.claude/settings.json");
+        assert_blocked("/Users/u/.claude/mcp_servers.json");
+        assert_blocked("/Users/u/.claude/history.jsonl");
+        assert_blocked("/Users/u/.cursor/mcp.json");
+    }
+
+    #[test]
+    fn pre_read_blocks_shell_snapshots_and_session_env() {
+        // Both capture the exported shell environment, API keys included.
+        assert_blocked("/Users/u/.claude/shell-snapshots/snapshot-zsh-1.sh");
+        assert_blocked("/Users/u/.claude/session-env/abc.json");
+    }
+
+    #[test]
+    fn pre_read_blocks_plugin_mcp_config_inside_a_work_dir() {
+        // A plugin's own MCP config carries env blocks with live tokens, so the
+        // work-directory carve-out must not reach it.
+        assert_blocked("/Users/u/.claude/plugins/cache/mp/plugin/.mcp.json");
+    }
+
+    #[test]
+    fn pre_read_blocks_dotenv_inside_an_agent_work_dir() {
+        let dotenv = format!("/Users/u/.claude/projects/-repo/{}env", '.');
+        assert_blocked(&dotenv);
+    }
+
+    #[test]
+    fn pre_read_still_blocks_ssh_keys() {
+        assert_blocked("/Users/u/.ssh/id_rsa");
+    }
+
+    // ---- Post-tool output plumbing ----
+
+    #[test]
+    fn tool_output_streams_reads_claude_tool_response() {
+        let mut input = make_test_input("bash", json!({ "command": "env" }));
+        input.tool_response = json!({ "stdout": "out", "stderr": "err" });
+        assert_eq!(
+            tool_output_streams(&input),
+            ("out".to_owned(), "err".to_owned())
+        );
+    }
+
+    #[test]
+    fn tool_output_streams_reads_cursor_style_output_key() {
+        let mut input = make_test_input("bash", json!({ "command": "env" }));
+        input.tool_response = json!({ "output": "out" });
+        assert_eq!(
+            tool_output_streams(&input),
+            ("out".to_owned(), String::new())
+        );
+    }
+
+    #[test]
+    fn tool_output_streams_reads_bare_string_result() {
+        let mut input = make_test_input("bash", json!({ "command": "env" }));
+        input.tool_response = json!("raw text");
+        assert_eq!(
+            tool_output_streams(&input),
+            ("raw text".to_owned(), String::new())
+        );
+    }
+
+    #[test]
+    fn post_bash_scans_credentials_in_tool_response() {
+        // The real Claude Code payload puts command output under tool_response;
+        // reading only tool_input made this scan dead on arrival.
+        let leaked = format!("AWS_ACCESS_KEY_ID={}IOSFODNN7EXAMPLE", "AKIA");
+        let mut input = make_test_input("bash", json!({ "command": "cat config" }));
+        input.tool_response = json!({ "stdout": leaked, "stderr": "" });
+        let output = post_bash(&input);
+        assert_eq!(
+            output.decision,
+            HookDecision::Warn,
+            "leaked credentials in command output must warn"
         );
     }
 }

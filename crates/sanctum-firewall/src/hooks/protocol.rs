@@ -24,12 +24,35 @@ pub struct SecretPolicyContext {
 }
 
 /// Input to a hook handler, describing the tool invocation being evaluated.
+///
+/// Claude Code sends `snake_case` (`tool_name`, `tool_input`, `tool_response`);
+/// Grok CLI sends the same event in camelCase (`toolName`, `toolInput`,
+/// `toolResult`); Cursor spreads it across per-event fields and is rewritten
+/// into this shape by [`crate::hooks::harness::normalise_payload`] before it
+/// gets here. All three are accepted — a harness whose payload fails to
+/// deserialise is blocked fail-closed, so a missing alias silently denies every
+/// tool call in that harness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookInput {
     /// The name of the tool being invoked (e.g., "bash", "write", "read").
+    #[serde(alias = "toolName")]
     pub tool_name: String,
     /// The JSON arguments passed to the tool.
+    #[serde(alias = "toolInput")]
     pub tool_input: serde_json::Value,
+    /// The tool's result, present on post-tool events.
+    ///
+    /// Claude Code calls this `tool_response`, Grok calls it `toolResult`, and
+    /// Cursor's `output`/`tool_output` is folded into the same shape upstream.
+    /// Post-hooks scan it for leaked credentials and API spend, so a payload
+    /// whose output lands nowhere leaves those checks reading an empty string.
+    #[serde(
+        default,
+        alias = "toolResult",
+        alias = "toolResponse",
+        alias = "tool_result"
+    )]
+    pub tool_response: serde_json::Value,
     /// Optional AI firewall configuration. When `None`, all checks are active.
     /// Injected by the CLI before calling hook functions — not deserialized from JSON.
     #[serde(skip)]
@@ -91,5 +114,70 @@ impl HookOutput {
             decision: HookDecision::Block,
             message: Some(message.into()),
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::HookInput;
+
+    #[test]
+    fn deserialises_claude_code_snake_case_payload() {
+        let input: HookInput = serde_json::from_str(
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+        )
+        .expect("Claude Code payload should deserialise");
+        assert_eq!(input.tool_name, "Bash");
+        assert_eq!(input.tool_input["command"], "ls");
+    }
+
+    #[test]
+    fn deserialises_grok_camel_case_payload() {
+        // Grok CLI loads hooks from ~/.claude/settings.json but sends camelCase
+        // keys. Without the aliases this fails to parse and the hook fails
+        // closed, denying every Grok tool call.
+        let input: HookInput = serde_json::from_str(
+            r#"{"hookEventName":"pre_tool_use","sessionId":"s1","cwd":"/tmp","workspaceRoot":"/tmp","toolName":"run_terminal_command","toolInput":{"command":"ls"},"toolUseId":"t1","toolInputTruncated":false}"#,
+        )
+        .expect("Grok payload should deserialise");
+        assert_eq!(input.tool_name, "run_terminal_command");
+        assert_eq!(input.tool_input["command"], "ls");
+    }
+
+    #[test]
+    fn deserialises_claude_code_tool_response() {
+        let input: HookInput = serde_json::from_str(
+            r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"env"},
+                "tool_response":{"stdout":"AWS_SECRET_ACCESS_KEY=x","stderr":""}}"#,
+        )
+        .expect("Claude Code post-tool payload should deserialise");
+        assert_eq!(input.tool_response["stdout"], "AWS_SECRET_ACCESS_KEY=x");
+    }
+
+    #[test]
+    fn deserialises_grok_tool_result_alias() {
+        // Grok names the post-tool output `toolResult`; without the alias the
+        // output-scanning checks read an empty string and never fire.
+        let input: HookInput = serde_json::from_str(
+            r#"{"hookEventName":"post_tool_use","toolName":"run_terminal_command",
+                "toolInput":{"command":"env"},"toolResult":{"stdout":"secret","stderr":""}}"#,
+        )
+        .expect("Grok post-tool payload should deserialise");
+        assert_eq!(input.tool_response["stdout"], "secret");
+    }
+
+    #[test]
+    fn tool_response_defaults_to_null_when_absent() {
+        let input: HookInput =
+            serde_json::from_str(r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#)
+                .expect("pre-tool payload should deserialise without a response");
+        assert!(input.tool_response.is_null());
+    }
+
+    #[test]
+    fn rejects_payload_without_a_tool_name() {
+        let err = serde_json::from_str::<HookInput>(r#"{"tool_input":{"command":"ls"}}"#);
+        assert!(err.is_err(), "missing tool name must not parse");
     }
 }

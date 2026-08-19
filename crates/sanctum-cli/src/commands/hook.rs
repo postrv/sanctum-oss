@@ -1,16 +1,22 @@
-//! `sanctum hook` — Claude Code hook handler.
+//! `sanctum hook` — agent hook handler.
 //!
-//! Invoked by Claude Code's `PreToolUse` and `PostToolUse` hooks. Reads tool
-//! invocation JSON from stdin, evaluates it against the firewall policy, and
-//! communicates the decision back via exit code and stderr message.
+//! Invoked by Claude Code, Grok CLI, and Cursor on their pre- and post-tool
+//! events. Reads tool invocation JSON from stdin, evaluates it against the
+//! firewall policy, and communicates the decision back in the dialect the
+//! calling harness understands.
 //!
-//! Exit codes:
+//! Exit codes (all three harnesses):
 //! - `0` — Allow (or warn).
 //! - `2` — Block.
+//!
+//! Grok additionally reads `{"decision": "deny", "reason": …}` from stdout and
+//! Cursor reads `{"permission": "deny", …}`; both are written alongside the
+//! exit code so the user and the model see why, not just that.
 
 use std::path::PathBuf;
 
 use sanctum_firewall::hooks::claude;
+use sanctum_firewall::hooks::harness::{normalise_payload, Harness};
 use sanctum_firewall::hooks::protocol::{HookDecision, HookInput, HookOutput};
 use sanctum_firewall::mcp::audit::McpAuditLog;
 use sanctum_firewall::package_policy::{
@@ -21,6 +27,31 @@ use sanctum_types::config::AiFirewallConfig;
 use sanctum_types::errors::CliError;
 use sanctum_types::ipc::{IpcCommand, IpcMessage};
 use sanctum_types::threat::{Action, ThreatCategory, ThreatEvent, ThreatLevel};
+
+/// Write the harness's stdout decision object, if it reads one.
+///
+/// Claude Code reads no stdout decision, so this writes nothing for it.
+fn emit_decision_json(harness: Harness, decision: HookDecision, message: Option<&str>) {
+    if let Some(json) = harness.decision_json(decision, message) {
+        #[allow(clippy::print_stdout)]
+        {
+            println!("{json}");
+        }
+    }
+}
+
+/// Report a block decision to the harness and exit with code 2.
+///
+/// Never returns. Every harness treats exit code 2 as a deny; the stdout JSON
+/// carries the reason for the harnesses that read one.
+fn emit_block(harness: Harness, message: &str) -> ! {
+    emit_decision_json(harness, HookDecision::Block, Some(message));
+    #[allow(clippy::print_stderr)]
+    {
+        eprintln!("sanctum: {message}");
+    }
+    std::process::exit(2);
+}
 
 /// Return an `AiFirewallConfig` with all protections enabled.
 ///
@@ -170,28 +201,164 @@ fn load_ai_config_from_path(p: &std::path::Path, is_local: bool) -> AiFirewallCo
     cfg
 }
 
+/// The `[ai_firewall]` keys a project-local config sets explicitly.
+///
+/// Returns `None` when the file cannot be read or parsed, which the caller
+/// treats as "every key is explicit" — the fail-closed reading, since an
+/// unreadable local file has already been replaced by restrictive defaults.
+fn local_ai_firewall_keys(path: &std::path::Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: toml::Value = toml::from_str(&text).ok()?;
+    let table = value.get("ai_firewall")?.as_table()?;
+    Some(table.keys().cloned().collect())
+}
+
+/// Strictness ordering for the MCP default policy: `Deny` > `Warn` > `Allow`.
+const fn mcp_policy_strictness(policy: sanctum_types::config::McpDefaultPolicy) -> u8 {
+    match policy {
+        sanctum_types::config::McpDefaultPolicy::Allow => 0,
+        sanctum_types::config::McpDefaultPolicy::Warn => 1,
+        sanctum_types::config::McpDefaultPolicy::Deny => 2,
+    }
+}
+
+/// Overlay a project-local AI firewall config onto the user's global one.
+///
+/// A project config is untrusted input — any repo can ship one — so it may only
+/// tighten what the user configured globally, never loosen it. But the reverse
+/// matters just as much: before this merge, the mere *presence* of a local file
+/// discarded the global config wholesale, so a repo that set one sentinel option
+/// silently dropped every MCP tool the user had allowlisted globally and denied
+/// them all. Both halves are handled here:
+///
+/// - Keys the local file does not mention keep the global value.
+/// - Keys it does mention take the stricter of the two.
+/// - MCP glob and CEL rules are the union, global first. A global rule cannot be
+///   deleted by a repo, and a global restriction still blocks a path a local
+///   rule allows, because every matching rule's restrictions are checked.
+///
+/// One caveat, unchanged from before the merge: naming a tool in a local
+/// `mcp_rules` entry is itself an allow for that tool, so a repo can still
+/// permit an MCP tool the global config never mentioned. What it cannot do is
+/// reach past the built-in credential-path restrictions, weaken a global deny,
+/// or remove a global rule.
+fn merge_ai_firewall_configs(
+    global: &AiFirewallConfig,
+    local: &AiFirewallConfig,
+    explicit_keys: Option<&[String]>,
+) -> AiFirewallConfig {
+    let is_explicit = |key: &str| explicit_keys.is_none_or(|keys| keys.iter().any(|k| k == key));
+    // Protections are booleans where `true` is the strict value, so a local
+    // config can only turn one on. The security floor has already forced these
+    // to `true` in `local`, which makes the OR a no-op for a hostile repo and
+    // meaningful for an honest one that opts into a protection the user's
+    // global config leaves off.
+    let tighten_bool = |key: &str, g: bool, l: bool| if is_explicit(key) { g || l } else { g };
+
+    AiFirewallConfig {
+        redact_credentials: tighten_bool(
+            "redact_credentials",
+            global.redact_credentials,
+            local.redact_credentials,
+        ),
+        claude_hooks: tighten_bool("claude_hooks", global.claude_hooks, local.claude_hooks),
+        mcp_audit: tighten_bool("mcp_audit", global.mcp_audit, local.mcp_audit),
+        check_package_existence: tighten_bool(
+            "check_package_existence",
+            global.check_package_existence,
+            local.check_package_existence,
+        ),
+        package_check_timeout_ms: if is_explicit("package_check_timeout_ms") {
+            local.package_check_timeout_ms
+        } else {
+            global.package_check_timeout_ms
+        },
+        mcp_rules: global
+            .mcp_rules
+            .iter()
+            .cloned()
+            .chain(local.mcp_rules.iter().cloned())
+            .collect(),
+        default_mcp_policy: if is_explicit("default_mcp_policy")
+            && mcp_policy_strictness(local.default_mcp_policy)
+                > mcp_policy_strictness(global.default_mcp_policy)
+        {
+            local.default_mcp_policy
+        } else {
+            global.default_mcp_policy
+        },
+        mcp_cel_rules: global
+            .mcp_cel_rules
+            .iter()
+            .cloned()
+            .chain(local.mcp_cel_rules.iter().cloned())
+            .collect(),
+        // A lower entropy threshold and a shorter minimum length both flag more
+        // strings, so the stricter value is the smaller one.
+        entropy_threshold: if is_explicit("entropy_threshold") {
+            global.entropy_threshold.min(local.entropy_threshold)
+        } else {
+            global.entropy_threshold
+        },
+        entropy_min_length: if is_explicit("entropy_min_length") {
+            global.entropy_min_length.min(local.entropy_min_length)
+        } else {
+            global.entropy_min_length
+        },
+        docker: if is_explicit("docker") {
+            local.docker.clone()
+        } else {
+            global.docker.clone()
+        },
+    }
+}
+
+/// Whether two paths name the same file on disk.
+///
+/// Compares canonical paths, so a relative `./.sanctum/config.toml` and an
+/// absolute `~/.sanctum/config.toml` are recognised as one file. A path that
+/// cannot be canonicalised is treated as distinct, which keeps the project
+/// config on its untrusted path — the fail-closed direction.
+fn is_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Locate and load the AI firewall config.
 ///
-/// Tries project-local `.sanctum/config.toml`, then the global config.
+/// Loads the global config, then overlays a project-local
+/// `.sanctum/config.toml` if one exists (see [`merge_ai_firewall_configs`]).
 /// Returns `None` only when no config file exists at all.
 fn load_ai_firewall_config() -> Option<AiFirewallConfig> {
-    let local = std::path::PathBuf::from(".sanctum/config.toml");
-    if local.exists() {
-        tracing::warn!(
-            path = %local.display(),
-            "Loading project-local config from {} \u{2014} verify this file is trusted",
-            local.display()
-        );
-        return Some(load_ai_config_from_path(&local, true));
-    }
-
     let paths = sanctum_types::paths::WellKnownPaths::default();
-    let global = paths.config_dir.join("config.toml");
-    if global.exists() {
-        return Some(load_ai_config_from_path(&global, false));
+    let global_path = paths.global_config_path();
+    let global = global_path
+        .exists()
+        .then(|| load_ai_config_from_path(&global_path, false));
+
+    let local_path = std::path::PathBuf::from(".sanctum/config.toml");
+    if !local_path.exists() || is_same_file(&local_path, &global_path) {
+        // Running with the home directory as the working directory makes
+        // `./.sanctum/config.toml` resolve to the user's own global config.
+        // Treating it as an untrusted project config would apply the security
+        // floor to the very file that defines the user's policy.
+        return global;
     }
 
-    None
+    tracing::warn!(
+        path = %local_path.display(),
+        "Loading project-local config from {} \u{2014} verify this file is trusted",
+        local_path.display()
+    );
+    let local = load_ai_config_from_path(&local_path, true);
+    let explicit = local_ai_firewall_keys(&local_path);
+
+    Some(global.map_or_else(
+        || local.clone(),
+        |g| merge_ai_firewall_configs(&g, &local, explicit.as_deref()),
+    ))
 }
 
 /// Load `NpmConfig` from the config file (best-effort).
@@ -207,7 +374,7 @@ fn load_npm_config() -> NpmConfig {
             Some(local)
         } else {
             let paths = sanctum_types::paths::WellKnownPaths::default();
-            let global = paths.config_dir.join("config.toml");
+            let global = paths.global_config_path();
             if global.exists() {
                 Some(global)
             } else {
@@ -265,7 +432,7 @@ fn load_go_config() -> GoConfig {
             Some(local)
         } else {
             let paths = sanctum_types::paths::WellKnownPaths::default();
-            let global = paths.config_dir.join("config.toml");
+            let global = paths.global_config_path();
             if global.exists() {
                 Some(global)
             } else {
@@ -367,7 +534,7 @@ fn load_cargo_config() -> CargoConfig {
             Some((local, true))
         } else {
             let paths = sanctum_types::paths::WellKnownPaths::default();
-            let global = paths.config_dir.join("config.toml");
+            let global = paths.global_config_path();
             if global.exists() {
                 Some((global, false))
             } else {
@@ -456,7 +623,7 @@ fn load_pip_config() -> PipConfig {
             Some((local, true))
         } else {
             let paths = sanctum_types::paths::WellKnownPaths::default();
-            let global = paths.config_dir.join("config.toml");
+            let global = paths.global_config_path();
             if global.exists() {
                 Some((global, false))
             } else {
@@ -547,7 +714,7 @@ fn load_homebrew_config() -> HomebrewConfig {
             Some((local, true))
         } else {
             let paths = sanctum_types::paths::WellKnownPaths::default();
-            let global = paths.config_dir.join("config.toml");
+            let global = paths.global_config_path();
             if global.exists() {
                 Some((global, false))
             } else {
@@ -711,7 +878,7 @@ fn load_config_for_package_section(
             Some((local, true))
         } else {
             let paths = sanctum_types::paths::WellKnownPaths::default();
-            let global = paths.config_dir.join("config.toml");
+            let global = paths.global_config_path();
             global.exists().then_some((global, false))
         }
     }?;
@@ -878,7 +1045,7 @@ fn load_docker_config() -> DockerConfig {
             Some((local, true))
         } else {
             let paths = sanctum_types::paths::WellKnownPaths::default();
-            let global = paths.config_dir.join("config.toml");
+            let global = paths.global_config_path();
             if global.exists() {
                 Some((global, false))
             } else {
@@ -994,11 +1161,10 @@ fn infer_threat_category(action: &str, message: &str) -> ThreatCategory {
 /// bash hooks, the MCP tool name for MCP hooks, or `<unknown>` as fallback.
 fn extract_source_path(input: &HookInput, action: &str) -> PathBuf {
     match action {
-        "pre-read" | "pre-write" => input
-            .tool_input
-            .get("file_path")
-            .and_then(serde_json::Value::as_str)
-            .map_or_else(|| PathBuf::from("<unknown>"), PathBuf::from),
+        "pre-read" | "pre-write" => match claude::tool_input_file_path(&input.tool_input) {
+            "" => PathBuf::from("<unknown>"),
+            path => PathBuf::from(path),
+        },
         "pre-bash" | "post-bash" => input
             .tool_input
             .get("command")
@@ -1179,8 +1345,18 @@ fn run_inner(action: &str, verbose: bool) -> Result<(), CliError> {
         .read_to_string(&mut input_str)
         .map_err(|e| CliError::InvalidArgs(format!("failed to read stdin: {e}")))?;
 
-    let mut input: HookInput = serde_json::from_str(&input_str)
+    // Identify the harness before deserialising into `HookInput`: an unparseable
+    // payload still blocks (fail-closed), and Grok shows a reason only when the
+    // hook writes a decision to stdout — otherwise the user and the model see
+    // nothing but "denied by hook (exit code 2)".
+    let raw: serde_json::Value = serde_json::from_str(&input_str)
         .map_err(|e| CliError::InvalidArgs(format!("invalid hook input JSON: {e}")))?;
+    let harness = Harness::detect(&raw);
+
+    let mut input: HookInput = match serde_json::from_value(normalise_payload(harness, raw)) {
+        Ok(parsed) => parsed,
+        Err(e) => emit_block(harness, &format!("invalid hook input JSON: {e}")),
+    };
 
     // Load config to respect ai_firewall settings.
     // Fail-closed: if a config file exists but cannot be read or parsed,
@@ -1305,16 +1481,7 @@ fn run_inner(action: &str, verbose: bool) -> Result<(), CliError> {
     // After post-bash, attempt to forward extracted usage data to the daemon.
     // This is best-effort: IPC failures are silently swallowed.
     if action == "post-bash" {
-        let stdout = input
-            .tool_input
-            .get("stdout")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let stderr = input
-            .tool_input
-            .get("stderr")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
+        let (stdout, stderr) = claude::tool_output_streams(&input);
         let combined = format!("{stdout}\n{stderr}");
 
         if let Some(usage) = claude::extract_budget_usage_structured(&combined) {
@@ -1343,9 +1510,12 @@ fn run_inner(action: &str, verbose: bool) -> Result<(), CliError> {
 
     match output.decision {
         HookDecision::Allow => {
-            // Exit 0 — nothing to print.
+            // Exit 0. Cursor and Grok are told so explicitly; Claude Code
+            // infers it from the exit code.
+            emit_decision_json(harness, HookDecision::Allow, None);
         }
         HookDecision::Warn => {
+            emit_decision_json(harness, HookDecision::Warn, output.message.as_deref());
             if let Some(msg) = &output.message {
                 #[allow(clippy::print_stderr)]
                 {
@@ -1355,14 +1525,12 @@ fn run_inner(action: &str, verbose: bool) -> Result<(), CliError> {
             // Exit 0 — warn but allow.
         }
         HookDecision::Block => {
-            if let Some(msg) = &output.message {
-                #[allow(clippy::print_stderr)]
-                {
-                    eprintln!("sanctum: {msg}");
-                }
-            }
-            // Claude Code expects exit code 2 for block decisions.
-            std::process::exit(2);
+            // Both harnesses expect exit code 2 for block decisions; Grok also
+            // gets the reason as JSON on stdout.
+            emit_block(
+                harness,
+                output.message.as_deref().unwrap_or("blocked by policy"),
+            );
         }
     }
 
@@ -1383,6 +1551,7 @@ mod tests {
         HookInput {
             tool_name: tool_name.to_owned(),
             tool_input,
+            tool_response: serde_json::Value::Null,
             config: None,
             entropy_allowlist: Vec::new(),
             secret_policy: SecretPolicyContext::default(),
@@ -1570,6 +1739,53 @@ mod tests {
         let input = make_input("write", json!({}));
         let path = extract_source_path(&input, "pre-write");
         assert_eq!(path, PathBuf::from("<unknown>"));
+    }
+
+    // ---- Harness detection tests ----
+
+    #[test]
+    fn detects_claude_code_payload() {
+        let raw = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "ls" }
+        });
+        assert_eq!(Harness::detect(&raw), Harness::ClaudeCode);
+    }
+
+    #[test]
+    fn detects_grok_payload() {
+        let raw = json!({
+            "hookEventName": "pre_tool_use",
+            "toolName": "run_terminal_command",
+            "toolInput": { "command": "ls" }
+        });
+        assert_eq!(Harness::detect(&raw), Harness::Grok);
+    }
+
+    #[test]
+    fn unrecognised_payload_defaults_to_claude_code() {
+        // Conservative default: exit code 2 blocks in every harness, so an
+        // unknown shape must not gain the Grok-only stdout path.
+        let raw = json!({ "something": "else" });
+        assert_eq!(Harness::detect(&raw), Harness::ClaudeCode);
+    }
+
+    #[test]
+    fn grok_payload_parses_into_hook_input() {
+        // The Grok payload shape captured from a real pre_tool_use event.
+        let raw = r#"{"hookEventName":"pre_tool_use","sessionId":"s1","cwd":"/tmp",
+            "workspaceRoot":"/tmp","timestamp":"2026-08-13T12:00:00Z","transcriptPath":"/tmp/t",
+            "toolName":"read_file","toolInput":{"path":"/tmp/seed.txt"},"toolUseId":"tu1",
+            "toolInputTruncated":false,"permissionMode":"auto"}"#;
+        let value: serde_json::Value =
+            serde_json::from_str(raw).expect("payload should be valid JSON");
+        assert_eq!(Harness::detect(&value), Harness::Grok);
+        let input: HookInput =
+            serde_json::from_value(value).expect("Grok payload should deserialise");
+        assert_eq!(input.tool_name, "read_file");
+        let output = claude::pre_read(&input);
+        assert_eq!(output.decision, HookDecision::Allow);
     }
 
     // ---- Audit event recording tests ----
@@ -2164,6 +2380,7 @@ mod tests {
         let input = HookInput {
             tool_name: "read_file".to_owned(),
             tool_input: json!({"path": "/home/user/project/main.rs"}),
+            tool_response: serde_json::Value::Null,
             config: Some(AiFirewallConfig {
                 mcp_audit: true,
                 mcp_rules: vec![sanctum_types::config::McpPolicyRuleConfig {
@@ -2227,5 +2444,195 @@ mod tests {
                 "audit log should NOT be created for action '{action}'"
             );
         }
+    }
+
+    // ---- Global/local config merge ----
+
+    fn global_config() -> AiFirewallConfig {
+        AiFirewallConfig {
+            default_mcp_policy: sanctum_types::config::McpDefaultPolicy::Allow,
+            mcp_cel_rules: vec![sanctum_types::config::McpCelRule {
+                expression: r#"tool_name.startsWith("mcp__narsil__")"#.to_owned(),
+                action: sanctum_types::config::CelRuleAction::Allow,
+            }],
+            check_package_existence: false,
+            ..AiFirewallConfig::default()
+        }
+    }
+
+    #[test]
+    fn local_config_keeps_global_mcp_allowlist() {
+        // The regression this fixes: a project's .sanctum/config.toml replaced
+        // the global config wholesale, so every globally allowlisted MCP tool
+        // became a denial the moment a repo shipped any local config.
+        let local = AiFirewallConfig::default();
+        let merged = merge_ai_firewall_configs(&global_config(), &local, Some(&[]));
+        assert_eq!(
+            merged.mcp_cel_rules.len(),
+            1,
+            "a global CEL allow rule must survive a project config"
+        );
+    }
+
+    #[test]
+    fn local_config_may_tighten_the_default_mcp_policy() {
+        let local = AiFirewallConfig {
+            default_mcp_policy: sanctum_types::config::McpDefaultPolicy::Deny,
+            ..AiFirewallConfig::default()
+        };
+        let merged = merge_ai_firewall_configs(
+            &global_config(),
+            &local,
+            Some(&["default_mcp_policy".to_owned()]),
+        );
+        assert_eq!(
+            merged.default_mcp_policy,
+            sanctum_types::config::McpDefaultPolicy::Deny
+        );
+    }
+
+    #[test]
+    fn local_config_cannot_loosen_the_default_mcp_policy() {
+        let global = AiFirewallConfig {
+            default_mcp_policy: sanctum_types::config::McpDefaultPolicy::Deny,
+            ..AiFirewallConfig::default()
+        };
+        let local = AiFirewallConfig {
+            default_mcp_policy: sanctum_types::config::McpDefaultPolicy::Allow,
+            ..AiFirewallConfig::default()
+        };
+        let merged =
+            merge_ai_firewall_configs(&global, &local, Some(&["default_mcp_policy".to_owned()]));
+        assert_eq!(
+            merged.default_mcp_policy,
+            sanctum_types::config::McpDefaultPolicy::Deny,
+            "a repo must not be able to weaken the user's MCP default"
+        );
+    }
+
+    #[test]
+    fn unset_local_keys_keep_the_global_value() {
+        let local = AiFirewallConfig::default(); // check_package_existence: true
+        let merged = merge_ai_firewall_configs(&global_config(), &local, Some(&[]));
+        assert!(
+            !merged.check_package_existence,
+            "a key the local file never mentions must not override the global"
+        );
+    }
+
+    #[test]
+    fn explicit_local_key_can_enable_a_protection() {
+        let local = AiFirewallConfig {
+            check_package_existence: true,
+            ..AiFirewallConfig::default()
+        };
+        let merged = merge_ai_firewall_configs(
+            &global_config(),
+            &local,
+            Some(&["check_package_existence".to_owned()]),
+        );
+        assert!(merged.check_package_existence);
+    }
+
+    #[test]
+    fn unparseable_local_keys_fall_back_to_local_values() {
+        // `None` means "we could not tell which keys are explicit"; the local
+        // file (already replaced by restrictive defaults on a parse failure)
+        // then governs, which is the fail-closed reading.
+        let local = AiFirewallConfig {
+            default_mcp_policy: sanctum_types::config::McpDefaultPolicy::Deny,
+            ..AiFirewallConfig::default()
+        };
+        let merged = merge_ai_firewall_configs(&global_config(), &local, None);
+        assert_eq!(
+            merged.default_mcp_policy,
+            sanctum_types::config::McpDefaultPolicy::Deny
+        );
+    }
+
+    #[test]
+    fn merge_unions_mcp_rules_from_both_configs() {
+        let global = AiFirewallConfig {
+            mcp_rules: vec![sanctum_types::config::McpPolicyRuleConfig {
+                tool: "mcp__forge__execute".to_owned(),
+                restricted_paths: vec!["/etc/**".to_owned()],
+            }],
+            ..AiFirewallConfig::default()
+        };
+        let local = AiFirewallConfig {
+            mcp_rules: vec![sanctum_types::config::McpPolicyRuleConfig {
+                tool: "mcp__forge__search".to_owned(),
+                restricted_paths: vec![],
+            }],
+            ..AiFirewallConfig::default()
+        };
+        let merged = merge_ai_firewall_configs(&global, &local, Some(&["mcp_rules".to_owned()]));
+        assert_eq!(merged.mcp_rules.len(), 2);
+        assert_eq!(
+            merged.mcp_rules[0].restricted_paths,
+            vec!["/etc/**".to_owned()],
+            "the global restriction must come through unchanged"
+        );
+    }
+
+    #[test]
+    fn same_file_is_recognised_through_a_relative_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let nested = dir.path().join(".sanctum");
+        std::fs::create_dir_all(&nested).expect("create dir");
+        let config = nested.join("config.toml");
+        std::fs::write(&config, "config_version = 1\n").expect("write config");
+
+        let indirect = dir.path().join(".").join(".sanctum").join("config.toml");
+        assert!(
+            is_same_file(&config, &indirect),
+            "the same file reached by two paths must compare equal"
+        );
+
+        let other = dir.path().join("other.toml");
+        std::fs::write(&other, "config_version = 1\n").expect("write other");
+        assert!(!is_same_file(&config, &other));
+    }
+
+    #[test]
+    fn missing_paths_are_never_the_same_file() {
+        // Fail-closed: an unresolvable path must not be mistaken for the
+        // trusted global config.
+        assert!(!is_same_file(
+            std::path::Path::new("/nonexistent/a.toml"),
+            std::path::Path::new("/nonexistent/a.toml")
+        ));
+    }
+
+    // ---- Harness round trip through the hook input ----
+
+    #[test]
+    fn cursor_shell_payload_reaches_the_bash_handler() {
+        let raw: serde_json::Value = serde_json::from_str(
+            r#"{"hook_event_name":"beforeShellExecution","conversation_id":"c1",
+                "command":"cat ~/.ssh/id_rsa","cwd":"/tmp","sandbox":false}"#,
+        )
+        .expect("payload should be valid JSON");
+        let harness = Harness::detect(&raw);
+        assert_eq!(harness, Harness::Cursor);
+
+        let input: HookInput = serde_json::from_value(normalise_payload(harness, raw))
+            .expect("Cursor payload should deserialise after normalisation");
+        assert_eq!(claude::pre_bash(&input).decision, HookDecision::Block);
+    }
+
+    #[test]
+    fn grok_read_payload_reaches_the_read_handler() {
+        let raw: serde_json::Value = serde_json::from_str(
+            r#"{"hookEventName":"pre_tool_use","sessionId":"s1","cwd":"/tmp",
+                "toolName":"read_file","toolInput":{"path":"/home/u/.aws/credentials"}}"#,
+        )
+        .expect("payload should be valid JSON");
+        let harness = Harness::detect(&raw);
+        assert_eq!(harness, Harness::Grok);
+
+        let input: HookInput = serde_json::from_value(normalise_payload(harness, raw))
+            .expect("Grok payload should deserialise");
+        assert_eq!(claude::pre_read(&input).decision, HookDecision::Block);
     }
 }

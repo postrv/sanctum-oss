@@ -34,7 +34,7 @@ pub fn run(edit: bool, recommended: bool) -> Result<(), CliError> {
         } else {
             // Create default config in standard location
             let paths = sanctum_types::paths::WellKnownPaths::default();
-            let config_file = paths.config_dir.join("config.toml");
+            let config_file = paths.global_config_path();
             // Ensure parent directories exist, then create the config
             // directory with restricted (0o700) permissions.
             if let Some(parent) = paths.config_dir.parent() {
@@ -110,7 +110,7 @@ fn find_config_path() -> Option<PathBuf> {
     }
 
     let paths = sanctum_types::paths::WellKnownPaths::default();
-    let global = paths.config_dir.join("config.toml");
+    let global = paths.global_config_path();
     if global.exists() {
         return Some(global);
     }

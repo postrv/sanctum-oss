@@ -16,27 +16,44 @@ pub fn run(action: &HooksAction) -> Result<(), CliError> {
     }
 }
 
+/// Tools `sanctum hooks install` understands, in install order for `all`.
+pub const SUPPORTED_TOOLS: &[&str] = &["claude", "grok", "cursor"];
+
 fn install_hooks(tool: &str) -> Result<(), CliError> {
     match tool {
         "claude" => install_claude_hooks(),
-        other => Err(CliError::InvalidArgs(format!(
-            "unknown tool '{other}'. Supported: claude"
-        ))),
+        "grok" => install_grok_hooks(),
+        "cursor" => install_cursor_hooks(),
+        "all" => SUPPORTED_TOOLS.iter().try_for_each(|t| install_hooks(t)),
+        other => Err(CliError::InvalidArgs(unknown_tool_message(other))),
     }
 }
 
 fn remove_hooks(tool: &str) -> Result<(), CliError> {
     match tool {
         "claude" => remove_claude_hooks(),
-        other => Err(CliError::InvalidArgs(format!(
-            "unknown tool '{other}'. Supported: claude"
-        ))),
+        "grok" => remove_grok_hooks(),
+        "cursor" => remove_cursor_hooks(),
+        "all" => SUPPORTED_TOOLS.iter().try_for_each(|t| remove_hooks(t)),
+        other => Err(CliError::InvalidArgs(unknown_tool_message(other))),
     }
 }
 
-fn claude_hooks_dir() -> Option<PathBuf> {
+fn unknown_tool_message(other: &str) -> String {
+    format!(
+        "unknown tool '{other}'. Supported: {}, all",
+        SUPPORTED_TOOLS.join(", ")
+    )
+}
+
+/// The home directory of an agent, e.g. `~/.claude`.
+fn agent_home(dir_name: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    Some(home.join(".claude"))
+    Some(home.join(dir_name))
+}
+
+fn claude_hooks_dir() -> Option<PathBuf> {
+    agent_home(".claude")
 }
 
 /// Build the hooks JSON value for Claude Code settings.
@@ -279,6 +296,258 @@ fn remove_claude_hooks() -> Result<(), CliError> {
     #[allow(clippy::print_stdout)]
     {
         println!("Claude Code hooks removed.");
+    }
+    Ok(())
+}
+
+/// Write JSON to `path` atomically, creating parent directories.
+fn write_json_atomically(path: &std::path::Path, value: &serde_json::Value) -> Result<(), CliError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json_str = serde_json::to_string_pretty(value)
+        .map_err(|e| CliError::InvalidArgs(format!("Failed to serialize hooks: {e}")))?;
+    let tmp_path = path.with_extension("tmp");
+    {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(json_str.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Build the hooks JSON value for Grok CLI.
+///
+/// Grok fires the same `PreToolUse`/`PostToolUse` events as Claude Code but
+/// names its tools differently, so each matcher lists both vocabularies. The
+/// MCP matcher is the important one: Grok exposes an MCP tool by its qualified
+/// `server__tool` name, which Claude Code's `mcp__.*` pattern never matches —
+/// without the second alternative, MCP policy simply would not run under Grok.
+fn build_grok_hooks_json() -> serde_json::Value {
+    let handler = |action: &str| {
+        serde_json::json!([{
+            "type": "command",
+            "command": format!("sanctum hook {action}"),
+            "timeout": 10
+        }])
+    };
+    serde_json::json!({
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "run_terminal_cmd|run_terminal_command|bash|Bash",
+                    "hooks": handler("pre-bash")
+                },
+                {
+                    "matcher": "search_replace|create_file|write_file|Write|Edit|MultiEdit|NotebookEdit",
+                    "hooks": handler("pre-write")
+                },
+                {
+                    "matcher": "read_file|Read",
+                    "hooks": handler("pre-read")
+                },
+                {
+                    "matcher": "mcp__.*|.*__.*|use_tool|search_tool",
+                    "hooks": handler("pre-mcp")
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "run_terminal_cmd|run_terminal_command|bash|Bash",
+                    "hooks": handler("post-bash")
+                }
+            ]
+        }
+    })
+}
+
+/// Build the hooks JSON value for Cursor.
+///
+/// Cursor splits what Claude Code calls `PreToolUse` across per-operation
+/// events. Writes are the exception: Cursor has no "before file edit" event, so
+/// the write check rides on `preToolUse` filtered to the `Write` tool — the
+/// only place in Cursor where a dangerous write can still be stopped.
+fn build_cursor_hooks_json() -> serde_json::Value {
+    let handler = |action: &str| {
+        serde_json::json!([{ "command": format!("sanctum hook {action}") }])
+    };
+    serde_json::json!({
+        "version": 1,
+        "hooks": {
+            "beforeShellExecution": handler("pre-bash"),
+            "afterShellExecution": handler("post-bash"),
+            "beforeReadFile": handler("pre-read"),
+            "beforeMCPExecution": handler("pre-mcp"),
+            "preToolUse": [{
+                "matcher": "Write",
+                "command": "sanctum hook pre-write"
+            }]
+        }
+    })
+}
+
+/// True when a Cursor hook entry invokes Sanctum.
+fn is_sanctum_command_entry(entry: &serde_json::Value) -> bool {
+    entry
+        .get("command")
+        .and_then(|c| c.as_str())
+        .is_some_and(|cmd| cmd.contains("sanctum hook"))
+}
+
+fn install_grok_hooks() -> Result<(), CliError> {
+    let path = agent_home(".grok")
+        .ok_or_else(|| CliError::InvalidArgs("could not determine HOME directory".to_string()))?
+        .join("hooks")
+        .join("sanctum.json");
+
+    write_json_atomically(&path, &build_grok_hooks_json())?;
+
+    #[allow(clippy::print_stdout)]
+    {
+        println!("Grok CLI hooks installed.");
+        println!("  Location: {}", path.display());
+        println!("  Global hooks are always trusted; project hooks need /hooks-trust.");
+    }
+    Ok(())
+}
+
+fn remove_grok_hooks() -> Result<(), CliError> {
+    let path = agent_home(".grok")
+        .ok_or_else(|| CliError::InvalidArgs("could not determine HOME directory".to_string()))?
+        .join("hooks")
+        .join("sanctum.json");
+
+    #[allow(clippy::print_stdout)]
+    {
+        if path.exists() {
+            fs::remove_file(&path)?;
+            println!("Grok CLI hooks removed.");
+        } else {
+            println!("No Grok CLI hooks found.");
+        }
+    }
+    Ok(())
+}
+
+fn install_cursor_hooks() -> Result<(), CliError> {
+    let path = agent_home(".cursor")
+        .ok_or_else(|| CliError::InvalidArgs("could not determine HOME directory".to_string()))?
+        .join("hooks.json");
+
+    let new_hooks = build_cursor_hooks_json();
+    let merged = if path.exists() {
+        let content = fs::read_to_string(&path)?;
+        let existing: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+            CliError::InvalidArgs(format!(
+                "Failed to parse Cursor hooks.json: {e}. \
+                 Please fix the file manually or back it up before retrying."
+            ))
+        })?;
+        let mut merged = existing.clone();
+        merged["version"] = new_hooks["version"].clone();
+        let existing_hooks = existing
+            .get("hooks")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        merged["hooks"] = merge_cursor_hooks(&existing_hooks, &new_hooks["hooks"]);
+        merged
+    } else {
+        new_hooks
+    };
+
+    write_json_atomically(&path, &merged)?;
+
+    #[allow(clippy::print_stdout)]
+    {
+        println!("Cursor hooks installed.");
+        println!("  Location: {}", path.display());
+        println!("  Restart Cursor (or reload the window) to pick them up.");
+    }
+    Ok(())
+}
+
+/// Merge Sanctum's Cursor hook entries into an existing `hooks` object,
+/// replacing Sanctum's own entries and preserving everyone else's.
+fn merge_cursor_hooks(
+    existing: &serde_json::Value,
+    new_hooks: &serde_json::Value,
+) -> serde_json::Value {
+    let mut result = existing.clone();
+    if !result.is_object() {
+        return new_hooks.clone();
+    }
+    let Some(new_obj) = new_hooks.as_object() else {
+        return result;
+    };
+
+    for (event, new_entries) in new_obj {
+        let Some(new_arr) = new_entries.as_array() else {
+            continue;
+        };
+        let mut merged: Vec<serde_json::Value> = result
+            .get(event)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|entry| !is_sanctum_command_entry(entry))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        merged.extend(new_arr.iter().cloned());
+        result[event] = serde_json::Value::Array(merged);
+    }
+    result
+}
+
+fn remove_cursor_hooks() -> Result<(), CliError> {
+    let path = agent_home(".cursor")
+        .ok_or_else(|| CliError::InvalidArgs("could not determine HOME directory".to_string()))?
+        .join("hooks.json");
+
+    if !path.exists() {
+        #[allow(clippy::print_stdout)]
+        {
+            println!("No Cursor hooks found.");
+        }
+        return Ok(());
+    }
+
+    let content = fs::read_to_string(&path)?;
+    let mut settings: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+        CliError::InvalidArgs(format!(
+            "Failed to parse Cursor hooks.json: {e}. \
+             Please fix the file manually or back it up before retrying."
+        ))
+    })?;
+
+    if let Some(hooks) = settings.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+        let events: Vec<String> = hooks.keys().cloned().collect();
+        for event in events {
+            if let Some(arr) = hooks.get_mut(&event).and_then(|v| v.as_array_mut()) {
+                arr.retain(|entry| !is_sanctum_command_entry(entry));
+            }
+        }
+        let empty: Vec<String> = hooks
+            .iter()
+            .filter(|(_, v)| v.as_array().is_some_and(Vec::is_empty))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for event in empty {
+            hooks.remove(&event);
+        }
+    }
+
+    write_json_atomically(&path, &settings)?;
+
+    #[allow(clippy::print_stdout)]
+    {
+        println!("Cursor hooks removed.");
     }
     Ok(())
 }
@@ -581,5 +850,122 @@ mod tests {
             .expect("PreToolUse array");
         assert_eq!(pre.len(), 1);
         assert_eq!(pre[0]["hooks"][0]["command"], "my-custom-linter check");
+    }
+
+    // ---- Grok hooks ----
+
+    #[test]
+    fn grok_hooks_cover_every_handler() {
+        let hooks = build_grok_hooks_json();
+        let commands: Vec<String> = ["PreToolUse", "PostToolUse"]
+            .iter()
+            .flat_map(|event| {
+                hooks["hooks"][event]
+                    .as_array()
+                    .expect("event array")
+                    .iter()
+                    .flat_map(|group| {
+                        group["hooks"]
+                            .as_array()
+                            .expect("handler array")
+                            .iter()
+                            .map(|h| h["command"].as_str().expect("command").to_owned())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        for action in ["pre-bash", "pre-write", "pre-read", "pre-mcp", "post-bash"] {
+            assert!(
+                commands.contains(&format!("sanctum hook {action}")),
+                "Grok hooks must register {action}"
+            );
+        }
+    }
+
+    #[test]
+    fn grok_matchers_use_grok_tool_names() {
+        let hooks = build_grok_hooks_json();
+        let pre = hooks["hooks"]["PreToolUse"]
+            .as_array()
+            .expect("PreToolUse array");
+        let matchers: Vec<&str> = pre
+            .iter()
+            .map(|g| g["matcher"].as_str().expect("matcher"))
+            .collect();
+
+        assert!(matchers.iter().any(|m| m.contains("run_terminal_cmd")));
+        assert!(matchers.iter().any(|m| m.contains("read_file")));
+        assert!(matchers.iter().any(|m| m.contains("search_replace")));
+        // Grok names MCP tools `server__tool`, with no `mcp__` prefix.
+        assert!(
+            matchers.iter().any(|m| m.contains(".*__.*")),
+            "MCP matcher must cover Grok's qualified server__tool names"
+        );
+    }
+
+    // ---- Cursor hooks ----
+
+    #[test]
+    fn cursor_hooks_declare_version_and_every_handler() {
+        let hooks = build_cursor_hooks_json();
+        assert_eq!(hooks["version"], 1);
+
+        for (event, action) in [
+            ("beforeShellExecution", "pre-bash"),
+            ("afterShellExecution", "post-bash"),
+            ("beforeReadFile", "pre-read"),
+            ("beforeMCPExecution", "pre-mcp"),
+        ] {
+            let entries = hooks["hooks"][event].as_array().expect("event array");
+            assert_eq!(entries[0]["command"], format!("sanctum hook {action}"));
+        }
+        // Cursor has no before-edit event; writes are gated via preToolUse.
+        let pre_tool = hooks["hooks"]["preToolUse"]
+            .as_array()
+            .expect("preToolUse array");
+        assert_eq!(pre_tool[0]["matcher"], "Write");
+        assert_eq!(pre_tool[0]["command"], "sanctum hook pre-write");
+    }
+
+    #[test]
+    fn cursor_install_preserves_foreign_hooks() {
+        let existing = serde_json::json!({
+            "beforeShellExecution": [{ "command": "my-audit-log" }],
+            "stop": [{ "command": "notify-me" }]
+        });
+        let merged = merge_cursor_hooks(&existing, &build_cursor_hooks_json()["hooks"]);
+
+        let shell = merged["beforeShellExecution"]
+            .as_array()
+            .expect("shell array");
+        assert_eq!(shell.len(), 2, "foreign hook must survive alongside ours");
+        assert_eq!(shell[0]["command"], "my-audit-log");
+        assert_eq!(shell[1]["command"], "sanctum hook pre-bash");
+        assert_eq!(merged["stop"][0]["command"], "notify-me");
+    }
+
+    #[test]
+    fn cursor_reinstall_does_not_duplicate_sanctum_hooks() {
+        let new_hooks = build_cursor_hooks_json();
+        let once = merge_cursor_hooks(&serde_json::json!({}), &new_hooks["hooks"]);
+        let twice = merge_cursor_hooks(&once, &new_hooks["hooks"]);
+        assert_eq!(
+            twice["beforeShellExecution"]
+                .as_array()
+                .expect("shell array")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn unknown_tool_names_the_supported_set() {
+        let err = install_hooks("emacs").expect_err("unknown tool must error");
+        let message = err.to_string();
+        for tool in SUPPORTED_TOOLS {
+            assert!(message.contains(tool), "error should list {tool}");
+        }
     }
 }

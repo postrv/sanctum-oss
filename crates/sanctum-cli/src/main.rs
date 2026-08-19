@@ -233,14 +233,14 @@ pub enum FixAction {
 enum HooksAction {
     /// Install hooks for a tool.
     Install {
-        /// Tool to install hooks for (e.g., "claude").
-        #[arg(value_parser = ["claude"])]
+        /// Agent to install hooks for: claude, grok, cursor, or all.
+        #[arg(value_parser = ["claude", "grok", "cursor", "all"])]
         tool: String,
     },
     /// Remove hooks for a tool.
     Remove {
-        /// Tool to remove hooks from.
-        #[arg(value_parser = ["claude"])]
+        /// Agent to remove hooks from: claude, grok, cursor, or all.
+        #[arg(value_parser = ["claude", "grok", "cursor", "all"])]
         tool: String,
     },
 }

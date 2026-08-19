@@ -70,19 +70,11 @@ pub fn run() -> Result<(), CliError> {
 fn offline_status() -> Result<(), CliError> {
     let paths = WellKnownPaths::default();
 
-    // Check for config file: first ~/.sanctum/config.toml, then paths.config_dir/config.toml
-    let home_config = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .map(|h| h.join(".sanctum/config.toml"));
-
-    let platform_config = paths.config_dir.join("config.toml");
-
-    let config_display = if home_config.as_ref().is_some_and(|p| p.exists()) {
-        home_config
-            .as_ref()
-            .map_or_else(|| "not found".to_string(), |p| p.display().to_string())
-    } else if platform_config.exists() {
-        platform_config.display().to_string()
+    // One resolver decides where the global config lives, so the path shown
+    // here is the path the hooks actually read.
+    let global_config = paths.global_config_path();
+    let config_display = if global_config.exists() {
+        global_config.display().to_string()
     } else {
         "not found".to_string()
     };

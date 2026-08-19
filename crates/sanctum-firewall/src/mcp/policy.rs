@@ -104,6 +104,22 @@ impl McpPolicy {
         args: &serde_json::Value,
         default_policy: McpDefaultPolicy,
     ) -> HookDecision {
+        self.evaluate_with_reason(tool, args, default_policy).0
+    }
+
+    /// Evaluate a tool invocation and report *why* the policy decided as it did.
+    ///
+    /// The reason is what makes a block actionable: "this tool is not on your
+    /// allowlist" and "this tool tried to read `~/.ssh/id_rsa`" call for
+    /// completely different responses from the user, and a single generic
+    /// message sends them looking in the wrong place.
+    #[must_use]
+    pub fn evaluate_with_reason(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        default_policy: McpDefaultPolicy,
+    ) -> (HookDecision, McpDecisionReason) {
         // Extract any path-like string values from the arguments.
         let raw_paths = extract_path_values(args);
 
@@ -115,13 +131,18 @@ impl McpPolicy {
         // These apply to ALL MCP tools regardless of user rules.
         for path in &paths {
             if matches_builtin_restriction(path) {
-                return HookDecision::Block;
+                return (HookDecision::Block, McpDecisionReason::SensitivePath);
             }
         }
 
-        // Phase 2: Check user-defined glob rules.
-        let applicable_rules: Vec<&PolicyRule> =
-            self.rules.iter().filter(|r| r.tool == tool).collect();
+        // Phase 2: Check user-defined glob rules, matching any spelling of the
+        // tool name the harnesses use.
+        let names = tool_name_aliases(tool);
+        let applicable_rules: Vec<&PolicyRule> = self
+            .rules
+            .iter()
+            .filter(|r| names.contains(&r.tool))
+            .collect();
 
         // If glob rules exist for this tool, check them.
         if !applicable_rules.is_empty() {
@@ -129,7 +150,7 @@ impl McpPolicy {
                 for path in &paths {
                     for pattern in &rule.restricted_paths {
                         if glob_matches(pattern, path) {
-                            return HookDecision::Block;
+                            return (HookDecision::Block, McpDecisionReason::RestrictedPath);
                         }
                     }
                 }
@@ -137,7 +158,7 @@ impl McpPolicy {
             // An explicit rule with no matching restrictions is an explicit allow.
             // This prevents tools with configured (but empty) restricted_paths
             // from falling through to a `deny` default policy.
-            return HookDecision::Allow;
+            return (HookDecision::Allow, McpDecisionReason::ExplicitRule);
         }
 
         // Phase 3: CEL expression rules (evaluated after glob matching).
@@ -146,27 +167,100 @@ impl McpPolicy {
                 .map(|s| i64::try_from(s.len()).unwrap_or(i64::MAX))
                 .unwrap_or(0);
 
-            let cel_ctx = CelContext {
-                tool_name: tool.to_owned(),
-                paths,
-                payload_size,
-            };
+            // Every alias is evaluated, and the strictest verdict wins: a rule
+            // written against one spelling must not be dodged by invoking the
+            // tool under another.
+            let mut verdict = CelDecision::NoMatch;
+            for name in &names {
+                let cel_ctx = CelContext {
+                    tool_name: name.clone(),
+                    paths: paths.clone(),
+                    payload_size,
+                };
+                match self.cel_evaluator.evaluate(&cel_ctx) {
+                    CelDecision::Deny => {
+                        verdict = CelDecision::Deny;
+                        break;
+                    }
+                    CelDecision::Warn => verdict = CelDecision::Warn,
+                    CelDecision::Allow => {
+                        if verdict == CelDecision::NoMatch {
+                            verdict = CelDecision::Allow;
+                        }
+                    }
+                    CelDecision::NoMatch => {}
+                }
+            }
 
-            match self.cel_evaluator.evaluate(&cel_ctx) {
-                CelDecision::Deny => return HookDecision::Block,
-                CelDecision::Warn => return HookDecision::Warn,
-                CelDecision::Allow => return HookDecision::Allow,
+            match verdict {
+                CelDecision::Deny => return (HookDecision::Block, McpDecisionReason::CelRule),
+                CelDecision::Warn => return (HookDecision::Warn, McpDecisionReason::CelRule),
+                CelDecision::Allow => return (HookDecision::Allow, McpDecisionReason::CelRule),
                 CelDecision::NoMatch => {} // Fall through to default
             }
         }
 
         // No glob or CEL rule produced a definitive match — apply default policy.
-        match default_policy {
+        let decision = match default_policy {
             McpDefaultPolicy::Allow => HookDecision::Allow,
             McpDefaultPolicy::Warn => HookDecision::Warn,
             McpDefaultPolicy::Deny => HookDecision::Block,
+        };
+        (decision, McpDecisionReason::DefaultPolicy)
+    }
+}
+
+/// Why an MCP policy reached its decision.
+///
+/// A block message built from this tells the user which knob to reach for; a
+/// generic "violates path restriction policy" sends someone auditing their
+/// tool's arguments when the real answer is that nothing allowlisted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpDecisionReason {
+    /// A built-in sensitive path (`~/.ssh/`, `~/.aws/`, a dotenv, …) appeared
+    /// in the tool's arguments.
+    SensitivePath,
+    /// A user-configured rule's `restricted_paths` matched an argument.
+    RestrictedPath,
+    /// A user-configured rule named this tool and nothing restricted it.
+    ExplicitRule,
+    /// A CEL rule matched.
+    CelRule,
+    /// No rule matched; `default_mcp_policy` decided.
+    DefaultPolicy,
+}
+
+/// Prefix Claude Code puts in front of every MCP tool name.
+const CLAUDE_MCP_PREFIX: &str = "mcp__";
+
+/// Every spelling a harness may use for the same MCP tool.
+///
+/// Claude Code namespaces MCP tools as `mcp__<server>__<tool>`; Grok and Cursor
+/// expose the same tool as `<server>__<tool>`, and Cursor sometimes as
+/// `<server>.<tool>`. A policy rule is written once, in whichever spelling the
+/// user happened to see, and must govern the tool in every harness — otherwise
+/// an allowlist silently stops allowing and a denylist silently stops denying
+/// the moment the same tool is called from a different agent.
+///
+/// The first entry is always the name as invoked.
+fn tool_name_aliases(tool: &str) -> Vec<String> {
+    let mut names = vec![tool.to_owned()];
+    let mut push = |name: String| {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    };
+
+    let dotted = tool.replace('.', "__");
+    push(dotted.clone());
+
+    for base in [tool.to_owned(), dotted] {
+        match base.strip_prefix(CLAUDE_MCP_PREFIX) {
+            Some(stripped) => push(stripped.to_owned()),
+            None => push(format!("{CLAUDE_MCP_PREFIX}{base}")),
         }
     }
+    names
 }
 
 /// Built-in sensitive directory names that are always restricted for MCP tools.
@@ -1750,5 +1844,106 @@ mod expanded_policy_tests {
             McpDefaultPolicy::Deny,
         );
         assert_eq!(decision, HookDecision::Block); // Default deny should apply
+    }
+
+    // ---- Cross-harness tool-name aliasing ----
+
+    #[test]
+    fn aliases_cover_both_mcp_spellings() {
+        let names = tool_name_aliases("mcp__narsil__find_symbols");
+        assert_eq!(names[0], "mcp__narsil__find_symbols");
+        assert!(names.iter().any(|n| n == "narsil__find_symbols"));
+
+        let names = tool_name_aliases("narsil__find_symbols");
+        assert!(names.iter().any(|n| n == "mcp__narsil__find_symbols"));
+    }
+
+    #[test]
+    fn aliases_normalise_dotted_cursor_names() {
+        let names = tool_name_aliases("narsil.find_symbols");
+        assert!(names.iter().any(|n| n == "narsil__find_symbols"));
+        assert!(names.iter().any(|n| n == "mcp__narsil__find_symbols"));
+    }
+
+    #[test]
+    fn glob_rule_written_for_claude_matches_grok_tool_name() {
+        // The user allowlists `mcp__forge__search` after seeing it in Claude
+        // Code; Grok invokes the same tool as `forge__search`.
+        let policy = McpPolicy::from_config(vec![PolicyRule {
+            tool: "mcp__forge__search".to_owned(),
+            restricted_paths: vec![],
+        }]);
+        let decision = policy.evaluate(
+            "forge__search",
+            &json!({"query": "x"}),
+            McpDefaultPolicy::Deny,
+        );
+        assert_eq!(
+            decision,
+            HookDecision::Allow,
+            "an allowlisted tool must stay allowed under Grok's naming"
+        );
+    }
+
+    #[test]
+    fn glob_rule_restriction_still_applies_across_spellings() {
+        let policy = McpPolicy::from_config(vec![PolicyRule {
+            tool: "mcp__fs__write".to_owned(),
+            restricted_paths: vec!["/etc/**".to_owned()],
+        }]);
+        let decision = policy.evaluate(
+            "fs__write",
+            &json!({"path": "/etc/passwd"}),
+            McpDefaultPolicy::Allow,
+        );
+        assert_eq!(
+            decision,
+            HookDecision::Block,
+            "a restriction must not be dodged by using another spelling"
+        );
+    }
+
+    #[test]
+    fn cel_allow_rule_matches_grok_tool_name() {
+        use sanctum_types::config::{CelRuleAction, McpCelRule};
+
+        let cel_rules = vec![McpCelRule {
+            expression: r#"tool_name.startsWith("mcp__narsil__")"#.to_owned(),
+            action: CelRuleAction::Allow,
+        }];
+        let policy = McpPolicy::from_config_rules(&[], &cel_rules);
+        let decision = policy.evaluate(
+            "narsil__find_symbols",
+            &json!({"pattern": "foo"}),
+            McpDefaultPolicy::Deny,
+        );
+        assert_eq!(decision, HookDecision::Allow);
+    }
+
+    #[test]
+    fn cel_deny_rule_wins_over_an_allow_on_another_alias() {
+        use sanctum_types::config::{CelRuleAction, McpCelRule};
+
+        let cel_rules = vec![
+            McpCelRule {
+                expression: r#"tool_name.startsWith("mcp__")"#.to_owned(),
+                action: CelRuleAction::Allow,
+            },
+            McpCelRule {
+                expression: r#"tool_name == "danger__exec""#.to_owned(),
+                action: CelRuleAction::Deny,
+            },
+        ];
+        let policy = McpPolicy::from_config_rules(&[], &cel_rules);
+        let decision = policy.evaluate(
+            "mcp__danger__exec",
+            &json!({"cmd": "rm"}),
+            McpDefaultPolicy::Allow,
+        );
+        assert_eq!(
+            decision,
+            HookDecision::Block,
+            "the strictest verdict across aliases must win"
+        );
     }
 }

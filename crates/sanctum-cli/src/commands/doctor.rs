@@ -84,6 +84,14 @@ pub fn run() -> Result<(), CliError> {
             name: "Claude hooks",
             result: check_claude_hooks(),
         },
+        Check {
+            name: "Grok hooks",
+            result: check_agent_hooks(".grok/hooks/sanctum.json", "sanctum hooks install grok"),
+        },
+        Check {
+            name: "Cursor hooks",
+            result: check_agent_hooks(".cursor/hooks.json", "sanctum hooks install cursor"),
+        },
     ];
 
     let mut pass_count: u32 = 0;
@@ -153,20 +161,10 @@ fn check_daemon_reachable() -> CheckResult {
 
 /// Check for a valid configuration file.
 fn check_config(paths: &WellKnownPaths) -> CheckResult {
-    // Check ~/.sanctum/config.toml first, then the platform config dir.
-    let home_config = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .map(|h| h.join(".sanctum/config.toml"));
-
-    let platform_config = paths.config_dir.join("config.toml");
-
-    let config_path = if home_config.as_ref().is_some_and(|p| p.exists()) {
-        home_config
-    } else if platform_config.exists() {
-        Some(platform_config)
-    } else {
-        None
-    };
+    // One resolver decides where the global config lives, so a config this
+    // check calls healthy is the same file the hooks read.
+    let global_config = paths.global_config_path();
+    let config_path = global_config.exists().then_some(global_config);
 
     let Some(path) = config_path else {
         return CheckResult::Warn("no config file found (using defaults)".to_string());
@@ -286,6 +284,35 @@ fn check_claude_hooks() -> CheckResult {
                     "not installed (settings.json exists but does not reference sanctum)"
                         .to_string(),
                 )
+            }
+        },
+    )
+}
+
+/// Check that an agent's hook file exists and invokes Sanctum.
+///
+/// Every agent on the machine needs its own hook registration: an installation
+/// that covers only Claude Code leaves Grok and Cursor running unguarded on the
+/// same repositories, which is exactly the gap this check makes visible.
+fn check_agent_hooks(relative_path: &str, install_hint: &str) -> CheckResult {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return CheckResult::Warn("cannot determine HOME directory".to_string());
+    };
+    let path = home.join(relative_path);
+
+    if !path.exists() {
+        return CheckResult::Warn(format!("not installed — run: {install_hint}"));
+    }
+
+    std::fs::read_to_string(&path).map_or_else(
+        |_| CheckResult::Warn(format!("cannot read ~/{relative_path}")),
+        |contents| {
+            if contents.contains("sanctum hook") {
+                CheckResult::Pass("installed".to_string())
+            } else {
+                CheckResult::Warn(format!(
+                    "~/{relative_path} exists but does not reference sanctum — run: {install_hint}"
+                ))
             }
         },
     )

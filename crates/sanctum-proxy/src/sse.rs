@@ -486,6 +486,7 @@ const MAX_PENDING_FRAMES: usize = 1024;
 
 #[derive(Default)]
 struct DeltaChannel {
+    structured_arguments: bool,
     text: String,
     fragments: Vec<Fragment>,
 }
@@ -498,6 +499,7 @@ struct Fragment {
 }
 
 struct PendingFrame {
+    modified: bool,
     wire_len: usize,
     fields: Vec<String>,
     data: Option<String>,
@@ -584,7 +586,7 @@ fn visit_deltas(json: &Value, mut visit: impl FnMut(String, String, &str)) {
 pub fn redact_sse_stream(body: &str) -> Result<(String, usize), ProxyError> {
     let mut processor = SseStreamingProcessor::new();
     let mut output = processor.push_bytes(body.as_bytes())?;
-    output.extend(processor.finish());
+    output.extend(processor.finish()?);
     if processor.total_redactions() == 0 && processor.frame.is_empty() {
         Ok((body.to_owned(), 0))
     } else {
@@ -830,11 +832,11 @@ impl SseStreamingProcessor {
     }
 
     /// SSE discards a trailing frame without a dispatching blank line at EOF.
-    pub fn finish(&mut self) -> Vec<u8> {
+    pub fn finish(&mut self) -> Result<Vec<u8>, ProxyError> {
         let mut out = Vec::new();
-        self.close_channels(|_| true);
+        self.close_channels(|_| true)?;
         self.emit_ready(&mut out);
-        out
+        Ok(out)
     }
 
     fn process_frame(&mut self, frame: &str, out: &mut Vec<u8>) -> Result<(), ProxyError> {
@@ -864,51 +866,27 @@ impl SseStreamingProcessor {
             }
         }
         let data = (!data_lines.is_empty()).then(|| data_lines.join("\n"));
-        let json = data
+        let mut json = data
             .as_deref()
             .and_then(|value| serde_json::from_str::<Value>(value).ok());
-        let frame_index = self.first_frame + self.pending.len();
         let mut complete = Vec::new();
-        if let Some(ref json) = json {
+        let modified = if let Some(ref mut json) = json {
             let event = SseEvent {
                 event_type,
                 data: data.as_deref().unwrap_or_default().to_owned(),
             };
             self.usage.observe(&event, json);
-            visit_deltas(json, |channel, pointer, text| {
-                if text.is_empty() {
-                    return;
-                }
-                if text.starts_with(char::is_whitespace)
-                    && self.channels.get(&channel).is_some_and(|lane| {
-                        lane.fragments
-                            .last()
-                            .is_some_and(|last| last.frame < frame_index)
-                            && safe_at_space(&lane.text)
-                    })
-                {
-                    self.close_channel(&channel);
-                }
-                let lane = self.channels.entry(channel.clone()).or_default();
-                let start = lane.text.len();
-                lane.text.push_str(text);
-                lane.fragments.push(Fragment {
-                    frame: frame_index,
-                    pointer,
-                    start,
-                    end: lane.text.len(),
-                });
-                if text.ends_with(char::is_whitespace) && safe_at_space(&lane.text) {
-                    complete.push(channel);
-                }
-            });
-        }
+            self.queue_deltas(json, &mut complete)
+        } else {
+            false
+        };
         let closed_prefixes = json
             .as_ref()
             .map(closed_channel_prefixes)
             .unwrap_or_default();
         let done = data.as_deref() == Some("[DONE]");
         self.pending.push_back(PendingFrame {
+            modified,
             wire_len: frame.len() + 2,
             fields,
             data,
@@ -918,7 +896,7 @@ impl SseStreamingProcessor {
             if self.channels.get(&channel).is_some_and(|lane| {
                 lane.text.ends_with(char::is_whitespace) && safe_at_space(&lane.text)
             }) {
-                self.close_channel(&channel);
+                self.close_text_channel(&channel);
             }
         }
         if done || !closed_prefixes.is_empty() {
@@ -926,13 +904,69 @@ impl SseStreamingProcessor {
                 done || closed_prefixes
                     .iter()
                     .any(|prefix| name.starts_with(prefix))
-            });
+            })?;
         }
         self.emit_ready(out);
         Ok(())
     }
 
-    fn close_channels(&mut self, matching: impl Fn(&str) -> bool) {
+    // Hold JSON-encoded arguments until the tool call closes. Lexical word breaks
+    // inside serialized JSON do not establish boundaries between its decoded fields.
+    fn queue_deltas(&mut self, json: &mut Value, complete: &mut Vec<String>) -> bool {
+        let frame_index = self.first_frame + self.pending.len();
+        let mut pointers = Vec::new();
+        visit_deltas(json, |channel, pointer, text| {
+            if text.is_empty() {
+                return;
+            }
+            let structured = pointer.ends_with("/arguments")
+                || pointer == "/delta/partial_json"
+                || (pointer == "/delta"
+                    && json["type"] == "response.function_call_arguments.delta");
+            if !structured
+                && text.starts_with(char::is_whitespace)
+                && self.channels.get(&channel).is_some_and(|lane| {
+                    lane.fragments
+                        .last()
+                        .is_some_and(|last| last.frame < frame_index)
+                        && safe_at_space(&lane.text)
+                })
+            {
+                self.close_text_channel(&channel);
+            }
+            let lane = self.channels.entry(channel.clone()).or_default();
+            lane.structured_arguments = structured;
+            let start = lane.text.len();
+            lane.text.push_str(text);
+            pointers.push(pointer.clone());
+            lane.fragments.push(Fragment {
+                frame: frame_index,
+                pointer,
+                start,
+                end: lane.text.len(),
+            });
+            if !structured && text.ends_with(char::is_whitespace) && safe_at_space(&lane.text) {
+                complete.push(channel);
+            }
+        });
+
+        // Each delta will be inspected after reassembly. Mask those leaves while
+        // scanning metadata so an incomplete JSON argument is never rewritten as prose.
+        let saved: Vec<_> = pointers
+            .into_iter()
+            .filter_map(|path| json.pointer_mut(&path).map(|v| (path, v.take())))
+            .collect();
+        let before = self.total_redactions;
+        scrub_json(json, &mut self.total_redactions);
+        for (path, value) in saved {
+            if let Some(slot) = json.pointer_mut(&path) {
+                *slot = value;
+            }
+        }
+        self.total_redactions != before
+    }
+
+    fn close_channels(&mut self, matching: impl Fn(&str) -> bool) -> Result<(), ProxyError> {
         let names: Vec<_> = self
             .channels
             .keys()
@@ -940,11 +974,49 @@ impl SseStreamingProcessor {
             .cloned()
             .collect();
         for name in names {
-            self.close_channel(&name);
+            if self
+                .channels
+                .get(&name)
+                .is_some_and(|lane| lane.structured_arguments)
+            {
+                if let Some(channel) = self.channels.remove(&name) {
+                    self.redact_arguments(channel)?;
+                }
+            } else {
+                self.close_text_channel(&name);
+            }
         }
+        Ok(())
     }
 
-    fn close_channel(&mut self, name: &str) {
+    fn redact_arguments(&mut self, channel: DeltaChannel) -> Result<(), ProxyError> {
+        let mut document: Value = serde_json::from_str(&channel.text).map_err(|_| {
+            ProxyError::Upstream("incomplete or invalid streamed tool argument JSON".to_owned())
+        })?;
+        let before = self.total_redactions;
+        scrub_json(&mut document, &mut self.total_redactions);
+        if before == self.total_redactions {
+            return Ok(());
+        }
+
+        // Put one complete sanitized document in the first argument delta and retain
+        // every later frame and its metadata. Clients concatenate these strings.
+        let mut sanitized = document.to_string();
+        for fragment in channel.fragments {
+            let frame = &mut self.pending[fragment.frame - self.first_frame];
+            if let Some(value) = frame
+                .json
+                .as_mut()
+                .and_then(|v| v.pointer_mut(&fragment.pointer))
+            {
+                *value = Value::String(std::mem::take(&mut sanitized));
+                frame.modified = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn close_text_channel(&mut self, name: &str) {
         if let Some(channel) = self.channels.remove(name) {
             let matches = credential_ranges(&channel.text);
             self.total_redactions += matches.len();
@@ -968,12 +1040,14 @@ impl SseStreamingProcessor {
                     cursor = hit.end.min(fragment.end);
                 }
                 replacement.push_str(&channel.text[cursor..fragment.end]);
-                if let Some(value) = self.pending[fragment.frame - self.first_frame]
+                let frame = &mut self.pending[fragment.frame - self.first_frame];
+                if let Some(value) = frame
                     .json
                     .as_mut()
                     .and_then(|v| v.pointer_mut(&fragment.pointer))
                 {
                     *value = Value::String(replacement);
+                    frame.modified = true;
                 }
             }
         }
@@ -995,9 +1069,12 @@ impl SseStreamingProcessor {
                 out.extend_from_slice(field.as_bytes());
                 out.push(b'\n');
             }
-            let data = if let Some(mut json) = frame.json {
-                scrub_json(&mut json, &mut self.total_redactions);
-                Some(json.to_string())
+            let data = if let Some(json) = frame.json {
+                if frame.modified {
+                    Some(json.to_string())
+                } else {
+                    frame.data
+                }
             } else {
                 frame
                     .data
@@ -1113,7 +1190,35 @@ fn scrub_json(json: &mut Value, count: &mut usize) {
     match json {
         Value::String(s) => *s = scrub_string(s, count),
         Value::Object(map) => {
-            for value in map.values_mut() {
+            for (name, value) in map {
+                // Some credentials have no recognizable prefix of their own. Keep key
+                // context for detection while changing only the decoded JSON value.
+                if name.eq_ignore_ascii_case("aws_secret_access_key") {
+                    if let Value::String(text) = value {
+                        const PREFIX: &str = "aws_secret_access_key=";
+                        if let Some(hit) = credential_ranges(&format!("{PREFIX}{text}"))
+                            .into_iter()
+                            .find(|hit| hit.start == 0 && hit.end > PREFIX.len())
+                        {
+                            text.replace_range(..hit.end - PREFIX.len(), &hit.replacement);
+                            *count += 1;
+                        }
+                    }
+                }
+                // Responses API completion frames can repeat the full serialized arguments.
+                if name == "arguments" {
+                    if let Some(mut inner) = value
+                        .as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    {
+                        let before = *count;
+                        scrub_json(&mut inner, count);
+                        if *count != before {
+                            *value = Value::String(inner.to_string());
+                        }
+                        continue;
+                    }
+                }
                 scrub_json(value, count);
             }
         }
@@ -1460,7 +1565,7 @@ mod tests {
         let out4 = proc.push_bytes(c4).unwrap();
         assert!(String::from_utf8_lossy(&out4).contains("[DONE]"));
 
-        let _tail = proc.finish();
+        let _tail = proc.finish().unwrap();
         let usage = proc.current_usage(Some(Provider::OpenAI), None);
         let usage = usage.expect("usage must be captured incrementally");
         assert_eq!(usage.input_tokens, 100);
@@ -1533,9 +1638,12 @@ mod tests {
     fn split_tool_arguments_and_secondary_gemini_parts_are_scanned() {
         let mut stream = SseStreamingProcessor::new();
         let mut output = Vec::new();
-        for part in ["sk-proj-abcdefghij", "0123456789abcdef "] {
+        for (part, arguments) in [
+            ("sk-proj-abcdefghij", r#"{"key":"sk-proj-abcdefghij"#),
+            ("0123456789abcdef ", r#"0123456789abcdef"}"#),
+        ] {
             let json = serde_json::json!({
-                "choices":[{"index":1,"delta":{"tool_calls":[{"index":2,"function":{"arguments":part}}]}}],
+                "choices":[{"index":1,"delta":{"tool_calls":[{"index":2,"function":{"arguments":arguments}}]}}],
                 "candidates":[{"index":1,"content":{"parts":[{"text":"safe "},{"text":part}]}}]
             });
             output.extend(
@@ -1544,12 +1652,124 @@ mod tests {
                     .unwrap(),
             );
         }
+        output.extend(stream.finish().unwrap());
         let output = String::from_utf8(output).unwrap();
         assert_eq!(output.matches("[REDACTED:OpenAI API Key:").count(), 2);
         assert!(!output.contains("abcdefghij"));
         for event in parse_sse_events(&output) {
             serde_json::from_str::<Value>(&event.data).unwrap();
         }
+    }
+
+    #[test]
+    fn interleaved_tool_arguments_remain_valid_after_redacting_decoded_values() {
+        let mut stream = SseStreamingProcessor::new();
+        let mut output = Vec::new();
+        let clean = [r#"  { "tag": "#, r#""case \"B\"" }  "#];
+        let protected = [
+            r#"{"headers":{"Authorization":"B\u0065a"#,
+            r#"rer exampleexampleexampleexample"},"enabled":true,"AWS_SECRET_ACCESS_KEY":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        ];
+        for fragments in [
+            [(0, protected[0]), (1, clean[0])],
+            [(1, clean[1]), (0, protected[1])],
+        ] {
+            let calls: Vec<_> = fragments.iter().map(|(index, arguments)| serde_json::json!({"index":index, "function":{"arguments":arguments}})).collect();
+            let event = serde_json::json!({"choices":[{"index":0, "delta":{"tool_calls":calls}}]});
+            assert!(stream
+                .push_bytes(format!("data: {event}\n\n").as_bytes())
+                .unwrap()
+                .is_empty());
+        }
+        output.extend(stream.push_bytes(b"data: [DONE]\n\n").unwrap());
+        let events = parse_sse_events(std::str::from_utf8(&output).unwrap());
+        let mut args = [String::new(), String::new()];
+        let mut clean_fragments = Vec::new();
+        for event in &events[..2] {
+            let json: Value = serde_json::from_str(&event.data).unwrap();
+            for call in json["choices"][0]["delta"]["tool_calls"]
+                .as_array()
+                .unwrap()
+            {
+                let i = usize::try_from(call["index"].as_u64().unwrap()).unwrap();
+                let part = call["function"]["arguments"].as_str().unwrap();
+                args[i].push_str(part);
+                if i == 1 {
+                    clean_fragments.push(part.to_owned());
+                }
+            }
+        }
+        let decoded: Value = serde_json::from_str(&args[0]).unwrap();
+        assert!(decoded["headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .starts_with("[REDACTED:Bearer Token:"));
+        assert_eq!(decoded["enabled"], true);
+        assert!(decoded["AWS_SECRET_ACCESS_KEY"]
+            .as_str()
+            .unwrap()
+            .starts_with("[REDACTED:AWS Secret Access Key:"));
+        assert!(!args[0].contains("exampleexample"));
+        assert_eq!(clean_fragments, clean);
+    }
+
+    #[test]
+    fn anthropic_and_responses_tool_arguments_are_decoded_before_redaction() {
+        let args = format!(
+            r#"{{"token":"sk\u002d{}","notes":["café"]}}"#,
+            "abc123".repeat(6)
+        );
+        let cases = [
+            (
+                serde_json::json!({"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":args}}),
+                serde_json::json!({"type":"content_block_stop","index":3}),
+                "/delta/partial_json",
+            ),
+            (
+                serde_json::json!({"type":"response.function_call_arguments.delta","output_index":2,"delta":args}),
+                serde_json::json!({"type":"response.function_call_arguments.done","output_index":2,"arguments":args}),
+                "/delta",
+            ),
+        ];
+        for (delta, done, path) in cases {
+            let mut stream = SseStreamingProcessor::new();
+            assert!(stream
+                .push_bytes(format!("data: {delta}\n\n").as_bytes())
+                .unwrap()
+                .is_empty());
+            let output = stream
+                .push_bytes(format!("data: {done}\n\n").as_bytes())
+                .unwrap();
+            let frames = parse_sse_events(std::str::from_utf8(&output).unwrap());
+            for (i, frame) in frames.iter().enumerate() {
+                let json: Value = serde_json::from_str(&frame.data).unwrap();
+                if let Some(text) = json
+                    .pointer(if i == 0 { path } else { "/arguments" })
+                    .and_then(Value::as_str)
+                {
+                    let doc: Value = serde_json::from_str(text).unwrap();
+                    assert!(doc["token"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("[REDACTED:OpenAI API Key:"));
+                    assert_eq!(doc["notes"][0], "café");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unfinished_tool_arguments_obey_the_queue_limits_and_fail_closed_on_eof() {
+        let mut stream = SseStreamingProcessor::new();
+        let fragment =
+            b"data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{ \"}\n\n";
+        assert!(stream.push_bytes(fragment).unwrap().is_empty());
+        assert!(stream.finish().is_err());
+        let mut stream = SseStreamingProcessor::new();
+        for _ in 0..MAX_PENDING_FRAMES {
+            assert!(stream.push_bytes(fragment).unwrap().is_empty());
+        }
+        assert!(stream.push_bytes(fragment).is_err());
     }
 
     #[test]
@@ -1561,7 +1781,7 @@ mod tests {
             .is_err());
         let mut partial = SseStreamingProcessor::new();
         assert!(partial.push_bytes(b"data: unfinished").unwrap().is_empty());
-        assert!(partial.finish().is_empty());
+        assert!(partial.finish().unwrap().is_empty());
         let mut stream = SseStreamingProcessor::new();
         assert!(stream
             .push_bytes(choice(0, "unfinished").as_bytes())

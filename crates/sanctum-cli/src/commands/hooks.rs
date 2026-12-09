@@ -390,7 +390,7 @@ fn build_grok_hooks_json() -> serde_json::Value {
     let handler = |action: &str| {
         serde_json::json!([{
             "type": "command",
-            "command": hook_command(action),
+            "command": format!("{} --harness grok", hook_command(action)),
             "timeout": 10
         }])
     };
@@ -402,7 +402,7 @@ fn build_grok_hooks_json() -> serde_json::Value {
                     "hooks": handler("pre-bash")
                 },
                 {
-                    "matcher": "search_replace|create_file|write_file|Write|Edit|MultiEdit|NotebookEdit",
+                    "matcher": "search_replace|create_file|write_file|write|Write|Edit|MultiEdit|NotebookEdit",
                     "hooks": handler("pre-write")
                 },
                 {
@@ -418,6 +418,10 @@ fn build_grok_hooks_json() -> serde_json::Value {
                 {
                     "matcher": "run_terminal_cmd|run_terminal_command|bash|Bash",
                     "hooks": handler("post-bash")
+                },
+                {
+                    "matcher": "mcp__.*|.*__.*|use_tool",
+                    "hooks": handler("post-mcp")
                 }
             ]
         }
@@ -615,7 +619,7 @@ fn install_grok_hooks() -> Result<(), CliError> {
     {
         println!("Grok CLI hooks installed.");
         println!("  Location: {}", path.display());
-        println!("  Global hooks are always trusted; project hooks need /hooks-trust.");
+        println!("  Review this workspace, then grant folder trust in Grok to activate hooks.");
     }
     Ok(())
 }
@@ -1130,9 +1134,16 @@ mod tests {
             })
             .collect();
 
-        for action in ["pre-bash", "pre-write", "pre-read", "pre-mcp", "post-bash"] {
+        for action in [
+            "pre-bash",
+            "pre-write",
+            "pre-read",
+            "pre-mcp",
+            "post-bash",
+            "post-mcp",
+        ] {
             assert!(
-                commands.contains(&format!("sanctum hook {action}")),
+                commands.contains(&format!("sanctum hook {action} --harness grok")),
                 "Grok hooks must register {action}"
             );
         }
@@ -1152,6 +1163,9 @@ mod tests {
         assert!(matchers.iter().any(|m| m.contains("run_terminal_cmd")));
         assert!(matchers.iter().any(|m| m.contains("read_file")));
         assert!(matchers.iter().any(|m| m.contains("search_replace")));
+        assert!(matchers
+            .iter()
+            .any(|m| m.split('|').any(|name| name == "write")));
         // Grok names MCP tools `server__tool`, with no `mcp__` prefix.
         assert!(
             matchers.iter().any(|m| m.contains(".*__.*")),

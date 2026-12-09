@@ -223,16 +223,16 @@ fn try_acquire_reaper_slot() -> Result<(), String> {
 /// Decide whether a notification at `level` should be dropped by the rate
 /// limiter. `ThreatLevel::Critical` ALWAYS bypasses rate limiting so an
 /// Info/Warning flood can never suppress a critical alert.
-fn should_rate_limit(level: ThreatLevel, now_ms: u64) -> bool {
+fn should_rate_limit(level: ThreatLevel, now_ms: u64, last_notification: &AtomicU64) -> bool {
     if level == ThreatLevel::Critical {
         return false;
     }
 
-    let last = LAST_NOTIFICATION.load(Ordering::Acquire);
+    let last = last_notification.load(Ordering::Acquire);
     if now_ms.saturating_sub(last) < MIN_NOTIFICATION_INTERVAL_MS {
         return true;
     }
-    LAST_NOTIFICATION
+    last_notification
         .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
 }
@@ -260,7 +260,7 @@ pub fn notify_threat(event: &ThreatEvent) {
         .unwrap_or_default()
         .as_millis() as u64;
 
-    if should_rate_limit(event.level, now_ms) {
+    if should_rate_limit(event.level, now_ms, &LAST_NOTIFICATION) {
         return;
     }
 
@@ -806,21 +806,39 @@ mod tests {
 
     #[test]
     fn rapid_non_critical_notifications_are_rate_limited_but_critical_bypasses() {
-        // Reset the atomic to a known state so this test is independent
-        LAST_NOTIFICATION.store(0, Ordering::Relaxed);
+        let last_notification = AtomicU64::new(0);
 
         let now = 10_000;
-        // First Warning notification goes through and updates LAST_NOTIFICATION
-        assert!(!should_rate_limit(ThreatLevel::Warning, now));
-        assert_eq!(LAST_NOTIFICATION.load(Ordering::Relaxed), now);
+        assert!(!should_rate_limit(
+            ThreatLevel::Warning,
+            now,
+            &last_notification
+        ));
+        assert_eq!(last_notification.load(Ordering::Relaxed), now);
 
         // Immediate Info/Warning within 1000ms is rate-limited
-        assert!(should_rate_limit(ThreatLevel::Info, now + 10));
-        assert!(should_rate_limit(ThreatLevel::Warning, now + 50));
+        assert!(should_rate_limit(
+            ThreatLevel::Info,
+            now + 10,
+            &last_notification
+        ));
+        assert!(should_rate_limit(
+            ThreatLevel::Warning,
+            now + 50,
+            &last_notification
+        ));
 
         // Critical MUST bypass rate limiting even during an Info/Warning flood!
-        assert!(!should_rate_limit(ThreatLevel::Critical, now + 10));
-        assert!(!should_rate_limit(ThreatLevel::Critical, now + 11));
+        assert!(!should_rate_limit(
+            ThreatLevel::Critical,
+            now + 10,
+            &last_notification
+        ));
+        assert!(!should_rate_limit(
+            ThreatLevel::Critical,
+            now + 11,
+            &last_notification
+        ));
     }
 
     #[test]

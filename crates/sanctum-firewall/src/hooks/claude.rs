@@ -1557,7 +1557,7 @@ pub fn pre_bash_with_configs(input: &HookInput, configs: &PackageManagerConfigs)
         {
             return HookOutput::block(
                 "Blocked: environment-dumping commands may leak secrets\n\
-                 To proceed: run this command directly in your terminal (outside Claude Code)"
+                 To proceed: read only the non-sensitive settings this task requires."
                     .to_owned(),
             );
         }
@@ -1587,7 +1587,7 @@ pub fn pre_bash_with_configs(input: &HookInput, configs: &PackageManagerConfigs)
             if is_sensitive {
                 return HookOutput::block(format!(
                     "Blocked: command references sensitive environment variable ${env_ref}\n\
-                     To proceed: run this command directly in your terminal (outside Claude Code)"
+                     To proceed: read only the non-sensitive settings this task requires."
                 ));
             }
         }
@@ -1597,7 +1597,7 @@ pub fn pre_bash_with_configs(input: &HookInput, configs: &PackageManagerConfigs)
         if let Some(reason) = is_script_env_access(&normalised) {
             return HookOutput::block(format!(
                 "Blocked: {reason} may leak secrets\n\
-                 To proceed: run this command directly in your terminal (outside Claude Code)"
+                 To proceed: read only the non-sensitive settings this task requires."
             ));
         }
         let lower_raw = parsed.raw.to_ascii_lowercase();
@@ -1620,7 +1620,7 @@ pub fn pre_bash_with_configs(input: &HookInput, configs: &PackageManagerConfigs)
         if script_env_leak {
             return HookOutput::block(format!(
                 "Blocked: inline '{}' full environment dump may leak secrets\n\
-                 To proceed: run this command directly in your terminal (outside Claude Code)",
+                 To proceed: read only the non-sensitive settings this task requires.",
                 parsed.name
             ));
         }
@@ -1632,7 +1632,7 @@ pub fn pre_bash_with_configs(input: &HookInput, configs: &PackageManagerConfigs)
             if contains_env_var_ref(&normalised, var) {
                 return HookOutput::block(format!(
                     "Blocked: echoing sensitive environment variable {var}\n\
-                     To proceed: run this command directly in your terminal (outside Claude Code)"
+                     To proceed: read only the non-sensitive settings this task requires."
                 ));
             }
         }
@@ -1641,14 +1641,14 @@ pub fn pre_bash_with_configs(input: &HookInput, configs: &PackageManagerConfigs)
     if let Some(reason) = is_script_env_access(&normalised) {
         return HookOutput::block(format!(
             "Blocked: {reason} may leak secrets\n\
-             To proceed: run this command directly in your terminal (outside Claude Code)"
+             To proceed: read only the non-sensitive settings this task requires."
         ));
     }
 
     if is_env_dump(command) {
         return HookOutput::block(
             "Blocked: environment-dumping commands may leak secrets\n\
-             To proceed: run this command directly in your terminal (outside Claude Code)"
+             To proceed: read only the non-sensitive settings this task requires."
                 .to_owned(),
         );
     }
@@ -1724,7 +1724,7 @@ pub fn pre_bash_with_configs(input: &HookInput, configs: &PackageManagerConfigs)
                 });
             let msg = format!(
                 "Blocked: command contains embedded credential values ({})\n\
-                 To proceed: verify and run this command directly in your terminal (outside Claude Code)",
+                 To proceed: remove embedded credentials from the command.",
                 types.join(", ")
             );
             if hook_blocks(bash_secret_action) {
@@ -1783,7 +1783,7 @@ pub fn pre_bash_with_configs(input: &HookInput, configs: &PackageManagerConfigs)
         if has_cred_pattern {
             return HookOutput::block(
                 "Blocked: network exfiltration command combined with credential file access\n\
-                 To proceed: run this command directly in your terminal (outside Claude Code)"
+                 To proceed: use a non-sensitive input file for the transfer."
                     .to_owned(),
             );
         }
@@ -1796,7 +1796,7 @@ pub fn pre_bash_with_configs(input: &HookInput, configs: &PackageManagerConfigs)
     if normalised_lower.contains("/proc/") && normalised_lower.contains("/environ") {
         return HookOutput::block(
             "Blocked: reading /proc/*/environ dumps process environment variables which may contain secrets\n\
-             To proceed: run this command directly in your terminal (outside Claude Code)".to_owned(),
+             To proceed: read only the non-sensitive settings this task requires.".to_owned(),
         );
     }
 
@@ -2206,7 +2206,7 @@ pub fn pre_write_with_configs(input: &HookInput, configs: &PackageManagerConfigs
         {
             return HookOutput::block(
                 "Blocked: writing .pth files is a known supply chain attack vector\n\
-                 To proceed: verify and run this command directly in your terminal (outside Claude Code)"
+                 To proceed: choose a destination outside protected startup and persistence paths."
                     .to_owned(),
             );
         }
@@ -2219,7 +2219,7 @@ pub fn pre_write_with_configs(input: &HookInput, configs: &PackageManagerConfigs
         if cp_lower.ends_with("sitecustomize.py") || cp_lower.ends_with("usercustomize.py") {
             return HookOutput::block(
                 "Blocked: writing sitecustomize.py/usercustomize.py is a known supply chain attack vector\n\
-                 To proceed: verify and run this command directly in your terminal (outside Claude Code)"
+                 To proceed: choose a destination outside protected startup and persistence paths."
                     .to_owned(),
             );
         }
@@ -2238,7 +2238,7 @@ pub fn pre_write_with_configs(input: &HookInput, configs: &PackageManagerConfigs
             {
                 return HookOutput::block(format!(
                     "Blocked: writing to high-risk persistence path '{file_path}' is not permitted\n\
-                     To proceed: verify and run this command directly in your terminal (outside Claude Code)"
+                     To proceed: choose a destination outside protected startup and persistence paths."
                 ));
             }
         }
@@ -7204,10 +7204,10 @@ mod tests {
         // here we verify the extraction is correct.
     }
 
-    // ---- M17: Block messages include bypass instructions ----
+    // ---- M17: Block messages explain how to proceed safely ----
 
     #[test]
-    fn test_block_message_includes_bypass() {
+    fn test_block_message_includes_remediation() {
         // Test credential file access block
         let output = pre_bash(&bash_input("cat ~/.ssh/id_rsa"));
         assert_eq!(output.decision, HookDecision::Block);
@@ -7223,7 +7223,7 @@ mod tests {
         let msg2 = output2.message.as_deref().unwrap_or("");
         assert!(
             msg2.contains("To proceed:"),
-            "env var block should include bypass instruction"
+            "env var block should include remediation guidance"
         );
 
         // Test env dump block
@@ -7232,7 +7232,7 @@ mod tests {
         let msg3 = output3.message.as_deref().unwrap_or("");
         assert!(
             msg3.contains("To proceed:"),
-            "env dump block should include bypass instruction"
+            "env dump block should include remediation guidance"
         );
 
         // Test D7 block
@@ -7267,7 +7267,7 @@ mod tests {
         let msg6 = output6.message.as_deref().unwrap_or("");
         assert!(
             msg6.contains("To proceed:"),
-            "pre_write block should include bypass instruction"
+            "pre_write block should include remediation guidance"
         );
     }
 

@@ -32,13 +32,15 @@ pub fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::Fil
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = options.open(path).map_err(|err| {
-        #[cfg(unix)]
+    let opened = options.open(path);
+    #[cfg(unix)]
+    let opened = opened.map_err(|err| {
         if err.raw_os_error() == Some(nix::libc::ELOOP) {
             return Error::new(ErrorKind::InvalidInput, "file is a symlink");
         }
         err
-    })?;
+    });
+    let file = opened?;
     let metadata = file.metadata()?;
     #[cfg(windows)]
     {
@@ -94,18 +96,22 @@ pub fn safe_append_open(path: &Path) -> io::Result<File> {
 
     #[cfg(windows)]
     {
-        if path.exists() {
-            crate::windows_security::reject_reparse_point(path)?;
-        }
-        // LockFileEx needs read or write access in addition to append access.
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, WRITE_DAC,
+        };
+
+        // Read access permits LockFileEx. Limiting writes to append preserves atomic appends.
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
+            .access_mode(FILE_GENERIC_READ | FILE_APPEND_DATA | WRITE_DAC)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        crate::windows_security::restrict_path_to_current_user(
-            path,
-            crate::windows_security::acl_access_for_owner_mode(0o600),
+        crate::windows_security::restrict_file_to_current_user(
+            &file,
+            crate::windows_security::WindowsAclAccess::ReadWrite,
         )?;
         Ok(file)
     }
@@ -150,19 +156,34 @@ pub fn safe_create_exclusive(path: &Path) -> io::Result<File> {
 
     #[cfg(windows)]
     {
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        crate::windows_security::reject_reparse_point(path)?;
-        crate::windows_security::restrict_path_to_current_user(
-            path,
-            crate::windows_security::acl_access_for_owner_mode(0o600),
-        )?;
-        Ok(file)
+        create_private_windows_file(path, 0o600)
     }
 
     #[cfg(not(any(unix, windows)))]
     {
         OpenOptions::new().write(true).create_new(true).open(path)
     }
+}
+
+#[cfg(windows)]
+fn create_private_windows_file(path: &Path, owner_mode: u32) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, WRITE_DAC,
+    };
+
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode(GENERIC_WRITE | WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    crate::windows_security::restrict_file_to_current_user(
+        &file,
+        crate::windows_security::acl_access_for_owner_mode(owner_mode),
+    )?;
+    Ok(file)
 }
 
 /// Write a security-sensitive file with owner-only permissions.
@@ -212,7 +233,7 @@ pub fn write_private_file(path: &Path, data: &[u8], owner_mode: u32) -> io::Resu
         })?;
         ensure_secure_dir(parent)?;
 
-        let open_exclusive = || OpenOptions::new().write(true).create_new(true).open(path);
+        let open_exclusive = || create_private_windows_file(path, owner_mode);
 
         let mut file = match open_exclusive() {
             Ok(file) => file,
@@ -225,12 +246,6 @@ pub fn write_private_file(path: &Path, data: &[u8], owner_mode: u32) -> io::Resu
         };
         file.write_all(data)?;
         file.sync_all()?;
-        drop(file);
-        crate::windows_security::reject_reparse_point(path)?;
-        crate::windows_security::restrict_path_to_current_user(
-            path,
-            crate::windows_security::acl_access_for_owner_mode(owner_mode),
-        )?;
     }
 
     #[cfg(not(any(unix, windows)))]

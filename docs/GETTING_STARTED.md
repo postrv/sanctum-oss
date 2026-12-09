@@ -86,7 +86,7 @@ tool calls through Sanctum's AI firewall. The hooks intercept:
 - **pre-write**: blocks credentials from being written to files
 - **pre-read**: blocks reading of sensitive files (SSH keys, `.env`, etc.)
 - **pre-mcp**: audits MCP tool calls against policy rules
-- **post-bash**: monitors command output for credential leakage
+- **post-bash**: monitors command output for credential leakage Grok Build loads these hooks after you trust the workspace. Use `grok inspect --json` in the workspace to check the active hooks.
 
 ## Step 5: Verify your setup
 

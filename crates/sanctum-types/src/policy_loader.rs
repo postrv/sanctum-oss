@@ -211,13 +211,10 @@ pub fn load_effective_config_from(
                 // canonicalize() returns verbatim drive or UNC paths. Match the
                 // ordinary absolute spelling used in a workstation's config.
                 let rest = raw.strip_prefix(r"\\?\")?;
-                let unc;
-                let ordinary = if let Some(share) = rest.strip_prefix(r"UNC\") {
-                    unc = format!(r"\\{share}");
-                    unc.as_str()
-                } else {
-                    rest
-                };
+                let unc = rest
+                    .strip_prefix(r"UNC\")
+                    .map(|share| format!(r"\\{share}"));
+                let ordinary = unc.as_deref().unwrap_or(rest);
                 effective.repos.iter().find_map(|(key, policy)| {
                     (Path::new(key) == Path::new(ordinary)).then_some(policy)
                 })

@@ -729,11 +729,14 @@ impl StreamingProxyResponse {
         }
 
         if stream_err.is_none() {
-            let tail = processor.finish();
-            if !tail.is_empty() {
-                if let Err(e) = write_http_chunk(writer, &tail, write_timeout).await {
-                    stream_err = Some(e);
+            match processor.finish() {
+                Ok(tail) if !tail.is_empty() => {
+                    if let Err(e) = write_http_chunk(writer, &tail, write_timeout).await {
+                        stream_err = Some(e);
+                    }
                 }
+                Ok(_) => {}
+                Err(e) => stream_err = Some(e),
             }
         }
         let total_redactions = processor.total_redactions();

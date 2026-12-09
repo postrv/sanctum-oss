@@ -29,17 +29,6 @@ pub enum WindowsAclAccess {
     DirectoryFullControl,
 }
 
-impl WindowsAclAccess {
-    #[cfg(windows)]
-    const fn icacls_rights(self) -> &'static str {
-        match self {
-            Self::Read => "R",
-            Self::ReadWrite => "M",
-            Self::DirectoryFullControl => "(OI)(CI)F",
-        }
-    }
-}
-
 /// Return the access level that corresponds to a Unix-style owner mode.
 #[must_use]
 pub const fn acl_access_for_owner_mode(mode: u32) -> WindowsAclAccess {
@@ -48,16 +37,6 @@ pub const fn acl_access_for_owner_mode(mode: u32) -> WindowsAclAccess {
     } else {
         WindowsAclAccess::ReadWrite
     }
-}
-
-/// Parse `whoami /user /fo csv /nh` output and return the first SID.
-#[must_use]
-pub fn parse_whoami_user_sid_csv(output: &str) -> Option<String> {
-    output.lines().find_map(|line| {
-        parse_csv_line(line)
-            .into_iter()
-            .find(|field| is_user_sid(field))
-    })
 }
 
 /// Build the protected DACL SDDL used for Sanctum named pipes.
@@ -98,24 +77,62 @@ pub fn current_username_for_endpoint() -> Option<String> {
 }
 
 #[cfg(windows)]
-pub fn current_user_sid() -> io::Result<String> {
-    let output = std::process::Command::new("whoami")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "whoami /user failed with status {}",
-            output.status
-        )));
+#[allow(unsafe_code)]
+fn current_user_sid() -> io::Result<String> {
+    use std::ffi::CStr;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidA;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // TokenUser returns a TOKEN_USER with its variable length SID in the same buffer.
+    #[repr(C)]
+    struct TokenBuffer {
+        user: TOKEN_USER,
+        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
     }
-    let stdout = String::from_utf8(output.stdout)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    parse_whoami_user_sid_csv(&stdout).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "whoami output did not include a user SID",
+    let mut buffer = TokenBuffer {
+        user: TOKEN_USER::default(),
+        sid: [0; SECURITY_MAX_SID_SIZE as usize],
+    };
+    let mut token = std::ptr::null_mut();
+    // SAFETY: the pseudo-handle belongs to this process; success returns one owned token handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken succeeded; OwnedHandle closes this handle exactly once.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let size = u32::try_from(std::mem::size_of::<TokenBuffer>())
+        .map_err(|_| io::Error::other("token buffer exceeds Win32 size limit"))?;
+    let mut returned = 0;
+    // SAFETY: buffer has space and alignment for a TOKEN_USER and a maximum-size SID.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            (&raw mut buffer).cast(),
+            size,
+            &raw mut returned,
         )
-    })
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut string_sid = std::ptr::null_mut();
+    // SAFETY: the token buffer stays live while Windows converts its SID to an allocated ASCII string.
+    if unsafe { ConvertSidToStringSidA(buffer.user.User.Sid, &raw mut string_sid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: ConvertSidToStringSidA returned a NUL-terminated string allocated by LocalAlloc.
+    let sid = unsafe { CStr::from_ptr(string_sid.cast()) }
+        .to_str()
+        .map(str::to_owned);
+    unsafe {
+        LocalFree(string_sid.cast());
+    }
+    sid.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[cfg(windows)]
@@ -135,28 +152,98 @@ pub fn reject_reparse_point(path: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub fn restrict_path_to_current_user(path: &Path, access: WindowsAclAccess) -> io::Result<()> {
-    let sid = current_user_sid()?;
-    let grant = format!("*{sid}:{}", access.icacls_rights());
-    let output = std::process::Command::new("icacls")
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &grant])
-        .args([
-            "/remove:g",
-            "*S-1-1-0",
-            "*S-1-5-11",
-            "*S-1-5-32-545",
-            "*S-1-5-4",
-        ])
-        .output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "icacls failed with status {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, WRITE_DAC,
+    };
+
+    let file = std::fs::File::options()
+        .read(true)
+        .access_mode(FILE_READ_ATTRIBUTES | WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    restrict_file_to_current_user(&file, access)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn restrict_file_to_current_user(
+    file: &std::fs::File,
+    access: WindowsAclAccess,
+) -> io::Result<()> {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    };
+
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to set ACL on a reparse point",
+        ));
     }
+    let directory = access == WindowsAclAccess::DirectoryFullControl;
+    if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unexpected object type for ACL",
+        ));
+    }
+    let (flags, rights) = match access {
+        WindowsAclAccess::Read => ("", FILE_GENERIC_READ),
+        // Preserve Windows Modify, including deletion for atomic replacement.
+        WindowsAclAccess::ReadWrite => (
+            "",
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
+        ),
+        WindowsAclAccess::DirectoryFullControl => ("OICI", FILE_ALL_ACCESS),
+    };
+    let sid = current_user_sid()?;
+    let descriptor =
+        CurrentUserSecurityAttributes::from_sddl(&format!("D:P(A;{flags};0x{rights:x};;;{sid})"))?;
+    let mut acl = std::ptr::null_mut();
+    let (mut present, mut defaulted) = (0, 0);
+    // SAFETY: descriptor owns its DACL; all three outputs are valid for this call.
+    if unsafe {
+        GetSecurityDescriptorDacl(
+            descriptor.descriptor,
+            &raw mut present,
+            &raw mut acl,
+            &raw mut defaulted,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if present == 0 || acl.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a non-null protected DACL",
+        ));
+    }
+    // SAFETY: the validated handle and descriptor stay live. Only the DACL is replaced.
+    let status = unsafe {
+        SetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            acl,
+            std::ptr::null(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status.cast_signed()));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -225,59 +312,10 @@ impl Drop for CurrentUserSecurityAttributes {
     }
 }
 
-fn is_user_sid(value: &str) -> bool {
-    let value = value.trim();
-    value.starts_with("S-1-")
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'S' || b == b'-')
-}
-
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut field = String::new();
-    let mut chars = line.trim().chars().peekable();
-    let mut in_quotes = false;
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' if in_quotes && chars.peek() == Some(&'"') => {
-                field.push('"');
-                let _ = chars.next();
-            }
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
-                fields.push(field.trim().to_owned());
-                field.clear();
-            }
-            other => field.push(other),
-        }
-    }
-
-    if !field.is_empty() || line.ends_with(',') {
-        fields.push(field.trim().to_owned());
-    }
-    fields
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_whoami_sid_csv() {
-        let output = "\"DESKTOP\\\\alice\",\"S-1-5-21-100-200-300-1001\"\r\n";
-        assert_eq!(
-            parse_whoami_user_sid_csv(output).unwrap(),
-            "S-1-5-21-100-200-300-1001"
-        );
-    }
-
-    #[test]
-    fn ignores_malformed_whoami_output() {
-        assert!(parse_whoami_user_sid_csv("\"User\",\"not-a-sid\"").is_none());
-    }
 
     #[test]
     fn named_pipe_sddl_is_current_user_only_plus_system_admins() {

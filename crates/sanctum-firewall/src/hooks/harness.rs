@@ -257,11 +257,10 @@ fn is_cursor_event(event: &str) -> bool {
 #[must_use]
 pub fn normalise_payload(harness: Harness, raw: Value) -> Value {
     match harness {
-        Harness::ClaudeCode
-        | Harness::Grok
-        | Harness::Codex
-        | Harness::Cline
-        | Harness::OpenCode => normalise_generic_tool_payload(raw),
+        Harness::Grok => normalise_generic_tool_payload(normalise_grok_aliases(raw)),
+        Harness::ClaudeCode | Harness::Codex | Harness::Cline | Harness::OpenCode => {
+            normalise_generic_tool_payload(raw)
+        }
         Harness::Gemini => {
             let mut input = normalise_generic_tool_payload(raw);
             if let Some(context) = input.get("mcp_context") {
@@ -280,6 +279,38 @@ pub fn normalise_payload(harness: Harness, raw: Value) -> Value {
         Harness::Cursor => normalise_cursor_payload(&raw),
         Harness::Windsurf => normalise_windsurf_payload(&raw),
     }
+}
+
+/// Grok emits both its camelCase fields and Claude-compatible aliases in the same
+/// event. Collapse identical values. Keep conflicting fields for `HookInput`'s
+/// duplicate-field check, which rejects them before policy evaluation.
+fn normalise_grok_aliases(mut raw: Value) -> Value {
+    if let Some(obj) = raw.as_object_mut() {
+        for (canonical, aliases) in [
+            ("tool_name", &["toolName"][..]),
+            ("tool_input", &["toolInput"][..]),
+            (
+                "tool_response",
+                &["toolResult", "toolResponse", "tool_result"][..],
+            ),
+        ] {
+            for &alias in aliases {
+                if let Some(value) = obj.remove(alias) {
+                    match obj.get(canonical) {
+                        None => {
+                            obj.insert(canonical.to_owned(), value);
+                        }
+                        Some(existing) if *existing != value => {
+                            obj.insert(alias.to_owned(), value);
+                            return raw;
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    raw
 }
 
 /// Normalise minor field aliases across Claude/Grok/Codex/Gemini/OpenCode without

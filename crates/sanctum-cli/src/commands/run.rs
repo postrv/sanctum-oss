@@ -79,9 +79,9 @@ fn confirm_run(reason: &str) -> Result<(), CliError> {
 /// Run a command with Sanctum protections:
 /// 1. Loads effective layered policy (fail-closed on config parse errors).
 /// 2. Evaluates the command through `sanctum-firewall` (`pre-bash` + package & Policy v2 rules).
-/// 3. Ensures `sanctum-daemon` is running (respecting `fail_mode.on_daemon_unavailable`).
-/// 4. If `--sandbox` is requested, runs inside `nono` (FAIL-CLOSED when `nono` is missing
+/// 3. If `--sandbox` is requested, runs inside `nono` (FAIL-CLOSED when `nono` is missing
 ///    and `sandbox.fail_closed` / `fail_mode.on_sandbox_unavailable` is blocking!).
+/// 4. Ensures the daemon is available according to `fail_mode.on_daemon_unavailable`.
 /// 5. Exports `SANCTUM_ACTIVE=1` and proxy env vars when `[proxy] enabled = true`.
 ///
 /// # Errors
@@ -148,7 +148,44 @@ pub fn run(sandbox: bool, command: &[String]) -> Result<(), CliError> {
         HookDecision::Allow => {}
     }
 
-    // 3. Ensure daemon is reachable (cross-platform IPC probe, works on Windows named pipes too!).
+    // Resolve required containment before starting any background services.
+    let cwd = std::env::current_dir()?;
+    let sandbox = sandbox || config.profile == sanctum_types::config::SecurityProfile::Paranoid;
+    let (program, args) = if sandbox {
+        if let Some(nono_path) = super::find_in_path("nono") {
+            #[allow(clippy::print_stdout)]
+            {
+                println!("Running inside fail-closed nono kernel sandbox...");
+            }
+            let nono_args = build_nono_args(&config, &cwd, command);
+            (nono_path.to_string_lossy().to_string(), nono_args)
+        } else {
+            let must_fail_closed =
+                config.sandbox.fail_closed || config.fail_mode.on_sandbox_unavailable.is_blocking();
+            if must_fail_closed {
+                return Err(CliError::CommandFailed(
+                    "Blocked (fail-closed): --sandbox was requested but `nono` is not installed.\n\
+                     Install nono from https://nono.sh (e.g. `brew install nono`) or explicitly set \
+                     `[sandbox] fail_closed = false` in ~/.sanctum/config.toml."
+                        .to_owned(),
+                ));
+            }
+            if config.fail_mode.on_sandbox_unavailable == sanctum_types::config::PolicyAction::Ask {
+                confirm_run("Sandbox unavailable. Run without OS containment?")?;
+            }
+            #[allow(clippy::print_stderr)]
+            {
+                eprintln!(
+                    "Warning: --sandbox specified but nono is not installed (sandbox.fail_closed = false). Running without sandbox."
+                );
+            }
+            (command[0].clone(), command[1..].to_vec())
+        }
+    } else {
+        (command[0].clone(), command[1..].to_vec())
+    };
+
+    // Ensure daemon is reachable (cross-platform IPC probe, works on Windows named pipes too!).
     let endpoint = paths.ipc_endpoint();
     if sanctum_types::ipc_transport::connect_sync(&endpoint).is_err() {
         #[allow(clippy::print_stdout)]
@@ -186,43 +223,6 @@ pub fn run(sandbox: bool, command: &[String]) -> Result<(), CliError> {
             }
         }
     }
-
-    // 4. Sandbox via fail-closed `nono` backend when `--sandbox` is requested.
-    let cwd = std::env::current_dir()?;
-    let sandbox = sandbox || config.profile == sanctum_types::config::SecurityProfile::Paranoid;
-    let (program, args) = if sandbox {
-        if let Some(nono_path) = super::find_in_path("nono") {
-            #[allow(clippy::print_stdout)]
-            {
-                println!("Running inside fail-closed nono kernel sandbox...");
-            }
-            let nono_args = build_nono_args(&config, &cwd, command);
-            (nono_path.to_string_lossy().to_string(), nono_args)
-        } else {
-            let must_fail_closed =
-                config.sandbox.fail_closed || config.fail_mode.on_sandbox_unavailable.is_blocking();
-            if must_fail_closed {
-                return Err(CliError::CommandFailed(
-                    "Blocked (fail-closed): --sandbox was requested but `nono` is not installed.\n\
-                     Install nono from https://nono.sh (e.g. `brew install nono`) or explicitly set \
-                     `[sandbox] fail_closed = false` in ~/.sanctum/config.toml."
-                        .to_owned(),
-                ));
-            }
-            if config.fail_mode.on_sandbox_unavailable == sanctum_types::config::PolicyAction::Ask {
-                confirm_run("Sandbox unavailable. Run without OS containment?")?;
-            }
-            #[allow(clippy::print_stderr)]
-            {
-                eprintln!(
-                    "Warning: --sandbox specified but nono is not installed (sandbox.fail_closed = false). Running without sandbox."
-                );
-            }
-            (command[0].clone(), command[1..].to_vec())
-        }
-    } else {
-        (command[0].clone(), command[1..].to_vec())
-    };
 
     // 5. Execute command with `SANCTUM_ACTIVE=1` and proxy env vars when proxy is enabled.
     let mut cmd = std::process::Command::new(&program);

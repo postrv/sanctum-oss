@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sanctum_budget::{BudgetTracker, Provider, UsageData};
+use sanctum_budget::{BudgetTracker, EnforcementResult, Provider, TokenUsage};
 use sanctum_sentinel::credentials::{CredentialEvent, CredentialWatcher};
 use sanctum_sentinel::network::{NetworkEvent, NetworkWatcher};
 use sanctum_sentinel::pth::quarantine::Quarantine;
@@ -95,6 +95,22 @@ fn main() -> ExitCode {
     };
     let shared_config = Arc::new(RwLock::new(config));
 
+    // Hold ownership until the runtime and its blocking save tasks have exited.
+    // Offline proxy requests finish their ledger transactions before startup reads it.
+    let _budget_owner = match BudgetTracker::open_owner_lock(
+        &paths.data_dir.join("budget_state.json"),
+    )
+    .and_then(|file| {
+        file.lock()?;
+        Ok(file)
+    }) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::error!(%e, "cannot take ownership of budget ledger");
+            return ExitCode::FAILURE;
+        }
+    };
+
     // Build and run the tokio runtime
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
@@ -118,22 +134,50 @@ async fn run_daemon(
 ) -> ExitCode {
     let start_time = Instant::now();
 
-    // Initialise budget tracker from config, loading persisted state if available
+    let audit_path = paths.data_dir.join("audit.log");
+
+    // Initialise budget tracker from config, loading persisted state if available.
+    // Distinguish missing state file (clean first start) from corrupted/unreadable
+    // state (log error + emit audit alert instead of silently resetting to $0).
     let budget_state_path = paths.data_dir.join("budget_state.json");
     let budget_tracker = {
         let config_snapshot = shared_config.read().await;
-        BudgetTracker::load_from_file(&budget_state_path, &config_snapshot.budgets).map_or_else(
-            |_| {
-                tracing::debug!("no persisted budget state found, starting fresh");
-                BudgetTracker::new(&config_snapshot.budgets)
-            },
-            |tracker| {
+        match BudgetTracker::load_from_file(&budget_state_path, &config_snapshot.budgets) {
+            Ok(tracker) => {
                 tracing::info!("loaded persisted budget state");
                 tracker
-            },
-        )
+            }
+            Err(sanctum_budget::BudgetError::Io(ref e))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                tracing::debug!("no persisted budget state found, starting fresh");
+                BudgetTracker::new(&config_snapshot.budgets)
+            }
+            Err(e) => {
+                tracing::error!(
+                    %e,
+                    path = %budget_state_path.display(),
+                    "failed to load budget state; restore or repair it before restarting"
+                );
+                let event = sanctum_types::threat::ThreatEvent {
+                    timestamp: time::OffsetDateTime::now_utc(),
+                    level: sanctum_types::threat::ThreatLevel::Warning,
+                    category: sanctum_types::threat::ThreatCategory::BudgetOverrun,
+                    description: format!(
+                        "Failed to load persisted budget state (possible tampering or corruption): {e}"
+                    ),
+                    source_path: budget_state_path.clone(),
+                    creator_pid: None,
+                    creator_exe: None,
+                    action_taken: sanctum_types::threat::Action::Alerted,
+                };
+                audit::append_audit_event(&event, &audit_path);
+                return ExitCode::FAILURE;
+            }
+        }
     };
     let shared_budget = Arc::new(Mutex::new(budget_tracker));
+    let dummy_lock = Arc::new(Mutex::new(()));
 
     // Start IPC server
     let ipc_server = match IpcServer::bind(&paths.socket_path) {
@@ -162,8 +206,6 @@ async fn run_daemon(
     // Shutdown channel for IPC-initiated shutdown (C1)
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
 
-    let audit_path = paths.data_dir.join("audit.log");
-
     let (watcher, mut watch_rx) = start_pth_watcher(&shared_config).await;
     let shared_quarantine = Arc::new(Mutex::new(Quarantine::new(paths.quarantine_dir.clone())));
     let (_cred_watcher, mut cred_rx) = start_credential_watcher(&shared_config).await;
@@ -190,7 +232,7 @@ async fn run_daemon(
         tokio::sync::mpsc::channel::<sanctum_sentinel::npm::watcher::NpmFileEvent>(256);
     let _npm_watcher = {
         let npm_config_snap = shared_config.read().await.clone();
-        if npm_config_snap.sentinel.watch_npm {
+        if npm_config_snap.sentinel.watch_npm && npm_config_snap.sentinel.npm.watch_lifecycle {
             let project_dirs: Vec<std::path::PathBuf> = npm_config_snap
                 .sentinel
                 .npm
@@ -233,6 +275,7 @@ async fn run_daemon(
     // Spawn npm debouncer task to handle batching of filesystem events
     {
         let audit_path_npm = audit_path.clone();
+        let npm_shared_config = Arc::clone(&shared_config);
         tokio::spawn(async move {
             let mut debouncer = sanctum_sentinel::npm::watcher::NpmDebouncer::new();
             loop {
@@ -250,8 +293,15 @@ async fn run_daemon(
                                 let dirs: Vec<std::path::PathBuf> =
                                     debouncer.drain().into_iter().collect();
                                 let audit_p = audit_path_npm.clone();
+                                let allowlist = npm_shared_config
+                                    .read()
+                                    .await
+                                    .sentinel
+                                    .npm
+                                    .allowlist
+                                    .clone();
                                 let handle = tokio::task::spawn_blocking(move || {
-                                    event_handler::handle_npm_scan_results(&dirs, &audit_p);
+                                    event_handler::handle_npm_scan_results(&dirs, &audit_p, &allowlist);
                                 });
                                 if let Err(e) = handle.await {
                                     tracing::error!("npm scan task panicked: {e}");
@@ -269,8 +319,15 @@ async fn run_daemon(
                 if debouncer.should_scan() {
                     let dirs: Vec<std::path::PathBuf> = debouncer.drain().into_iter().collect();
                     let audit_p = audit_path_npm.clone();
+                    let allowlist = npm_shared_config
+                        .read()
+                        .await
+                        .sentinel
+                        .npm
+                        .allowlist
+                        .clone();
                     let handle = tokio::task::spawn_blocking(move || {
-                        event_handler::handle_npm_scan_results(&dirs, &audit_p);
+                        event_handler::handle_npm_scan_results(&dirs, &audit_p, &allowlist);
                     });
                     tokio::spawn(async move {
                         if let Err(e) = handle.await {
@@ -318,6 +375,7 @@ async fn run_daemon(
         data_dir: &paths.data_dir,
         budget_state_path: &budget_state_path,
         auth_token: &shared_auth_token,
+        dummy_lock: &dummy_lock,
     };
 
     run_event_loop(&mut ctx).await;
@@ -362,8 +420,11 @@ fn register_signal_forwarders(
             if let Ok(mut signal) =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
             {
-                let _ = signal.recv().await;
-                let _ = sighup_tx.send(()).await;
+                while signal.recv().await.is_some() {
+                    if sighup_tx.send(()).await.is_err() {
+                        break;
+                    }
+                }
             }
         });
     }
@@ -482,25 +543,24 @@ async fn run_event_loop(ctx: &mut EventLoopContext<'_>) {
                         let ipc_budget = Arc::clone(ctx.shared_budget);
                         let ipc_quarantine = Arc::clone(ctx.shared_quarantine);
                         let ipc_auth_token = Arc::clone(ctx.auth_token);
+                        let ipc_dummy_lock = Arc::clone(ctx.dummy_lock);
+                        let ipc_budget_state_path = ctx.budget_state_path.to_path_buf();
 
                         tokio::spawn(async move {
                             let _permit = permit;
-                            // Compute quarantine count inside the spawned task to
-                            // avoid holding the lock on the main event loop.
-                            #[allow(clippy::cast_possible_truncation)] // quarantine entries are bounded well below u32::MAX
-                            let quarantine_count = ipc_quarantine.lock().await.list().map_or(0, |l| l.len() as u32);
                             match tokio::time::timeout(
                                 Duration::from_secs(5),
                                 handle_ipc_command(
                                     &mut conn,
                                     uptime,
                                     watchers_active,
-                                    quarantine_count,
                                     shutdown_tx,
                                     ipc_config,
                                     ipc_budget,
                                     ipc_quarantine,
                                     ipc_auth_token,
+                                    ipc_dummy_lock,
+                                    ipc_budget_state_path,
                                 ),
                             ).await {
                                 Ok(Ok(())) => {}
@@ -576,7 +636,7 @@ async fn run_event_loop(ctx: &mut EventLoopContext<'_>) {
             // Handle SIGHUP (reload config)
             _ = ctx.sighup.recv() => {
                 tracing::info!("received SIGHUP, reloading configuration");
-                reload_shared_config(ctx.shared_config).await;
+                let _ = reload_shared_config(ctx.shared_config, ctx.shared_budget).await;
             }
 
             // Handle IPC-initiated shutdown (C1)
@@ -649,12 +709,13 @@ async fn handle_ipc_command(
     conn: &mut ipc::IpcConnection,
     uptime: u64,
     watchers_active: u32,
-    quarantine_count: u32,
     shutdown_tx: tokio::sync::mpsc::Sender<()>,
     shared_config: Arc<RwLock<SanctumConfig>>,
     shared_budget: Arc<Mutex<BudgetTracker>>,
     shared_quarantine: Arc<Mutex<Quarantine>>,
     expected_token: Arc<String>,
+    dummy_lock: Arc<Mutex<()>>,
+    budget_state_path: std::path::PathBuf,
 ) -> Result<(), sanctum_types::errors::DaemonError> {
     let message = conn.read_message().await?;
     let command = message.command;
@@ -677,15 +738,24 @@ async fn handle_ipc_command(
     let paths = WellKnownPaths::default();
 
     let mut should_shutdown = false;
-    let mut should_reload = false;
+    let mut should_persist_budget = false;
 
     let response = match command {
-        IpcCommand::Status => IpcResponse::Status {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            uptime_secs: uptime,
-            watchers_active,
-            quarantine_count,
-        },
+        IpcCommand::Status => {
+            #[allow(clippy::cast_possible_truncation)]
+            // quarantine entries are bounded well below u32::MAX
+            let quarantine_count = shared_quarantine
+                .lock()
+                .await
+                .list()
+                .map_or(0, |l| l.len() as u32);
+            IpcResponse::Status {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                uptime_secs: uptime,
+                watchers_active,
+                quarantine_count,
+            }
+        }
         IpcCommand::ListQuarantine => {
             let quarantine = shared_quarantine.lock().await;
             handle_quarantine_list(&quarantine)
@@ -711,9 +781,14 @@ async fn handle_ipc_command(
             }
         }
         IpcCommand::ReloadConfig => {
-            should_reload = true;
-            IpcResponse::Ok {
-                message: "config reload requested".to_string(),
+            // Reload synchronously before responding so callers get genuine success/failure.
+            match reload_shared_config(&shared_config, &shared_budget).await {
+                Ok(()) => IpcResponse::Ok {
+                    message: "configuration reloaded".to_string(),
+                },
+                Err(msg) => IpcResponse::Error {
+                    message: format!("failed to reload configuration: {msg}"),
+                },
             }
         }
         IpcCommand::Shutdown => {
@@ -724,44 +799,116 @@ async fn handle_ipc_command(
         }
         IpcCommand::BudgetStatus => handle_budget_status(&shared_budget).await,
         IpcCommand::BudgetSet {
+            provider,
             session_cents,
             daily_cents,
-        } => handle_budget_set(&shared_budget, session_cents, daily_cents).await,
-        IpcCommand::BudgetExtend { additional_cents } => {
-            handle_budget_extend(&shared_budget, additional_cents).await
+        } => {
+            let resp = handle_budget_set(
+                &shared_budget,
+                provider.as_deref(),
+                session_cents,
+                daily_cents,
+            )
+            .await;
+            if matches!(resp, IpcResponse::Ok { .. }) {
+                should_persist_budget = true;
+            }
+            resp
         }
-        IpcCommand::BudgetReset => {
-            shared_budget.lock().await.reset_session();
-            IpcResponse::Ok {
-                message: "session budget counters reset".to_string(),
+        IpcCommand::BudgetExtend {
+            provider,
+            additional_cents,
+        } => {
+            let resp =
+                handle_budget_extend(&shared_budget, provider.as_deref(), additional_cents).await;
+            if matches!(resp, IpcResponse::Ok { .. }) {
+                should_persist_budget = true;
+            }
+            resp
+        }
+        IpcCommand::BudgetReset { provider, daily } => {
+            let resp = handle_budget_reset(&shared_budget, provider.as_deref(), daily).await;
+            if matches!(resp, IpcResponse::Ok { .. }) {
+                should_persist_budget = true;
+            }
+            resp
+        }
+        IpcCommand::CheckBudget {
+            provider,
+            model,
+            estimated_cents,
+            total_estimated_cents,
+        } => {
+            if provider.len() > 64 || model.as_ref().is_some_and(|m| m.len() > 256) {
+                IpcResponse::Error {
+                    message: "provider (max 64) or model (max 256) name too long".to_string(),
+                }
+            } else {
+                let budget_cfg = shared_config.read().await.budgets.clone();
+                handle_check_budget(
+                    &shared_budget,
+                    &budget_cfg,
+                    &provider,
+                    model.as_deref(),
+                    estimated_cents,
+                    total_estimated_cents
+                        .unwrap_or(estimated_cents)
+                        .max(estimated_cents),
+                )
+                .await
             }
         }
         IpcCommand::RecordUsage {
+            usage_id,
             provider,
             model,
             input_tokens,
             output_tokens,
+            cache_creation_tokens,
+            cache_creation_1h_tokens,
+            cache_read_tokens,
+            thinking_tokens,
         } => {
             // Validate field lengths to prevent unbounded string storage/logging
-            if provider.len() > 64 || model.len() > 256 {
+            if usage_id
+                .as_ref()
+                .is_some_and(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+                || provider.len() > 64
+                || model.len() > 256
+            {
                 IpcResponse::Error {
                     message: "provider (max 64) or model (max 256) name too long".to_string(),
                 }
-            } else if input_tokens > 100_000_000 || output_tokens > 100_000_000 {
+            } else if input_tokens > 100_000_000
+                || output_tokens > 100_000_000
+                || cache_creation_tokens > 100_000_000
+                || cache_creation_1h_tokens > 100_000_000
+                || cache_read_tokens > 100_000_000
+                || thinking_tokens > 100_000_000
+            {
                 IpcResponse::Error {
                     message: "token count exceeds maximum (100,000,000)".to_string(),
                 }
             } else {
                 let audit_path = paths.data_dir.join("audit.log");
-                handle_record_usage(
+                let resp = handle_record_usage(
                     &shared_budget,
+                    usage_id.as_deref(),
                     &provider,
                     &model,
                     input_tokens,
                     output_tokens,
+                    cache_creation_tokens,
+                    cache_creation_1h_tokens,
+                    cache_read_tokens,
+                    thinking_tokens,
                     &audit_path,
                 )
-                .await
+                .await;
+                if matches!(resp, IpcResponse::Ok { .. }) {
+                    should_persist_budget = true;
+                }
+                resp
             }
         }
         IpcCommand::ListThreats { category, level } => {
@@ -845,26 +992,80 @@ async fn handle_ipc_command(
             hash,
             allowed_paths,
             require_marker,
-        } => handle_dummy_mint(
-            &paths,
-            &provider,
-            &label,
-            &hash,
-            allowed_paths,
-            require_marker,
-        ),
-        IpcCommand::DummyList => handle_dummy_list(&paths),
+        } => {
+            let paths_clone = paths.clone();
+            let lock = Arc::clone(&dummy_lock);
+            match tokio::task::spawn_blocking(move || {
+                let _guard = lock.blocking_lock();
+                handle_dummy_mint(
+                    &paths_clone,
+                    &provider,
+                    &label,
+                    &hash,
+                    allowed_paths,
+                    require_marker,
+                )
+            })
+            .await
+            {
+                Ok(resp) => resp,
+                Err(e) => IpcResponse::Error {
+                    message: format!("task failed: {e}"),
+                },
+            }
+        }
+        IpcCommand::DummyList => {
+            let paths_clone = paths.clone();
+            let lock = Arc::clone(&dummy_lock);
+            match tokio::task::spawn_blocking(move || {
+                let _guard = lock.blocking_lock();
+                handle_dummy_list(&paths_clone)
+            })
+            .await
+            {
+                Ok(resp) => resp,
+                Err(e) => IpcResponse::Error {
+                    message: format!("task failed: {e}"),
+                },
+            }
+        }
         IpcCommand::DummyRevoke { label, hash_prefix } => {
-            handle_dummy_revoke(&paths, label.as_deref(), hash_prefix.as_deref())
+            let paths_clone = paths.clone();
+            let lock = Arc::clone(&dummy_lock);
+            match tokio::task::spawn_blocking(move || {
+                let _guard = lock.blocking_lock();
+                handle_dummy_revoke(&paths_clone, label.as_deref(), hash_prefix.as_deref())
+            })
+            .await
+            {
+                Ok(resp) => resp,
+                Err(e) => IpcResponse::Error {
+                    message: format!("task failed: {e}"),
+                },
+            }
         }
     };
 
+    let response = if should_persist_budget {
+        let budget = Arc::clone(&shared_budget);
+        match tokio::task::spawn_blocking(move || {
+            budget.blocking_lock().save_to_file(&budget_state_path)
+        })
+        .await
+        {
+            Ok(Ok(())) => response,
+            Ok(Err(e)) => IpcResponse::Error {
+                message: format!("budget ledger save failed: {e}"),
+            },
+            Err(e) => IpcResponse::Error {
+                message: format!("budget ledger save task failed: {e}"),
+            },
+        }
+    } else {
+        response
+    };
     conn.send_response(&response).await?;
 
-    // Perform post-response actions so the client gets the response first
-    if should_reload {
-        reload_shared_config(&shared_config).await;
-    }
     if should_shutdown {
         // Signal the main loop to break; ignore send error (receiver dropped = already shutting down)
         let _ = shutdown_tx.send(()).await;
@@ -971,7 +1172,7 @@ fn handle_quarantine_list(quarantine: &Quarantine) -> IpcResponse {
                     id: e.id.clone(),
                     original_path: e.metadata.original_path.display().to_string(),
                     reason: e.metadata.reason.clone(),
-                    quarantined_at: e.quarantined_at.to_rfc3339(),
+                    quarantined_at: sanctum_types::threat::timestamp_utc(e.quarantined_at),
                 })
                 .collect();
             IpcResponse::QuarantineList { items }
@@ -1025,74 +1226,294 @@ async fn handle_budget_status(shared_budget: &Arc<Mutex<BudgetTracker>>) -> IpcR
     IpcResponse::BudgetStatus { providers }
 }
 
-/// Update budget limits and return the IPC response.
+/// Update budget limits (default or per-provider) and return the IPC response.
 async fn handle_budget_set(
     shared_budget: &Arc<Mutex<BudgetTracker>>,
+    provider: Option<&str>,
     session_cents: Option<u64>,
     daily_cents: Option<u64>,
 ) -> IpcResponse {
-    let mut tracker = shared_budget.lock().await;
-    if let Some(cents) = session_cents {
-        tracker.set_default_session_limit(Some(cents));
-    }
-    if let Some(cents) = daily_cents {
-        tracker.set_default_daily_limit(Some(cents));
-    }
-    drop(tracker);
-    IpcResponse::Ok {
-        message: "budget limits updated".to_string(),
+    if let Some(name) = provider {
+        let Some(prov) = Provider::parse_name(name) else {
+            return IpcResponse::Error {
+                message: format!("unknown provider: {name}"),
+            };
+        };
+        let mut tracker = shared_budget.lock().await;
+        tracker.set_provider_limits(prov, session_cents, daily_cents);
+        drop(tracker);
+        IpcResponse::Ok {
+            message: format!("budget limits updated for {prov}"),
+        }
+    } else {
+        let mut tracker = shared_budget.lock().await;
+        if let Some(cents) = session_cents {
+            tracker.set_default_session_limit(Some(cents));
+        }
+        if let Some(cents) = daily_cents {
+            tracker.set_default_daily_limit(Some(cents));
+        }
+        drop(tracker);
+        IpcResponse::Ok {
+            message: "default budget limits updated".to_string(),
+        }
     }
 }
 
-/// Extend session budget for all providers and return the IPC response.
+/// Extend session budget for a specific provider or all active providers.
 async fn handle_budget_extend(
     shared_budget: &Arc<Mutex<BudgetTracker>>,
+    provider: Option<&str>,
     additional_cents: u64,
 ) -> IpcResponse {
+    if let Some(name) = provider {
+        let Some(prov) = Provider::parse_name(name) else {
+            return IpcResponse::Error {
+                message: format!("unknown provider: {name}"),
+            };
+        };
+        shared_budget
+            .lock()
+            .await
+            .extend_provider_session(prov, additional_cents);
+        IpcResponse::Ok {
+            message: format!("session budget extended by {additional_cents} cents for {prov}"),
+        }
+    } else {
+        let mut tracker = shared_budget.lock().await;
+        let providers: Vec<Provider> = tracker
+            .all_statuses()
+            .into_iter()
+            .map(|s| s.provider)
+            .collect();
+        for p in providers {
+            tracker.extend_provider_session(p, additional_cents);
+        }
+        drop(tracker);
+        IpcResponse::Ok {
+            message: format!(
+                "session budget extended by {additional_cents} cents for all providers"
+            ),
+        }
+    }
+}
+
+/// Reset session or daily budget counters (for one provider or all providers).
+async fn handle_budget_reset(
+    shared_budget: &Arc<Mutex<BudgetTracker>>,
+    provider: Option<&str>,
+    daily: bool,
+) -> IpcResponse {
+    if let Some(name) = provider {
+        let Some(prov) = Provider::parse_name(name) else {
+            return IpcResponse::Error {
+                message: format!("unknown provider: {name}"),
+            };
+        };
+        let mut tracker = shared_budget.lock().await;
+        if daily {
+            tracker.reset_provider_daily(prov);
+            drop(tracker);
+            IpcResponse::Ok {
+                message: format!("daily budget counters reset for {prov}"),
+            }
+        } else {
+            tracker.reset_provider_session(prov);
+            drop(tracker);
+            IpcResponse::Ok {
+                message: format!("session budget counters reset for {prov}"),
+            }
+        }
+    } else {
+        let mut tracker = shared_budget.lock().await;
+        if daily {
+            tracker.reset_daily();
+            drop(tracker);
+            IpcResponse::Ok {
+                message: "daily budget counters reset for all providers".to_string(),
+            }
+        } else {
+            tracker.reset_session();
+            drop(tracker);
+            IpcResponse::Ok {
+                message: "session budget counters reset".to_string(),
+            }
+        }
+    }
+}
+
+/// Evaluate whether a request for `provider` (and optional `model`) is within budget
+/// and allowed by the configured model allowlist (used by proxy IPC sync).
+async fn handle_check_budget(
+    shared_budget: &Arc<Mutex<BudgetTracker>>,
+    budget_config: &sanctum_types::config::BudgetConfig,
+    provider_str: &str,
+    model: Option<&str>,
+    estimated_cents: u64,
+    total_estimated_cents: u64,
+) -> IpcResponse {
+    let Some(provider) = Provider::parse_name(provider_str) else {
+        return IpcResponse::Error {
+            message: format!("unknown provider: {provider_str}"),
+        };
+    };
+
     let mut tracker = shared_budget.lock().await;
-    tracker.extend_session(sanctum_budget::Provider::OpenAI, additional_cents);
-    tracker.extend_session(sanctum_budget::Provider::Anthropic, additional_cents);
-    tracker.extend_session(sanctum_budget::Provider::Google, additional_cents);
+    tracker.maybe_reset_daily();
+    let status = tracker.status(provider);
+
+    let binding_limit = Some(
+        budget_config.action_on_limit == sanctum_types::config::PolicyAction::Block
+            && tracker.has_limit(provider),
+    );
+
+    // Check model allowlist first if a model was supplied
+    if let Some(model_name) = model {
+        let unidentified_restricted = model_name.is_empty()
+            && budget_config
+                .providers
+                .get(provider.config_key())
+                .is_some_and(|cfg| cfg.allowed_models.is_some());
+        if unidentified_restricted
+            || !sanctum_budget::is_model_allowed(&provider, model_name, budget_config)
+        {
+            return IpcResponse::BudgetCheck {
+                binding_limit,
+                allowed: false,
+                warning: None,
+                reason: Some(format!(
+                    "model '{model_name}' is not allowed for provider {provider}"
+                )),
+                session_spent_cents: status.session_spent_cents,
+                daily_spent_cents: status.daily_spent_cents,
+            };
+        }
+    }
+
+    let enforcement = sanctum_budget::check_budget_with_pending(
+        &tracker,
+        provider,
+        estimated_cents,
+        total_estimated_cents,
+    );
     drop(tracker);
-    IpcResponse::Ok {
-        message: format!("session budget extended by {additional_cents} cents for all providers"),
+
+    match enforcement {
+        EnforcementResult::Allowed => IpcResponse::BudgetCheck {
+            binding_limit,
+            allowed: true,
+            warning: None,
+            reason: None,
+            session_spent_cents: status.session_spent_cents,
+            daily_spent_cents: status.daily_spent_cents,
+        },
+        EnforcementResult::Warning { message, .. } => IpcResponse::BudgetCheck {
+            binding_limit,
+            allowed: true,
+            warning: Some(message),
+            reason: None,
+            session_spent_cents: status.session_spent_cents,
+            daily_spent_cents: status.daily_spent_cents,
+        },
+        EnforcementResult::Blocked { message } => match budget_config.action_on_limit {
+            sanctum_types::config::PolicyAction::Warn => IpcResponse::BudgetCheck {
+                binding_limit,
+                allowed: true,
+                warning: Some(message),
+                reason: None,
+                session_spent_cents: status.session_spent_cents,
+                daily_spent_cents: status.daily_spent_cents,
+            },
+            sanctum_types::config::PolicyAction::Log => {
+                tracing::info!(%message, "daemon budget limit exceeded");
+                IpcResponse::BudgetCheck {
+                    binding_limit,
+                    allowed: true,
+                    warning: None,
+                    reason: None,
+                    session_spent_cents: status.session_spent_cents,
+                    daily_spent_cents: status.daily_spent_cents,
+                }
+            }
+            _ => IpcResponse::BudgetCheck {
+                binding_limit,
+                allowed: false,
+                warning: None,
+                reason: Some(message),
+                session_spent_cents: status.session_spent_cents,
+                daily_spent_cents: status.daily_spent_cents,
+            },
+        },
     }
 }
 
 /// Parse a provider string and record token usage, returning the budget status.
 ///
-/// When recording pushes spend over a session or daily limit, emits a
-/// `BudgetOverrun` `ThreatEvent` to the audit log.
+/// When recording pushes spend over a session, daily, or aggregate `total_daily` limit,
+/// emits a `BudgetOverrun` `ThreatEvent` to the audit log with `Action::Alerted`
+/// (recording is post-hoc; pre-flight blocking happens via `CheckBudget` in the proxy).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_record_usage(
     shared_budget: &Arc<Mutex<BudgetTracker>>,
+    usage_id: Option<&str>,
     provider_str: &str,
     model: &str,
     input_tokens: u64,
     output_tokens: u64,
+    cache_creation_tokens: u64,
+    cache_creation_1h_tokens: u64,
+    cache_read_tokens: u64,
+    thinking_tokens: u64,
     audit_path: &Path,
 ) -> IpcResponse {
-    let provider = match provider_str.to_lowercase().as_str() {
-        "openai" => Provider::OpenAI,
-        "anthropic" => Provider::Anthropic,
-        "google" => Provider::Google,
-        _ => {
-            return IpcResponse::Error {
-                message: format!("unknown provider: {provider_str}"),
-            };
-        }
+    let Some(provider) = Provider::parse_name(provider_str) else {
+        return IpcResponse::Error {
+            message: format!("unknown provider: {provider_str}"),
+        };
     };
 
-    let usage = UsageData {
+    let usage = TokenUsage {
         provider,
         model: model.to_string(),
         input_tokens,
         output_tokens,
+        cache_creation_tokens,
+        cache_creation_1h_tokens,
+        cache_read_tokens,
+        thinking_tokens,
     };
 
-    let status = shared_budget.lock().await.record_usage(&usage);
+    let (
+        status,
+        total_daily_exceeded,
+        total_daily_spent,
+        total_daily_limit,
+        total_monthly_exceeded,
+        total_monthly_spent,
+        total_monthly_limit,
+    ) = {
+        let mut tracker = shared_budget.lock().await;
+        tracker.maybe_reset_daily();
+        let status = tracker.record_token_usage_once(&usage, usage_id);
+        let total_exceeded = tracker.is_total_daily_exceeded(0);
+        let total_spent = tracker.total_daily_spent_cents();
+        let total_limit = tracker.total_daily_limit_cents().unwrap_or(0);
+        let monthly_exceeded = tracker.is_total_monthly_exceeded(0);
+        let monthly_spent = tracker.total_monthly_spent_cents();
+        let monthly_limit = tracker.total_monthly_limit_cents().unwrap_or(0);
+        drop(tracker);
+        (
+            status,
+            total_exceeded,
+            total_spent,
+            total_limit,
+            monthly_exceeded,
+            monthly_spent,
+            monthly_limit,
+        )
+    };
 
     // Emit BudgetOverrun threat events for each exceeded limit.
-    // Session and daily are checked independently so both can be recorded.
     for (exceeded, exceeded_type, limit, spent) in [
         (
             status.session_exceeded,
@@ -1106,10 +1527,22 @@ async fn handle_record_usage(
             status.daily_limit_cents.unwrap_or(0),
             status.daily_spent_cents,
         ),
+        (
+            total_daily_exceeded,
+            "total_daily",
+            total_daily_limit,
+            total_daily_spent,
+        ),
+        (
+            total_monthly_exceeded,
+            "total_monthly",
+            total_monthly_limit,
+            total_monthly_spent,
+        ),
     ] {
         if exceeded {
             let event = sanctum_types::threat::ThreatEvent {
-                timestamp: chrono::Utc::now(),
+                timestamp: time::OffsetDateTime::now_utc(),
                 level: sanctum_types::threat::ThreatLevel::Critical,
                 category: sanctum_types::threat::ThreatCategory::BudgetOverrun,
                 description: format!(
@@ -1118,11 +1551,9 @@ async fn handle_record_usage(
                 source_path: std::path::PathBuf::from(format!("budget:{provider}")),
                 creator_pid: None,
                 creator_exe: None,
-                action_taken: sanctum_types::threat::Action::Blocked,
+                action_taken: sanctum_types::threat::Action::Alerted,
             };
 
-            // Offload blocking file I/O to a dedicated thread to avoid
-            // stalling the tokio event loop (matches other audit write sites).
             let audit = audit_path.to_path_buf();
             let handle = tokio::task::spawn_blocking(move || {
                 audit::append_audit_event(&event, &audit);
@@ -1154,101 +1585,142 @@ async fn handle_record_usage(
 // Threat / fix helpers
 // ============================================================
 
-/// Read threat events from the audit log, returning at most `max_events` most recent entries.
-///
-/// Uses `BufReader::lines()` to avoid loading the entire file into memory,
-/// preventing OOM on large audit logs.
+/// Maximum length of a single JSONL log line read from disk (128 KB).
+/// Prevents OOM if a log file contains a corrupted multi-GB line without newlines.
+const MAX_LOG_LINE_BYTES: usize = 128 * 1024;
+
+/// Read bounded lines from a `BufRead` without allocating unbounded memory on a
+/// line lacking a newline. Oversized lines are discarded cleanly.
+fn for_each_bounded_line<R: std::io::BufRead>(mut reader: R, mut f: impl FnMut(&str)) {
+    let mut buf = Vec::with_capacity(1024);
+    loop {
+        buf.clear();
+        let mut oversized = false;
+        let mut total = 0usize;
+        loop {
+            let available = match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(chunk) => chunk,
+                Err(e) => {
+                    tracing::warn!(%e, "error reading log file");
+                    return;
+                }
+            };
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                let to_take = pos + 1;
+                if !oversized && total + to_take <= MAX_LOG_LINE_BYTES {
+                    buf.extend_from_slice(&available[..pos]);
+                } else {
+                    oversized = true;
+                }
+                reader.consume(to_take);
+                break;
+            }
+            let len = available.len();
+            if !oversized && total + len <= MAX_LOG_LINE_BYTES {
+                buf.extend_from_slice(available);
+            } else {
+                oversized = true;
+            }
+            total = total.saturating_add(len);
+            reader.consume(len);
+        }
+        if buf.is_empty() && !oversized {
+            break;
+        }
+        if oversized {
+            tracing::warn!("skipping oversized log line (>{MAX_LOG_LINE_BYTES} bytes)");
+            continue;
+        }
+        if let Ok(line) = std::str::from_utf8(&buf) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                f(trimmed);
+            }
+        } else {
+            tracing::warn!("skipping non-UTF-8 log line");
+        }
+    }
+}
+
+/// Read threat events from the audit log (including rotated `.1` file in chronological order),
+/// returning at most `max_events` most recent entries.
 fn read_audit_events(
     paths: &WellKnownPaths,
     max_events: usize,
 ) -> Vec<sanctum_types::threat::ThreatEvent> {
     use std::collections::VecDeque;
-    use std::io::BufRead;
 
-    let audit_path = paths.data_dir.join("audit.log");
-    let Ok(file) = std::fs::File::open(&audit_path) else {
-        return Vec::new();
-    };
     if max_events == 0 {
         return Vec::new();
     }
-    let reader = std::io::BufReader::new(file);
-    // Use a bounded ring buffer to keep only the most recent events,
-    // preventing unbounded memory growth on large audit logs.
+    let audit_path = paths.data_dir.join("audit.log");
+    let log_files = sanctum_types::audit::log_paths_chronological(&audit_path);
+    if log_files.is_empty() {
+        return Vec::new();
+    }
+
     let capacity = max_events.min(1024);
     let mut ring: VecDeque<sanctum_types::threat::ThreatEvent> = VecDeque::with_capacity(capacity);
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::warn!(%e, "error reading audit log line");
-                continue;
-            }
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    for path in log_files {
+        let Ok(file) = std::fs::File::open(&path) else {
             continue;
-        }
-        match serde_json::from_str::<sanctum_types::threat::ThreatEvent>(trimmed) {
-            Ok(event) => {
-                if ring.len() >= max_events {
-                    ring.pop_front();
+        };
+        let reader = std::io::BufReader::new(file);
+        for_each_bounded_line(reader, |trimmed| {
+            match serde_json::from_str::<sanctum_types::threat::ThreatEvent>(trimmed) {
+                Ok(event) => {
+                    if ring.len() >= max_events {
+                        ring.pop_front();
+                    }
+                    ring.push_back(event);
                 }
-                ring.push_back(event);
+                Err(e) => {
+                    tracing::warn!(%e, "skipping malformed audit log line");
+                }
             }
-            Err(e) => {
-                tracing::warn!(%e, "skipping malformed audit log line");
-            }
-        }
+        });
     }
     ring.into()
 }
 
-/// Read resolved threat IDs from the resolution log, bounded to `max_entries` most recent.
-///
-/// Uses `BufReader::lines()` to avoid loading the entire file into memory,
-/// preventing OOM on large resolution logs.
+/// Read resolved threat IDs from the resolution log (including rotated `.1` file),
+/// bounded to `max_entries` most recent.
 fn read_resolved_ids(
     paths: &WellKnownPaths,
     max_entries: usize,
 ) -> std::collections::HashSet<String> {
     use std::collections::VecDeque;
-    use std::io::BufRead;
 
-    let resolution_path = paths.data_dir.join("resolutions.log");
-    let Ok(file) = std::fs::File::open(&resolution_path) else {
-        return std::collections::HashSet::new();
-    };
     if max_entries == 0 {
         return std::collections::HashSet::new();
     }
-    let reader = std::io::BufReader::new(file);
-    // Use a bounded ring buffer to keep only the most recent resolution IDs.
+    let resolution_path = paths.data_dir.join("resolutions.log");
+    let log_files = sanctum_types::audit::log_paths_chronological(&resolution_path);
+    if log_files.is_empty() {
+        return std::collections::HashSet::new();
+    }
+
     let capacity = max_entries.min(1024);
     let mut ring: VecDeque<String> = VecDeque::with_capacity(capacity);
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::warn!(%e, "error reading resolution log line");
-                continue;
-            }
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    for path in log_files {
+        let Ok(file) = std::fs::File::open(&path) else {
             continue;
-        }
-        match serde_json::from_str::<sanctum_types::threat::ThreatResolution>(trimmed) {
-            Ok(r) => {
-                if ring.len() >= max_entries {
-                    ring.pop_front();
+        };
+        let reader = std::io::BufReader::new(file);
+        for_each_bounded_line(reader, |trimmed| {
+            match serde_json::from_str::<sanctum_types::threat::ThreatResolution>(trimmed) {
+                Ok(r) => {
+                    if ring.len() >= max_entries {
+                        ring.pop_front();
+                    }
+                    ring.push_back(r.threat_id);
                 }
-                ring.push_back(r.threat_id);
+                Err(e) => {
+                    tracing::warn!(%e, "skipping malformed resolution log line");
+                }
             }
-            Err(e) => {
-                tracing::warn!(%e, "skipping malformed resolution log line");
-            }
-        }
+        });
     }
     ring.into_iter().collect()
 }
@@ -1268,23 +1740,6 @@ fn append_resolution(
 /// Maximum resolution log file size before rotation (10 MB).
 const MAX_RESOLUTION_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
-/// Rotate the resolution log if it exceeds the size threshold.
-///
-/// Renames the current log to `resolutions.log.1` (replacing any existing `.1`
-/// file), so that subsequent writes go to a fresh `resolutions.log`.
-fn maybe_rotate_resolution_log(path: &std::path::Path) {
-    if let Ok(metadata) = std::fs::metadata(path) {
-        if metadata.len() >= MAX_RESOLUTION_LOG_BYTES {
-            let rotated = path.with_extension("log.1");
-            let _ = std::fs::rename(path, rotated);
-            tracing::info!(
-                "rotated resolution log (exceeded {} bytes)",
-                MAX_RESOLUTION_LOG_BYTES
-            );
-        }
-    }
-}
-
 fn append_resolution_inner(
     paths: &WellKnownPaths,
     resolution: &sanctum_types::threat::ThreatResolution,
@@ -1293,12 +1748,30 @@ fn append_resolution_inner(
 
     let resolution_path = paths.data_dir.join("resolutions.log");
 
-    // Rotate if the log exceeds the size threshold
-    maybe_rotate_resolution_log(&resolution_path);
-
     // Ensure parent directory exists
     if let Some(parent) = resolution_path.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+
+    let lock_path = resolution_path.with_extension("log.lock");
+    let lock_file = sanctum_types::fs_safety::safe_append_open(&lock_path)?;
+    lock_file.lock()?;
+
+    // Rotate safely under the exclusive lock if the log exceeds the size threshold
+    if let Ok(metadata) = std::fs::symlink_metadata(&resolution_path) {
+        if !metadata.file_type().is_symlink() && metadata.len() >= MAX_RESOLUTION_LOG_BYTES {
+            let rotated = resolution_path.with_extension("log.1");
+            if let Ok(rot_meta) = std::fs::symlink_metadata(&rotated) {
+                if rot_meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&rotated);
+                }
+            }
+            let _ = std::fs::rename(&resolution_path, rotated);
+            tracing::info!(
+                "rotated resolution log (exceeded {} bytes)",
+                MAX_RESOLUTION_LOG_BYTES
+            );
+        }
     }
 
     let mut file = sanctum_types::fs_safety::safe_append_open(&resolution_path)?;
@@ -1306,13 +1779,16 @@ fn append_resolution_inner(
     let json = serde_json::to_string(resolution).map_err(std::io::Error::other)?;
     writeln!(file, "{json}")?;
     file.sync_all()?;
+    drop(lock_file);
     Ok(())
 }
 
 /// Maximum number of threat items returned in a single `ListThreats` response.
-///
-/// Prevents exceeding the 64 KB IPC frame limit when the audit log is large.
 const MAX_THREAT_LIST_ITEMS: usize = 500;
+
+/// Maximum serialized byte budget for `ListThreats` items so the JSON response
+/// always fits comfortably inside the 64 KB IPC frame limit (`MAX_MESSAGE_SIZE`).
+const MAX_THREAT_LIST_BYTES: usize = 56 * 1024;
 
 /// List unresolved threats, optionally filtered by category and level.
 fn handle_list_threats(
@@ -1323,47 +1799,55 @@ fn handle_list_threats(
     let events = read_audit_events(paths, MAX_AUDIT_EVENTS);
     let resolved = read_resolved_ids(paths, MAX_AUDIT_EVENTS);
 
-    let mut matching = events
-        .iter()
-        .filter_map(|event| {
-            let id = event.threat_id();
+    let mut threats = Vec::new();
+    let mut approx_bytes: usize = 64; // JSON envelope overhead
+    let mut truncated = false;
 
-            // Skip resolved threats
-            if resolved.contains(&id) {
-                return None;
+    for event in &events {
+        let id = event.threat_id();
+
+        // Skip resolved threats
+        if resolved.contains(&id) {
+            continue;
+        }
+
+        // Apply category filter
+        if let Some(cat) = category {
+            let event_cat = format!("{:?}", event.category);
+            if !event_cat.eq_ignore_ascii_case(cat) {
+                continue;
             }
+        }
 
-            // Apply category filter
-            if let Some(cat) = category {
-                let event_cat = format!("{:?}", event.category);
-                if !event_cat.eq_ignore_ascii_case(cat) {
-                    return None;
-                }
+        // Apply level filter
+        if let Some(lvl) = level {
+            let event_lvl = format!("{:?}", event.level);
+            if !event_lvl.eq_ignore_ascii_case(lvl) {
+                continue;
             }
+        }
 
-            // Apply level filter
-            if let Some(lvl) = level {
-                let event_lvl = format!("{:?}", event.level);
-                if !event_lvl.eq_ignore_ascii_case(lvl) {
-                    return None;
-                }
-            }
+        let item = ThreatListItem {
+            id,
+            timestamp: sanctum_types::threat::timestamp_utc(event.timestamp),
+            level: format!("{:?}", event.level),
+            category: format!("{:?}", event.category),
+            description: event.description.clone(),
+            source_path: event.source_path.display().to_string(),
+            action_taken: format!("{:?}", event.action_taken),
+        };
 
-            Some(ThreatListItem {
-                id,
-                timestamp: event.timestamp.to_rfc3339(),
-                level: format!("{:?}", event.level),
-                category: format!("{:?}", event.category),
-                description: event.description.clone(),
-                source_path: event.source_path.display().to_string(),
-                action_taken: format!("{:?}", event.action_taken),
-            })
-        })
-        .take(MAX_THREAT_LIST_ITEMS + 1)
-        .peekable();
-
-    let threats: Vec<ThreatListItem> = matching.by_ref().take(MAX_THREAT_LIST_ITEMS).collect();
-    let truncated = matching.peek().is_some();
+        let item_bytes = serde_json::to_vec(&item).map_or(512, |v| v.len() + 2);
+        if threats.len() >= MAX_THREAT_LIST_ITEMS
+            || (!threats.is_empty()
+                && approx_bytes.saturating_add(item_bytes) > MAX_THREAT_LIST_BYTES)
+        {
+            truncated = true;
+            break;
+        }
+        approx_bytes = approx_bytes.saturating_add(item_bytes);
+        threats.push(item);
+    }
 
     IpcResponse::ThreatList { threats, truncated }
 }
@@ -1392,7 +1876,7 @@ fn handle_get_threat_details(
 
     IpcResponse::ThreatDetails {
         id: id.to_string(),
-        timestamp: event.timestamp.to_rfc3339(),
+        timestamp: sanctum_types::threat::timestamp_utc(event.timestamp),
         level: format!("{:?}", event.level),
         category: format!("{:?}", event.category),
         description: event.description.clone(),
@@ -1451,6 +1935,7 @@ fn handle_resolve_threat(
             ResolutionAction::Deleted
         }
         "dismiss" => ResolutionAction::Dismissed,
+        "allowlist" => ResolutionAction::Allowlisted,
         other => {
             return IpcResponse::Error {
                 message: format!("unknown resolution action: {other}"),
@@ -1467,7 +1952,7 @@ fn handle_resolve_threat(
 
     let resolution = ThreatResolution {
         threat_id: id.to_string(),
-        resolved_at: chrono::Utc::now(),
+        resolved_at: time::OffsetDateTime::now_utc(),
         resolution: resolution_action,
         note: sanitised_note,
     };
@@ -1481,17 +1966,25 @@ fn handle_resolve_threat(
     }
 }
 
-/// Reload configuration from disk into the shared config.
-/// Best-effort: logs errors but does not propagate them.
-async fn reload_shared_config(shared_config: &Arc<RwLock<SanctumConfig>>) {
+/// Reload configuration from disk into the shared config and update live budget limits.
+async fn reload_shared_config(
+    shared_config: &Arc<RwLock<SanctumConfig>>,
+    shared_budget: &Arc<Mutex<BudgetTracker>>,
+) -> Result<(), String> {
     match config::load_and_resolve() {
         Ok(new_config) => {
+            shared_budget
+                .lock()
+                .await
+                .update_limits_from_config(&new_config.budgets);
             *shared_config.write().await = new_config;
-            tracing::info!("configuration reloaded");
+            tracing::info!("configuration and budget limits reloaded");
             tracing::info!("note: watcher configuration changes (watch_pth, watch_credentials, watch_network) require a daemon restart to take effect");
+            Ok(())
         }
         Err(e) => {
             tracing::error!(%e, "failed to reload config");
+            Err(e.to_string())
         }
     }
 }
@@ -1582,25 +2075,33 @@ fn send_control_command(
         .build()
         .map_err(|e| e.to_string())?;
     runtime.block_on(async move {
-        let mut stream = sanctum_types::ipc_transport::connect_async(&endpoint)
-            .await
-            .map_err(|e| e.to_string())?;
-        let message = sanctum_types::ipc::IpcMessage {
-            command,
-            auth_token,
-        };
-        let payload = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
-        sanctum_types::ipc::write_frame(&mut stream, &payload)
-            .await
-            .map_err(|e| e.to_string())?;
-        let response_payload = sanctum_types::ipc::read_frame(&mut stream)
-            .await
-            .map_err(|e| e.to_string())?;
-        serde_json::from_slice(&response_payload).map_err(|e| e.to_string())
+        tokio::time::timeout(Duration::from_secs(5), async move {
+            let mut stream = sanctum_types::ipc_transport::connect_async(&endpoint)
+                .await
+                .map_err(|e| e.to_string())?;
+            let message = sanctum_types::ipc::IpcMessage {
+                command,
+                auth_token,
+            };
+            let payload = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
+            sanctum_types::ipc::write_frame(&mut stream, &payload)
+                .await
+                .map_err(|e| e.to_string())?;
+            let response_payload = sanctum_types::ipc::read_frame(&mut stream)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::from_slice(&response_payload).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|_| "IPC control command timed out after 5s".to_string())?
     })
 }
 
 fn terminate_daemon_process(pid: u32) -> ExitCode {
+    if pid == 0 {
+        tracing::error!("refusing to signal PID 0 (process group)");
+        return ExitCode::FAILURE;
+    }
     #[cfg(unix)]
     {
         let Ok(raw_pid) = i32::try_from(pid) else {
@@ -1648,6 +2149,10 @@ fn terminate_daemon_process(pid: u32) -> ExitCode {
 }
 
 fn reload_daemon_process(pid: u32) -> ExitCode {
+    if pid == 0 {
+        tracing::error!("refusing to send SIGHUP to PID 0 (process group)");
+        return ExitCode::FAILURE;
+    }
     #[cfg(unix)]
     {
         let Ok(raw_pid) = i32::try_from(pid) else {
@@ -1697,7 +2202,7 @@ mod tests {
         let mut file = std::fs::File::create(&audit_path).expect("create audit.log");
         for i in 0..count {
             let event = ThreatEvent {
-                timestamp: chrono::Utc::now(),
+                timestamp: time::OffsetDateTime::now_utc(),
                 level: ThreatLevel::Critical,
                 category: ThreatCategory::PthInjection,
                 description: format!("event-{i}"),
@@ -1773,7 +2278,7 @@ mod tests {
         for i in 0..20 {
             let resolution = sanctum_types::threat::ThreatResolution {
                 threat_id: format!("threat-{i}"),
-                resolved_at: chrono::Utc::now(),
+                resolved_at: time::OffsetDateTime::now_utc(),
                 resolution: sanctum_types::threat::ResolutionAction::Dismissed,
                 note: "test".to_string(),
             };
@@ -1824,10 +2329,22 @@ mod tests {
         let response = handle_list_threats(&paths, None, None);
         match response {
             IpcResponse::ThreatList { threats, truncated } => {
-                assert_eq!(threats.len(), MAX_THREAT_LIST_ITEMS);
+                assert!(
+                    !threats.is_empty() && threats.len() <= MAX_THREAT_LIST_ITEMS,
+                    "returned threats should be bounded by item & frame limits, got {}",
+                    threats.len()
+                );
                 assert!(
                     truncated,
-                    "truncated should be true when items exceed the limit"
+                    "truncated should be true when items exceed the item or byte limit"
+                );
+                // Serialized response MUST fit within IPC frame limit (64 KB).
+                let encoded = serde_json::to_vec(&IpcResponse::ThreatList { threats, truncated })
+                    .expect("serialize ThreatList");
+                assert!(
+                    encoded.len() < 64 * 1024,
+                    "ThreatList frame {} bytes must stay under 64 KB",
+                    encoded.len()
                 );
             }
             other => panic!("expected ThreatList, got {other:?}"),
@@ -1850,7 +2367,7 @@ mod tests {
             default_session: Some(sanctum_types::config::BudgetAmount { cents: 100 }),
             default_daily: None,
             alert_at_percent: 75,
-            providers: std::collections::HashMap::new(),
+            ..Default::default()
         };
         let tracker = BudgetTracker::new(&config);
         let shared = Arc::new(Mutex::new(tracker));
@@ -1858,9 +2375,14 @@ mod tests {
         // Record massive usage that exceeds the session limit
         let response = handle_record_usage(
             &shared,
+            None,
             "openai",
             "gpt-4o",
             10_000_000, // enough to exceed $1
+            0,
+            0,
+            0,
+            0,
             0,
             &audit_path,
         )
@@ -1887,7 +2409,7 @@ mod tests {
         let parsed: ThreatEvent = serde_json::from_str(content.trim()).expect("parse event");
         assert_eq!(parsed.category, ThreatCategory::BudgetOverrun);
         assert_eq!(parsed.level, ThreatLevel::Critical);
-        assert_eq!(parsed.action_taken, Action::Blocked);
+        assert_eq!(parsed.action_taken, Action::Alerted);
         assert!(
             parsed.description.contains("session"),
             "description should mention session: {}",
@@ -1911,18 +2433,76 @@ mod tests {
             default_session: None,
             default_daily: None,
             alert_at_percent: 75,
-            providers: std::collections::HashMap::new(),
+            ..Default::default()
         };
         let tracker = BudgetTracker::new(&config);
         let shared = Arc::new(Mutex::new(tracker));
 
-        let _ = handle_record_usage(&shared, "openai", "gpt-4o", 1000, 500, &audit_path).await;
+        let _ = handle_record_usage(
+            &shared,
+            None,
+            "openai",
+            "gpt-4o",
+            1000,
+            500,
+            0,
+            0,
+            0,
+            0,
+            &audit_path,
+        )
+        .await;
 
         // No audit log should be created
         assert!(
             !audit_path.exists(),
             "no audit log should be created when within budget"
         );
+    }
+
+    #[tokio::test]
+    async fn check_budget_blocks_when_exceeded() {
+        let config = sanctum_types::config::BudgetConfig {
+            default_session: Some(sanctum_types::config::BudgetAmount { cents: 100 }),
+            ..Default::default()
+        };
+        let shared = Arc::new(Mutex::new(BudgetTracker::new(&config)));
+
+        let allowed_resp = handle_check_budget(&shared, &config, "anthropic", None, 50, 50).await;
+        assert!(matches!(
+            allowed_resp,
+            IpcResponse::BudgetCheck { allowed: true, .. }
+        ));
+
+        let blocked_resp = handle_check_budget(&shared, &config, "anthropic", None, 100, 100).await;
+        assert!(matches!(
+            blocked_resp,
+            IpcResponse::BudgetCheck {
+                allowed: false,
+                reason: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn resolve_threat_accepts_allowlist_action() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = write_events_to_audit_log(dir.path(), 1);
+        let events = read_audit_events(&paths, 10);
+        let id = events[0].threat_id();
+        let quarantine =
+            sanctum_sentinel::pth::quarantine::Quarantine::new(dir.path().join("quarantine"));
+
+        let resp = handle_resolve_threat(&paths, &quarantine, &id, "allowlist", "approved pkg");
+        assert!(matches!(resp, IpcResponse::Ok { .. }));
+
+        // Should now be excluded from unresolved threats
+        let list_resp = handle_list_threats(&paths, None, None);
+        assert!(matches!(
+            list_resp,
+            IpcResponse::ThreatList { threats, .. } if threats.is_empty()
+        ));
     }
 
     #[test]

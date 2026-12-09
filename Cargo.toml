@@ -14,7 +14,7 @@ exclude = ["fuzz"]
 
 [workspace.package]
 publish = false
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.94.0"
 license = "MIT"
@@ -56,13 +56,13 @@ getrandom = "0.3"
 zeroize = "1"
 hex = "0.4"
 base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3.47", features = ["serde-well-known", "macros"] }
 regex = "1"
-quick-xml = "0.38"
+quick-xml = "0.41"
 hyper = { version = "1.6", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "server-auto"] }
 http-body-util = "0.1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "stream", "gzip", "brotli", "deflate"] }
 bytes = "1"
 keyring = { version = "3", default-features = true }
 

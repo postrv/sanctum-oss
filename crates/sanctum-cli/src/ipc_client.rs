@@ -87,9 +87,16 @@ async fn send_command_async(
     command: &IpcCommand,
     auth_token: Option<String>,
 ) -> Result<IpcResponse, CliError> {
-    let mut stream = ipc_transport::connect_async(endpoint)
-        .await
-        .map_err(|e| CliError::ConnectionFailed(format!("failed to connect to daemon: {e}")))?;
+    let mut stream = ipc_transport::connect_async(endpoint).await.map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ) {
+            CliError::DaemonNotRunning
+        } else {
+            CliError::ConnectionFailed(format!("failed to connect to daemon: {e}"))
+        }
+    })?;
 
     // Build the authenticated message envelope
     let message = IpcMessage {

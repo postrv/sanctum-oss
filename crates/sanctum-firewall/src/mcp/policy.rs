@@ -23,44 +23,47 @@ pub struct PolicyRule {
 
 /// MCP policy configuration.
 ///
-/// Combines glob-based rules (simple path restrictions) with optional
-/// CEL expression rules (advanced logic: payload sizes, tool name patterns, etc.).
+/// Combines glob-based rules (simple path restrictions), per-server policies,
+/// and CEL expression rules (advanced logic: payload sizes, tool name patterns, etc.).
 #[derive(Debug)]
 pub struct McpPolicy {
     rules: Vec<PolicyRule>,
+    /// Tracks rules whose `restricted_paths` contained unsupported globs so that
+    /// stripping an invalid glob NEVER turns a restriction rule into an unconditional Allow!
+    invalid_glob_tools: Vec<String>,
     cel_evaluator: CelEvaluator,
+    server_policies:
+        std::collections::HashMap<String, sanctum_types::config::McpServerPolicyConfig>,
+    fail_closed_on_cel_error: bool,
 }
 
 impl McpPolicy {
     /// Create an MCP policy from configuration.
     ///
-    /// Validates all glob patterns at load time. Patterns with unsupported
-    /// multi-wildcard syntax are stripped with a warning rather than silently
-    /// failing to match at evaluation time. An empty set of rules means
-    /// everything is allowed.
+    /// Normalises all `restricted_paths` globs (expanding `~`/`$HOME`, normalizing
+    /// backslashes, and lowercasing so rules match normalized paths on all OSes).
+    /// If a rule had non-empty `restricted_paths` and any pattern is unsupported,
+    /// that tool is marked fail-closed rather than silently downgraded to an Allow!
     #[must_use]
     pub fn from_config(rules: Vec<PolicyRule>) -> Self {
+        let mut invalid_glob_tools = Vec::new();
         let validated_rules = rules
             .into_iter()
             .map(|rule| {
-                let valid_paths: Vec<String> = rule
-                    .restricted_paths
-                    .into_iter()
-                    .filter(|pattern| {
-                        if is_supported_glob(pattern) {
-                            true
-                        } else {
-                            tracing::warn!(
-                                tool = rule.tool,
-                                pattern = pattern.as_str(),
-                                "stripping unsupported glob pattern from MCP policy — \
-                                 only `prefix/**`, `**/suffix`, `prefix*suffix`, and \
-                                 exact match patterns are supported"
-                            );
-                            false
-                        }
-                    })
-                    .collect();
+                let mut valid_paths = Vec::with_capacity(rule.restricted_paths.len());
+                for pattern in rule.restricted_paths {
+                    let norm_pattern = normalize_glob_pattern(&pattern);
+                    if is_supported_glob(&norm_pattern) {
+                        valid_paths.push(norm_pattern);
+                    } else {
+                        tracing::warn!(
+                            tool = rule.tool,
+                            pattern = pattern.as_str(),
+                            "unsupported glob pattern in MCP policy — marking tool fail-closed"
+                        );
+                        invalid_glob_tools.push(rule.tool.clone());
+                    }
+                }
                 PolicyRule {
                     tool: rule.tool,
                     restricted_paths: valid_paths,
@@ -69,7 +72,10 @@ impl McpPolicy {
             .collect();
         Self {
             rules: validated_rules,
+            invalid_glob_tools,
             cel_evaluator: CelEvaluator::new(&[]),
+            server_policies: std::collections::HashMap::new(),
+            fail_closed_on_cel_error: true,
         }
     }
 
@@ -89,6 +95,18 @@ impl McpPolicy {
         let mut policy = Self::from_config(policy_rules);
         policy.cel_evaluator = CelEvaluator::new(cel_rules);
         policy
+    }
+
+    /// Attach Policy Engine v2 server policies and fail-closed CEL behavior.
+    #[must_use]
+    pub fn with_v2_config(
+        mut self,
+        servers: std::collections::HashMap<String, sanctum_types::config::McpServerPolicyConfig>,
+        fail_closed_on_cel_error: bool,
+    ) -> Self {
+        self.server_policies = servers;
+        self.fail_closed_on_cel_error = fail_closed_on_cel_error;
+        self
     }
 
     /// Evaluate a tool invocation against the policy.
@@ -114,18 +132,34 @@ impl McpPolicy {
     /// completely different responses from the user, and a single generic
     /// message sends them looking in the wrong place.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn evaluate_with_reason(
         &self,
         tool: &str,
         args: &serde_json::Value,
         default_policy: McpDefaultPolicy,
     ) -> (HookDecision, McpDecisionReason) {
-        // Extract any path-like string values from the arguments.
-        let raw_paths = extract_path_values(args);
+        let names = tool_name_aliases(tool);
+        let (server_name, short_tool) = extract_mcp_server_and_tool(tool);
 
-        // Normalize paths: collapse `.`, `..` segments and lowercase for
-        // case-insensitive matching (macOS APFS is case-preserving).
-        let paths: Vec<String> = raw_paths.iter().map(|p| normalize_mcp_path(p)).collect();
+        // Determine per-server skipped path keys (no global `source`/`script` blindspot!).
+        let skip_keys: Vec<String> = server_name
+            .as_deref()
+            .and_then(|s| self.server_policies.get(s))
+            .map(|sp| sp.skip_path_keys.clone())
+            .unwrap_or_default();
+
+        // Extract path-like string values from arguments; fail-closed if JSON exceeds max depth!
+        let (raw_paths, depth_exceeded) = extract_path_values_checked(args, &skip_keys);
+        if depth_exceeded {
+            return (HookDecision::Block, McpDecisionReason::SensitivePath);
+        }
+
+        // Normalize paths (expand ~/$HOME, collapse `..`, canonicalize existing symlinks, lowercase).
+        let paths: Vec<String> = raw_paths
+            .iter()
+            .flat_map(|p| normalize_mcp_path_with_symlink(p))
+            .collect();
 
         // Phase 1: Check built-in sensitive path restrictions.
         // These apply to ALL MCP tools regardless of user rules.
@@ -135,16 +169,48 @@ impl McpPolicy {
             }
         }
 
-        // Phase 2: Check user-defined glob rules, matching any spelling of the
-        // tool name the harnesses use.
-        let names = tool_name_aliases(tool);
+        // Phase 1.5: Fail-closed if any matching rule had an unsupported glob stripped.
+        if self.invalid_glob_tools.iter().any(|t| names.contains(t)) {
+            return (HookDecision::Block, McpDecisionReason::RestrictedPath);
+        }
+
+        // Phase 2: Check per-server Policy v2 rules (`[mcp.servers.<name>]`) AND legacy `mcp_rules`.
+        let mut explicit_allow = false;
+
+        let matches_tool = |pattern: &str| {
+            let pattern = pattern.to_lowercase();
+            glob_matches(&pattern, &short_tool.to_lowercase())
+                || names
+                    .iter()
+                    .any(|name| glob_matches(&pattern, &name.to_lowercase()))
+        };
+        for sp in self.server_policies.get("*").into_iter().chain(
+            server_name
+                .as_deref()
+                .and_then(|server| self.server_policies.get(server)),
+        ) {
+            if sp.deny_tools.iter().any(|pat| matches_tool(pat)) {
+                return (HookDecision::Block, McpDecisionReason::RestrictedPath);
+            }
+            for rp in &sp.restricted_paths {
+                let pattern = normalize_glob_pattern(rp);
+                if !is_supported_glob(&pattern)
+                    || paths.iter().any(|path| glob_matches(&pattern, path))
+                {
+                    return (HookDecision::Block, McpDecisionReason::RestrictedPath);
+                }
+            }
+            if sp.allow_tools.iter().any(|pat| matches_tool(pat)) {
+                explicit_allow = true;
+            }
+        }
+
         let applicable_rules: Vec<&PolicyRule> = self
             .rules
             .iter()
             .filter(|r| names.contains(&r.tool))
             .collect();
 
-        // If glob rules exist for this tool, check them.
         if !applicable_rules.is_empty() {
             for rule in &applicable_rules {
                 for path in &paths {
@@ -155,21 +221,17 @@ impl McpPolicy {
                     }
                 }
             }
-            // An explicit rule with no matching restrictions is an explicit allow.
-            // This prevents tools with configured (but empty) restricted_paths
-            // from falling through to a `deny` default policy.
-            return (HookDecision::Allow, McpDecisionReason::ExplicitRule);
+            // Mark explicitly allowed, but STILL evaluate Phase 3 CEL rules so global
+            // CEL deny/warn/ask rules cannot be short-circuited by an mcp_rule!
+            explicit_allow = true;
         }
 
-        // Phase 3: CEL expression rules (evaluated after glob matching).
-        if !self.cel_evaluator.is_empty() {
+        // Phase 3: CEL expression rules (ALWAYS evaluated, even when Phase 2 matched!).
+        if !self.cel_evaluator.is_empty() || self.cel_evaluator.has_compile_errors() {
             let payload_size = serde_json::to_string(args)
                 .map(|s| i64::try_from(s.len()).unwrap_or(i64::MAX))
                 .unwrap_or(0);
 
-            // Every alias is evaluated, and the strictest verdict wins: a rule
-            // written against one spelling must not be dodged by invoking the
-            // tool under another.
             let mut verdict = CelDecision::NoMatch;
             for name in &names {
                 let cel_ctx = CelContext {
@@ -177,12 +239,24 @@ impl McpPolicy {
                     paths: paths.clone(),
                     payload_size,
                 };
-                match self.cel_evaluator.evaluate(&cel_ctx) {
+                match self
+                    .cel_evaluator
+                    .evaluate_with_fail_mode(&cel_ctx, self.fail_closed_on_cel_error)
+                {
                     CelDecision::Deny => {
                         verdict = CelDecision::Deny;
                         break;
                     }
-                    CelDecision::Warn => verdict = CelDecision::Warn,
+                    CelDecision::Ask => {
+                        if verdict != CelDecision::Deny {
+                            verdict = CelDecision::Ask;
+                        }
+                    }
+                    CelDecision::Warn => {
+                        if matches!(verdict, CelDecision::NoMatch | CelDecision::Allow) {
+                            verdict = CelDecision::Warn;
+                        }
+                    }
                     CelDecision::Allow => {
                         if verdict == CelDecision::NoMatch {
                             verdict = CelDecision::Allow;
@@ -194,16 +268,22 @@ impl McpPolicy {
 
             match verdict {
                 CelDecision::Deny => return (HookDecision::Block, McpDecisionReason::CelRule),
+                CelDecision::Ask => return (HookDecision::Ask, McpDecisionReason::CelRule),
                 CelDecision::Warn => return (HookDecision::Warn, McpDecisionReason::CelRule),
                 CelDecision::Allow => return (HookDecision::Allow, McpDecisionReason::CelRule),
-                CelDecision::NoMatch => {} // Fall through to default
+                CelDecision::NoMatch => {}
             }
+        }
+
+        if explicit_allow {
+            return (HookDecision::Allow, McpDecisionReason::ExplicitRule);
         }
 
         // No glob or CEL rule produced a definitive match — apply default policy.
         let decision = match default_policy {
             McpDefaultPolicy::Allow => HookDecision::Allow,
             McpDefaultPolicy::Warn => HookDecision::Warn,
+            McpDefaultPolicy::Ask => HookDecision::Ask,
             McpDefaultPolicy::Deny => HookDecision::Block,
         };
         (decision, McpDecisionReason::DefaultPolicy)
@@ -322,28 +402,51 @@ fn matches_builtin_restriction(path: &str) -> bool {
     // same directory. We must block both.
     let path_lower = path.to_lowercase();
 
-    // Check directory segments. Match both "/.ssh/" (within path) and
-    // paths ending with "/.ssh" (the directory itself, no trailing slash).
+    // Check directory segments — match absolute (`/.ssh/`, ends with `/.ssh`)
+    // AND relative (`.ssh/...` or bare `.ssh`).
     for dir in BUILTIN_SENSITIVE_DIRS {
         let with_trailing = format!("/{dir}/");
         let as_suffix = format!("/{dir}");
-        if path_lower.contains(&with_trailing) || path_lower.ends_with(&as_suffix) {
+        let rel_prefix = format!("{dir}/");
+        if path_lower.contains(&with_trailing)
+            || path_lower.ends_with(&as_suffix)
+            || path_lower == *dir
+            || path_lower.starts_with(&rel_prefix)
+        {
             return true;
         }
     }
 
-    // Check filename / directory matches (case-insensitive).
-    // Entries ending in '/' are directory prefixes — block any path inside
-    // or equal to the directory. All other entries use suffix matching.
+    // Check filename / directory matches (case-insensitive), including relative forms.
     for name in BUILTIN_SENSITIVE_FILENAMES {
+        let rel_name = name.trim_start_matches('/');
         if let Some(without_trailing) = name.strip_suffix('/') {
-            // Directory entry: match "/.copilot/" anywhere in the path
-            // (covers both files inside and the directory itself with trailing slash).
-            // Also match the directory without trailing slash (e.g. path ends with "/.copilot").
-            if path_lower.contains(name) || path_lower.ends_with(without_trailing) {
+            let rel_without = without_trailing.trim_start_matches('/');
+            if path_lower.contains(name)
+                || path_lower.ends_with(without_trailing)
+                || path_lower == rel_without
+                || path_lower.starts_with(rel_name)
+            {
                 return true;
             }
-        } else if path_lower.ends_with(name) {
+        } else if path_lower.ends_with(name) || path_lower == rel_name {
+            return true;
+        }
+    }
+
+    // Protect Sanctum's own config/hooks directory from MCP tampering.
+    if path_lower.contains("/.sanctum/")
+        || path_lower.ends_with("/.sanctum")
+        || path_lower == ".sanctum"
+        || path_lower.starts_with(".sanctum/")
+    {
+        return true;
+    }
+
+    // Check bare sensitive filenames (e.g., `id_rsa`, `credentials.json`, `.netrc`)
+    // whether passed bare or at the end of a path.
+    if let Some(filename) = path_lower.rsplit('/').next() {
+        if SENSITIVE_BARE_FILENAMES.contains(&filename) {
             return true;
         }
     }
@@ -496,53 +599,95 @@ const SENSITIVE_BARE_FILENAMES: &[&str] = &[
     "token.json",
 ];
 
-fn extract_path_values(value: &serde_json::Value) -> Vec<String> {
-    let mut paths = Vec::new();
-    collect_path_strings(value, &mut paths, 0);
-    paths
+/// Extract `(server_name, tool_name)` from `mcp__<server>__<tool>`, `<server>__<tool>`, or `<server>.<tool>`.
+#[must_use]
+pub fn extract_mcp_server_and_tool(tool: &str) -> (Option<String>, String) {
+    let stripped = tool.strip_prefix(CLAUDE_MCP_PREFIX).unwrap_or(tool);
+    if let Some((srv, rest)) = stripped.split_once("__") {
+        if !srv.is_empty() && !rest.is_empty() {
+            return (Some(srv.to_owned()), rest.to_owned());
+        }
+    }
+    if let Some((srv, rest)) = stripped.split_once('.') {
+        if !srv.is_empty() && !rest.is_empty() {
+            return (Some(srv.to_owned()), rest.to_owned());
+        }
+    }
+    (None, stripped.to_owned())
 }
 
-/// Maximum recursion depth for JSON traversal (defense against stack overflow).
+/// Normalise a user-supplied glob pattern: expand `~`/`$HOME`, normalize `\` to `/`,
+/// and lowercase so it matches [`normalize_mcp_path`] outputs consistently.
+fn normalize_glob_pattern(pattern: &str) -> String {
+    expand_home_mcp(pattern).replace('\\', "/").to_lowercase()
+}
+
+/// Normalise an MCP path and, if the path exists on disk as a symlink, also return
+/// its canonical resolved target so symlinked credential paths cannot bypass policy!
+fn normalize_mcp_path_with_symlink(path: &str) -> Vec<String> {
+    let norm = normalize_mcp_path(path);
+    let mut results = vec![norm];
+    let expanded = expand_home_mcp(path);
+    if let Ok(canon) = std::fs::canonicalize(&expanded) {
+        let canon_norm = normalize_mcp_path(&canon.to_string_lossy());
+        if !results.contains(&canon_norm) {
+            results.push(canon_norm);
+        }
+    }
+    results
+}
+
+fn extract_path_values_checked(
+    value: &serde_json::Value,
+    skip_keys: &[String],
+) -> (Vec<String>, bool) {
+    let mut paths = Vec::new();
+    let mut depth_exceeded = false;
+    collect_path_strings(value, &mut paths, skip_keys, 0, &mut depth_exceeded);
+    (paths, depth_exceeded)
+}
+
+/// Maximum recursion depth for JSON traversal (defense against stack overflow / evasion).
 const MAX_JSON_DEPTH: usize = 32;
 
-/// Object keys whose values are source code (not file paths) and should not
-/// be scanned for path references.  Scanning source code for `/`-containing
-/// strings produces false positives because code naturally contains URL
-/// literals, regex patterns, and comments — none of which are file paths.
-///
-/// Applicable to sandboxed code-mode tools (e.g. Forgemax/Narsil) where the
-/// `code` parameter is JavaScript executed in a V8 isolate with no filesystem
-/// access.
-const CODE_VALUE_KEYS: &[&str] = &["code", "script", "expression", "source"];
-
-fn collect_path_strings(value: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
+fn collect_path_strings(
+    value: &serde_json::Value,
+    out: &mut Vec<String>,
+    skip_keys: &[String],
+    depth: usize,
+    depth_exceeded: &mut bool,
+) {
     if depth > MAX_JSON_DEPTH {
+        *depth_exceeded = true;
         return;
     }
     match value {
         serde_json::Value::String(s) => {
-            // Heuristic: treat any string containing '/' as a potential path.
             if s.contains('/') || s.contains('\\') {
                 out.push(s.clone());
             }
-            // Also catch bare sensitive filenames without path separators
             let s_lower = s.to_lowercase();
-            if SENSITIVE_BARE_FILENAMES.iter().any(|f| s_lower == *f) {
+            if SENSITIVE_BARE_FILENAMES.iter().any(|f| s_lower == *f)
+                || s_lower == ".env"
+                || s_lower.starts_with(".env.")
+                || s_lower.starts_with(".env-")
+                || s_lower.starts_with(".env_")
+            {
                 out.push(s.clone());
             }
         }
         serde_json::Value::Object(map) => {
             for (key, v) in map {
-                // Skip keys whose values are source code, not file paths.
-                if CODE_VALUE_KEYS.contains(&key.as_str()) {
+                // Only skip keys explicitly configured for THIS server via `mcp.servers.<name>.skip_path_keys`.
+                if skip_keys.iter().any(|k| k == key) {
                     continue;
                 }
-                collect_path_strings(v, out, depth + 1);
+                collect_path_strings(v, out, skip_keys, depth + 1, depth_exceeded);
             }
         }
         serde_json::Value::Array(arr) => {
             for v in arr {
-                collect_path_strings(v, out, depth + 1);
+                collect_path_strings(v, out, skip_keys, depth + 1, depth_exceeded);
             }
         }
         _ => {}
@@ -576,8 +721,16 @@ fn is_supported_glob(pattern: &str) -> bool {
 /// `ReDoS` and keep the attack surface small.
 fn glob_matches(pattern: &str, path: &str) -> bool {
     // Handle the common case of prefix glob: "/foo/bar/**"
+    // Enforce segment boundary so "/etc/ssh/**" does NOT match "/etc/ssh_other/file"!
     if let Some(prefix) = pattern.strip_suffix("/**") {
-        return path.starts_with(prefix) || path == prefix;
+        let trimmed = prefix.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return path.starts_with('/');
+        }
+        return path == trimmed
+            || path
+                .strip_prefix(trimmed)
+                .is_some_and(|rest| rest.starts_with('/'));
     }
 
     // Handle the common case of extension glob: "**/*.pth"
@@ -608,13 +761,18 @@ fn glob_matches(pattern: &str, path: &str) -> bool {
         if parts.len() == 2 {
             let prefix = parts.first().copied().unwrap_or("");
             let suffix = parts.get(1).copied().unwrap_or("");
-            return path.starts_with(prefix) && path.ends_with(suffix);
+            return path.len() >= prefix.len() + suffix.len()
+                && path.starts_with(prefix)
+                && path.ends_with(suffix);
         }
         // Multiple wildcards beyond the supported single-star form.
         // Return false rather than falling through to exact match, which would
         // silently fail to glob-match anything. This is a security-relevant
         // correctness issue: a pattern like "/foo/*/bar/*.txt" should never
         // match only the literal string "/foo/*/bar/*.txt".
+        // Kani cannot compile tracing's subscriber unwind handling. The
+        // verification target is the matching decision returned below.
+        #[cfg(not(kani))]
         tracing::warn!(
             pattern = pattern,
             path = path,
@@ -1718,6 +1876,7 @@ mod expanded_policy_tests {
         let cel_rules = vec![McpCelRule {
             expression: r#"tool_name == "dangerous_tool""#.to_owned(),
             action: CelRuleAction::Deny,
+            ..Default::default()
         }];
         let policy = McpPolicy::from_config_rules(&[], &cel_rules);
 
@@ -1736,6 +1895,7 @@ mod expanded_policy_tests {
         let cel_rules = vec![McpCelRule {
             expression: r#"tool_name == "dangerous_tool""#.to_owned(),
             action: CelRuleAction::Deny,
+            ..Default::default()
         }];
         let policy = McpPolicy::from_config_rules(&[], &cel_rules);
 
@@ -1754,6 +1914,7 @@ mod expanded_policy_tests {
         let cel_rules = vec![McpCelRule {
             expression: r#"tool_name.startsWith("database_")"#.to_owned(),
             action: CelRuleAction::Warn,
+            ..Default::default()
         }];
         let policy = McpPolicy::from_config_rules(&[], &cel_rules);
 
@@ -1768,6 +1929,7 @@ mod expanded_policy_tests {
         let cel_rules = vec![McpCelRule {
             expression: "payload_size > 100".to_owned(),
             action: CelRuleAction::Deny,
+            ..Default::default()
         }];
         let policy = McpPolicy::from_config_rules(&[], &cel_rules);
 
@@ -1793,6 +1955,7 @@ mod expanded_policy_tests {
         let cel_rules = vec![McpCelRule {
             expression: r#"tool_name == "write_file""#.to_owned(),
             action: CelRuleAction::Allow,
+            ..Default::default()
         }];
         let policy = McpPolicy::from_config_rules(&glob_rules, &cel_rules);
 
@@ -1812,6 +1975,7 @@ mod expanded_policy_tests {
         let cel_rules = vec![McpCelRule {
             expression: r#"tool_name == "read_file""#.to_owned(),
             action: CelRuleAction::Allow,
+            ..Default::default()
         }];
         let policy = McpPolicy::from_config_rules(&[], &cel_rules);
 
@@ -1834,6 +1998,7 @@ mod expanded_policy_tests {
         let cel_rules = vec![McpCelRule {
             expression: r#"tool_name == "write_file""#.to_owned(),
             action: CelRuleAction::Deny,
+            ..Default::default()
         }];
         let policy = McpPolicy::from_config_rules(&[], &cel_rules);
 
@@ -1910,6 +2075,7 @@ mod expanded_policy_tests {
         let cel_rules = vec![McpCelRule {
             expression: r#"tool_name.startsWith("mcp__narsil__")"#.to_owned(),
             action: CelRuleAction::Allow,
+            ..Default::default()
         }];
         let policy = McpPolicy::from_config_rules(&[], &cel_rules);
         let decision = policy.evaluate(
@@ -1928,10 +2094,12 @@ mod expanded_policy_tests {
             McpCelRule {
                 expression: r#"tool_name.startsWith("mcp__")"#.to_owned(),
                 action: CelRuleAction::Allow,
+                ..Default::default()
             },
             McpCelRule {
                 expression: r#"tool_name == "danger__exec""#.to_owned(),
                 action: CelRuleAction::Deny,
+                ..Default::default()
             },
         ];
         let policy = McpPolicy::from_config_rules(&[], &cel_rules);

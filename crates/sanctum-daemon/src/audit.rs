@@ -31,7 +31,7 @@ mod tests {
 
     fn make_test_event() -> ThreatEvent {
         ThreatEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: time::OffsetDateTime::now_utc(),
             level: ThreatLevel::Critical,
             category: ThreatCategory::PthInjection,
             description: "test threat".to_string(),

@@ -88,7 +88,8 @@ impl WellKnownPaths {
     pub fn global_config_path(&self) -> PathBuf {
         if let Some(dot_config) = home_dir().map(|home| home.join(DOT_CONFIG_DIR_NAME)) {
             let candidate = dot_config.join(CONFIG_FILE_NAME);
-            if candidate.exists() {
+            if !matches!(std::fs::symlink_metadata(&candidate), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
                 return candidate;
             }
         }
@@ -113,13 +114,7 @@ impl Default for WellKnownPaths {
             // We use the real UID (not PID) so that the directory is stable across
             // process restarts and cannot be recycled by another user.
             #[cfg(unix)]
-            let uid = std::process::Command::new("id")
-                .arg("-u")
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .unwrap_or_else(std::process::id);
+            let uid = nix::unistd::geteuid().as_raw();
             #[cfg(unix)]
             let fallback = PathBuf::from(format!("/tmp/sanctum-{uid}"));
             #[cfg(windows)]
@@ -132,26 +127,27 @@ impl Default for WellKnownPaths {
             #[cfg(not(any(unix, windows)))]
             let fallback = PathBuf::from(format!("/tmp/sanctum-{}", std::process::id()));
 
-            // Create the directory with restricted permissions (0o700) so other
-            // users cannot plant symlinks or read contents.
-            #[allow(clippy::let_underscore_must_use)]
-            let _ = std::fs::create_dir_all(&fallback);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = std::fs::Permissions::from_mode(0o700);
+            // Create and verify the fallback directory safely (reject symlinks / wrong owner).
+            let safe_fallback = if crate::fs_safety::ensure_secure_dir(&fallback).is_ok() {
+                fallback
+            } else {
+                let unique = PathBuf::from(format!(
+                    "/tmp/sanctum-fallback-{}",
+                    std::process::id()
+                ));
                 #[allow(clippy::let_underscore_must_use)]
-                let _ = std::fs::set_permissions(&fallback, perms);
-            }
+                let _ = crate::fs_safety::ensure_secure_dir(&unique);
+                unique
+            };
 
             Self {
-                ssh_dir: fallback.join(".ssh"),
-                data_dir: fallback.clone(),
-                config_dir: fallback.clone(),
-                quarantine_dir: fallback.join("quarantine"),
-                log_dir: fallback.join("logs"),
-                pid_file: fallback.join("sanctum.pid"),
-                socket_path: fallback.join("sanctum.sock"),
+                ssh_dir: safe_fallback.join(".ssh"),
+                data_dir: safe_fallback.clone(),
+                config_dir: safe_fallback.clone(),
+                quarantine_dir: safe_fallback.join("quarantine"),
+                log_dir: safe_fallback.join("logs"),
+                pid_file: safe_fallback.join("sanctum.pid"),
+                socket_path: safe_fallback.join("sanctum.sock"),
             }
         })
     }
@@ -167,14 +163,20 @@ pub fn credential_paths() -> Vec<PathBuf> {
     #[allow(unused_mut)]
     let mut paths = vec![
         home.join(".ssh"),
+        home.join(".gnupg"),
         home.join(".aws/credentials"),
         home.join(".aws/config"),
         home.join(".config/gcloud"),
+        home.join(".config/gh/hosts.yml"),
         home.join(".azure"),
         home.join(".npmrc"),
         home.join(".pypirc"),
+        home.join(".netrc"),
+        home.join(".git-credentials"),
         home.join(".docker/config.json"),
         home.join(".kube/config"),
+        home.join(".cargo/credentials.toml"),
+        home.join(".claude/.credentials.json"),
     ];
 
     #[cfg(windows)]
@@ -217,13 +219,15 @@ fn platform_dirs(home: &std::path::Path) -> (PathBuf, PathBuf) {
     #[cfg(target_os = "linux")]
     {
         let data = std::env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| home.join(".local/share"), PathBuf::from)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"))
             .join("sanctum");
 
         let config = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| home.join(".config"), PathBuf::from)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"))
             .join("sanctum");
 
         (data, config)
@@ -268,7 +272,9 @@ mod tests {
         let exe = std::env::current_exe().expect("current_exe should be available");
         let output = std::process::Command::new(exe)
             .env_remove("HOME")
+            .env_remove("USERPROFILE")
             .args([
+                "--ignored",
                 "--exact",
                 "paths::tests::require_returns_err_when_home_unset_inner",
                 "--nocapture",
@@ -288,7 +294,7 @@ mod tests {
     #[test]
     #[ignore = "executed only via subprocess from require_returns_err_when_home_unset"]
     fn require_returns_err_when_home_unset_inner() {
-        if std::env::var_os("HOME").is_some() {
+        if home_dir().is_some() {
             // Running directly (not via the subprocess wrapper) — skip.
             return;
         }

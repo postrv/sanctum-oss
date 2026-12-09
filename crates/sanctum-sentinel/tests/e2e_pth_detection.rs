@@ -110,7 +110,7 @@ async fn e2e_full_attack_simulation() {
             .cloned()
             .collect::<Vec<_>>()
             .join(", "),
-        quarantined_at: chrono::Utc::now(),
+        quarantined_at: time::OffsetDateTime::now_utc(),
     };
 
     let entry = quarantine
@@ -234,7 +234,7 @@ async fn e2e_multiple_malicious_files_all_detected() {
             content_hash: content_hash(content.as_bytes()),
             creator_pid: None,
             reason: "test".to_string(),
-            quarantined_at: chrono::Utc::now(),
+            quarantined_at: time::OffsetDateTime::now_utc(),
         };
 
         quarantine

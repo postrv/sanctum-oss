@@ -13,13 +13,13 @@
 //! ```
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use chrono::{DateTime, Utc};
 use sanctum_types::errors::SentinelError;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// Metadata stored alongside a quarantined file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,8 +33,9 @@ pub struct QuarantineMetadata {
     /// Human-readable reason for quarantine.
     pub reason: String,
     /// When the file was quarantined.
-    #[serde(default = "Utc::now")]
-    pub quarantined_at: DateTime<Utc>,
+    #[serde(default = "OffsetDateTime::now_utc")]
+    #[serde(with = "time::serde::rfc3339")]
+    pub quarantined_at: OffsetDateTime,
 }
 
 /// A quarantined file entry.
@@ -47,7 +48,8 @@ pub struct QuarantineEntry {
     /// Metadata about the quarantined file.
     pub metadata: QuarantineMetadata,
     /// When the file was quarantined.
-    pub quarantined_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub quarantined_at: OffsetDateTime,
     /// Current state.
     pub state: QuarantineState,
 }
@@ -140,45 +142,163 @@ fn invalid_quarantine_id_reason(id: &str) -> Option<&'static str> {
         return Some("ID must not be empty");
     }
 
-    if id.contains('/') || id.contains('\\') {
+    if id == "." {
+        return Some("ID must not be '.'");
+    }
+
+    let bytes = id.as_bytes();
+    if bytes.contains(&0) {
+        return Some("ID must not contain null bytes");
+    }
+
+    if bytes.contains(&b'/') || bytes.contains(&b'\\') {
         return Some("ID must not contain path separators");
     }
 
-    if id.contains("..") {
+    if bytes.windows(2).any(|pair| pair == b"..") {
         return Some("ID must not contain '..' components");
+    }
+
+    if id
+        .len()
+        .checked_sub(5)
+        .and_then(|start| id.as_bytes().get(start..))
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".json"))
+    {
+        return Some("ID must not end with '.json'");
     }
 
     None
 }
 
-/// Directories that are never valid restore targets.
+/// Directories that are never valid restore targets (stored lowercase with `/`
+/// separators for case-insensitive matching).
 const SENSITIVE_PREFIXES: &[&str] = &[
     "/etc",
+    "/private/etc",
+    "/private/var",
+    "/var/spool/cron",
     "/bin",
     "/sbin",
     "/usr/bin",
     "/usr/sbin",
     "/usr/lib",
-    "/System",
-    "/Library",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/system",
+    "/library",
+    "c:/windows",
+    "c:/program files",
+    "c:/program files (x86)",
+    "c:/programdata/microsoft/windows/start menu/programs/startup",
 ];
 
-/// Home-directory patterns that are never valid restore targets.
-/// Checked via `contains()` so they match regardless of the actual $HOME prefix.
+/// Home-directory / user-profile patterns that are never valid restore targets
+/// (stored lowercase with `/` separators).
 const SENSITIVE_HOME_PATTERNS: &[&str] = &[
     "/.ssh/",
     "/.bashrc",
     "/.bash_profile",
     "/.profile",
     "/.zshrc",
+    "/.zprofile",
+    "/.zshenv",
     "/.config/autostart",
     "/.local/bin/",
+    "/library/launchagents",
+    "/.aws/",
+    "/.gnupg/",
+    "/start menu/programs/startup",
 ];
+
+/// Check whether `path` targets a sensitive system or user directory.
+///
+/// Normalises path separators to `/` and compares ASCII-lowercased strings on
+/// case-insensitive platforms (and for known sensitive system paths) so case
+/// variants like `/ETC/passwd`, `/Library/LaunchAgents`, or `c:\WINDOWS` are
+/// rejected consistently.
+fn is_sensitive_restore_path(path: &Path) -> Option<&'static str> {
+    let raw = path.to_string_lossy();
+    let normalized = raw.replace('\\', "/");
+    // Always lowercase on macOS/Windows, and also lowercase for sensitive path
+    // checks across platforms so case tricks never bypass protection.
+    let lowercase = normalized.to_ascii_lowercase();
+    // Windows canonicalization uses the verbatim drive prefix for ordinary local paths.
+    let cmp = lowercase.strip_prefix("//?/").unwrap_or(&lowercase);
+
+    for &prefix in SENSITIVE_PREFIXES {
+        let matches_prefix = cmp == prefix || cmp.starts_with(&format!("{prefix}/"));
+        if matches_prefix {
+            // On macOS, per-user `$TMPDIR` resolves to `/private/var/folders/...`.
+            // Allow `/private/var/folders/` while blocking all other `/private/var`
+            // system paths (e.g. `/private/var/root`, `/private/var/spool`, `/private/var/db`).
+            if prefix == "/private/var" && cmp.starts_with("/private/var/folders/") {
+                continue;
+            }
+            return Some("restore path targets sensitive directory");
+        }
+    }
+
+    for &pattern in SENSITIVE_HOME_PATTERNS {
+        if cmp.contains(pattern) {
+            return Some("restore path targets sensitive home directory location");
+        }
+        // Also catch exact directory target without trailing slash (e.g. `~/.ssh`, `~/.aws`, `~/.gnupg`)
+        if let Some(trimmed) = pattern.strip_suffix('/') {
+            if cmp.ends_with(trimmed) {
+                return Some("restore path targets sensitive home directory location");
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolve `path` by canonicalising its nearest existing ancestor directory and
+/// re-attaching any non-existent trailing path components. This defeats parent
+/// symlink bypasses (e.g. `/tmp/link_to_etc/cron.d/evil`).
+fn resolve_with_canonical_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+
+    let mut tail = Vec::new();
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.exists() {
+            if let Ok(mut canon) = fs::canonicalize(parent) {
+                for component in tail.into_iter().rev() {
+                    canon.push(component);
+                }
+                return canon;
+            }
+            break;
+        }
+        current = parent;
+    }
+
+    path.to_path_buf()
+}
 
 /// Validate that a restore path is safe to write to.
 /// Rejects paths that are non-absolute, contain traversal components,
-/// or target sensitive system directories.
+/// or target sensitive system directories (including via parent symlinks).
 fn validate_restore_path(path: &Path) -> Result<(), SentinelError> {
+    // Reject sensitive system/home directories early (even for Windows-style
+    // paths passed on non-Windows platforms).
+    if let Some(reason) = is_sensitive_restore_path(path) {
+        return Err(SentinelError::Quarantine {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{reason}: {}", path.display()),
+            ),
+        });
+    }
+
     // Must be absolute
     if !path.is_absolute() {
         return Err(SentinelError::Quarantine {
@@ -203,37 +323,20 @@ fn validate_restore_path(path: &Path) -> Result<(), SentinelError> {
         }
     }
 
-    // Reject sensitive system directories
-    let path_str = path.to_string_lossy();
-    for prefix in SENSITIVE_PREFIXES {
-        if path_str.starts_with(prefix) {
-            return Err(SentinelError::Quarantine {
-                path: path.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "restore path targets sensitive directory: {}",
-                        path.display()
-                    ),
+    // Canonicalise existing ancestor parent directories to block parent-symlink bypasses
+    let resolved = resolve_with_canonical_ancestor(path);
+    if let Some(reason) = is_sensitive_restore_path(&resolved) {
+        return Err(SentinelError::Quarantine {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{reason} (resolved to {}): {}",
+                    resolved.display(),
+                    path.display()
                 ),
-            });
-        }
-    }
-
-    // Reject home-directory credential/autostart paths
-    for pattern in SENSITIVE_HOME_PATTERNS {
-        if path_str.contains(pattern) {
-            return Err(SentinelError::Quarantine {
-                path: path.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "restore path targets sensitive home directory location: {}",
-                        path.display()
-                    ),
-                ),
-            });
-        }
+            ),
+        });
     }
 
     Ok(())
@@ -252,56 +355,62 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
-/// Write `content` to `tmp_path` (with `O_NOFOLLOW` + `O_EXCL` on Unix),
-/// sync, then atomically rename to `final_path`.  Cleans up the temp file on
-/// any failure.
-fn write_temp_and_rename(
-    tmp_path: &Path,
-    content: &[u8],
-    final_path: &Path,
-) -> Result<(), SentinelError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-            .open(tmp_path)
-            .map_err(|e| SentinelError::Quarantine {
-                path: final_path.to_path_buf(),
-                source: e,
-            })?;
-        if let Err(e) = file.write_all(content).and_then(|()| file.sync_all()) {
-            let _ = fs::remove_file(tmp_path);
-            return Err(SentinelError::Quarantine {
-                path: final_path.to_path_buf(),
-                source: e,
-            });
+/// Copy and hash one snapshot in fixed-size blocks. Stop if the file length
+/// changes during capture, including when another process keeps appending.
+fn copy_snapshot(path: &Path, output: &mut fs::File) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let file = crate::open_regular_file(path)?;
+    let length = file.metadata()?.len();
+    let mut input = file.take(length.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = match input.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            break;
         }
+        let chunk = &buffer[..count];
+        output.write_all(chunk)?;
+        hasher.update(chunk);
+        written += count as u64;
     }
-    #[cfg(not(unix))]
-    {
-        let mut file = fs::File::create(tmp_path).map_err(|e| SentinelError::Quarantine {
-            path: final_path.to_path_buf(),
-            source: e,
-        })?;
-        if let Err(e) = file.write_all(content).and_then(|()| file.sync_all()) {
-            let _ = fs::remove_file(tmp_path);
-            return Err(SentinelError::Quarantine {
-                path: final_path.to_path_buf(),
-                source: e,
-            });
-        }
+    if written != length {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file length changed during capture",
+        ));
     }
-    if let Err(e) = fs::rename(tmp_path, final_path) {
-        let _ = fs::remove_file(tmp_path);
-        return Err(SentinelError::Quarantine {
-            path: final_path.to_path_buf(),
-            source: e,
-        });
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+/// Stage a verified restore on the specified filesystem before publishing it.
+fn restore_snapshot(source: &Path, dest: &Path, hash: &str, staging_dir: &Path) -> io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(staging_dir)?;
+    let actual_hash = copy_snapshot(source, temp.as_file_mut())?;
+    if !constant_time_eq(&actual_hash, hash) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "quarantined file has been tampered with: content hash mismatch",
+        ));
     }
+    temp.as_file().sync_all()?;
+    temp.persist(dest)?;
     Ok(())
+}
+
+/// Persisted JSON wrapper around [`QuarantineMetadata`] that optionally records
+/// the target of a quarantined symlink without altering the public struct layout.
+#[derive(Serialize)]
+struct PersistedQuarantineMetadata<'a> {
+    #[serde(flatten)]
+    metadata: &'a QuarantineMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symlink_target: Option<String>,
 }
 
 /// Process-wide counter to ensure quarantine ID uniqueness.
@@ -322,8 +431,19 @@ impl Quarantine {
         Self { quarantine_dir }
     }
 
+    /// Build the metadata JSON path for `id` by appending `.json` directly
+    /// (never using `with_extension("json")`, which truncates dot-containing
+    /// stems like `zope.interface`).
+    fn metadata_path(&self, id: &str) -> PathBuf {
+        self.quarantine_dir.join(format!("{id}.json"))
+    }
+
     /// Quarantine a file: move it to the quarantine directory and replace
     /// with an empty stub.
+    ///
+    /// If `path` is a symlink, the symlink target is recorded in metadata,
+    /// the symlink is unlinked without touching its target, and an empty
+    /// regular file stub is placed at `path`.
     ///
     /// # Errors
     ///
@@ -335,44 +455,20 @@ impl Quarantine {
         path: &Path,
         metadata: &QuarantineMetadata,
     ) -> Result<QuarantineEntry, SentinelError> {
-        /// Maximum size for a .pth file to be quarantined (1 MB).
-        const MAX_PTH_FILE_SIZE: u64 = 1_048_576;
-
-        // Ensure quarantine dir exists with secure permissions
-        // Create parent directories first
+        let storage_error = |source| SentinelError::Quarantine {
+            path: self.quarantine_dir.clone(),
+            source,
+        };
+        let original_error = |source| SentinelError::Quarantine {
+            path: path.to_path_buf(),
+            source,
+        };
         if let Some(parent) = self.quarantine_dir.parent() {
-            fs::create_dir_all(parent).map_err(|e| SentinelError::Quarantine {
-                path: self.quarantine_dir.clone(),
-                source: e,
-            })?;
+            fs::create_dir_all(parent).map_err(storage_error)?;
         }
-        // Create the final quarantine directory with restricted permissions atomically
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            match builder.create(&self.quarantine_dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => {
-                    return Err(SentinelError::Quarantine {
-                        path: self.quarantine_dir.clone(),
-                        source: e,
-                    });
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            fs::create_dir_all(&self.quarantine_dir).map_err(|e| SentinelError::Quarantine {
-                path: self.quarantine_dir.clone(),
-                source: e,
-            })?;
-        }
+        sanctum_types::fs_safety::ensure_secure_dir(&self.quarantine_dir).map_err(storage_error)?;
 
-        // Generate unique ID — use file stem (without extension) to avoid
-        // conflicts with the .json metadata extension naming scheme.
+        // Generate unique ID — use file stem (without extension).
         let raw_stem = path.file_stem().map_or_else(
             || "unknown".to_string(),
             |n| n.to_string_lossy().to_string(),
@@ -383,19 +479,25 @@ impl Quarantine {
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
             .take(64)
             .collect();
-        let file_stem = if file_stem.is_empty() {
+        let file_stem = if file_stem.is_empty() || file_stem == "." || file_stem.contains("..") {
             "unknown".to_string()
         } else {
             file_stem
         };
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
         let counter = QUARANTINE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let id = format!(
             "{}-{}-{:08x}-{:04x}",
-            now.format("%Y%m%d-%H%M%S"),
+            now.format(time::macros::format_description!(
+                "[year][month][day]-[hour][minute][second]"
+            ))
+            .map_err(|e| SentinelError::Quarantine {
+                path: path.to_owned(),
+                source: std::io::Error::other(e)
+            })?,
             file_stem,
             nanos,
             counter
@@ -403,182 +505,72 @@ impl Quarantine {
 
         let quarantine_path = self.quarantine_dir.join(&id);
 
-        // Single-fd open: use O_NOFOLLOW on Unix to prevent reading through symlinks,
-        // then use the file handle for metadata + bounded read to avoid TOCTOU.
-        #[cfg(unix)]
-        let file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-                .open(path)
-                .map_err(|e| SentinelError::Quarantine {
-                    path: path.to_path_buf(),
-                    source: e,
-                })?
-        };
-        #[cfg(not(unix))]
-        let file = fs::File::open(path).map_err(|e| SentinelError::Quarantine {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
-        let file_meta = file.metadata().map_err(|e| SentinelError::Quarantine {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
-        let file_size = file_meta.len();
-        if file_size > MAX_PTH_FILE_SIZE {
-            return Err(SentinelError::Quarantine {
-                path: path.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("file too large for quarantine ({file_size} bytes, max {MAX_PTH_FILE_SIZE})"),
-                ),
-            });
-        }
-
-        // Bounded read via the same fd — no TOCTOU between size check and read
-        let mut reader = std::io::Read::take(file, MAX_PTH_FILE_SIZE + 1);
-        let mut content = Vec::new();
-        std::io::Read::read_to_end(&mut reader, &mut content).map_err(|e| {
-            SentinelError::Quarantine {
-                path: path.to_path_buf(),
-                source: e,
-            }
-        })?;
-
-        // Read original permissions from the same metadata
-        #[cfg(unix)]
-        let original_permissions = Some(file_meta.permissions());
-
-        // Write content to quarantine and fsync to ensure durability
-        {
-            #[cfg(unix)]
-            let mut qfile = {
-                use std::os::unix::fs::OpenOptionsExt;
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&quarantine_path)
-                    .map_err(|e| SentinelError::Quarantine {
-                        path: quarantine_path.clone(),
-                        source: e,
-                    })?
-            };
-            #[cfg(not(unix))]
-            let mut qfile =
-                fs::File::create(&quarantine_path).map_err(|e| SentinelError::Quarantine {
-                    path: quarantine_path.clone(),
-                    source: e,
-                })?;
-            qfile
-                .write_all(&content)
-                .map_err(|e| SentinelError::Quarantine {
-                    path: quarantine_path.clone(),
-                    source: e,
-                })?;
-            qfile.sync_all().map_err(|e| SentinelError::Quarantine {
-                path: quarantine_path.clone(),
-                source: e,
-            })?;
-        }
-
-        // Store the quarantine timestamp in metadata
+        let original = fs::symlink_metadata(path).map_err(original_error)?;
+        let mut snapshot =
+            tempfile::NamedTempFile::new_in(&self.quarantine_dir).map_err(storage_error)?;
         let mut metadata_with_time = metadata.clone();
-        metadata_with_time.quarantined_at = Utc::now();
+        metadata_with_time.quarantined_at = OffsetDateTime::now_utc();
+        let symlink_target = if original.file_type().is_symlink() {
+            let target = fs::read_link(path)
+                .map_err(original_error)?
+                .display()
+                .to_string();
+            let record = format!("# quarantined symlink -> {}\n", target.escape_default());
+            snapshot
+                .write_all(record.as_bytes())
+                .map_err(storage_error)?;
+            metadata_with_time.content_hash = crate::pth::analyser::content_hash(record.as_bytes());
+            metadata_with_time.reason = format!("{} (symlink target: {target})", metadata.reason);
+            Some(target)
+        } else {
+            metadata_with_time.content_hash =
+                copy_snapshot(path, snapshot.as_file_mut()).map_err(original_error)?;
+            None
+        };
+        snapshot.as_file().sync_all().map_err(storage_error)?;
 
-        // Write metadata atomically: write to temp file, sync, then rename
-        let meta_path = quarantine_path.with_extension("json");
-        let meta_tmp = meta_path.with_extension("tmp");
-        let meta_json =
-            serde_json::to_string_pretty(&metadata_with_time).unwrap_or_else(|_| "{}".to_string());
-        {
-            let mut mfile = fs::File::create(&meta_tmp).map_err(|e| SentinelError::Quarantine {
-                path: meta_path.clone(),
-                source: e,
-            })?;
-            mfile
-                .write_all(meta_json.as_bytes())
-                .map_err(|e| SentinelError::Quarantine {
-                    path: meta_path.clone(),
-                    source: e,
-                })?;
-            mfile.sync_all().map_err(|e| SentinelError::Quarantine {
-                path: meta_path.clone(),
-                source: e,
-            })?;
-        }
-        if let Err(e) = fs::rename(&meta_tmp, &meta_path) {
-            let _ = fs::remove_file(&meta_tmp);
-            return Err(SentinelError::Quarantine {
-                path: meta_path,
-                source: e,
-            });
-        }
+        let persisted = PersistedQuarantineMetadata {
+            metadata: &metadata_with_time,
+            symlink_target,
+        };
+        let mut meta_file =
+            tempfile::NamedTempFile::new_in(&self.quarantine_dir).map_err(storage_error)?;
+        serde_json::to_writer_pretty(&mut meta_file, &persisted)
+            .map_err(|e| storage_error(io::Error::from(e)))?;
+        meta_file.as_file().sync_all().map_err(storage_error)?;
 
-        // Replace original with empty stub.
-        // Use O_NOFOLLOW to atomically prevent symlink-swap attacks (no TOCTOU
-        // race between a symlink check and the file create).
+        let parent = path.parent().ok_or_else(|| {
+            original_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file has no parent",
+            ))
+        })?;
+        let stub = tempfile::NamedTempFile::new_in(parent).map_err(original_error)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            match fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-                .open(path)
-            {
-                Ok(stub) => {
-                    stub.sync_all().map_err(|e| SentinelError::Quarantine {
-                        path: path.to_path_buf(),
-                        source: e,
-                    })?;
-                    // Preserve original permissions on the stub
-                    if let Some(perms) = original_permissions {
-                        let _ = fs::set_permissions(path, perms);
-                    }
-                }
-                Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
-                    // ELOOP means the path is a symlink — skip stub write
-                    tracing::warn!(
-                        path = %path.display(),
-                        "original path is a symlink — skipping stub write to prevent symlink attack"
-                    );
-                }
-                Err(e) => {
-                    return Err(SentinelError::Quarantine {
-                        path: path.to_path_buf(),
-                        source: e,
-                    });
-                }
-            }
+        if original.is_file() {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = original.permissions().mode() & 0o777;
+            stub.as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(original_error)?;
         }
-        #[cfg(not(unix))]
-        {
-            // On non-Unix platforms, fall back to check-then-create.
-            let is_symlink = path
-                .symlink_metadata()
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
+        stub.as_file().sync_all().map_err(original_error)?;
 
-            if is_symlink {
-                tracing::warn!(
-                    path = %path.display(),
-                    "original path is a symlink — skipping stub write to prevent symlink attack"
-                );
-            } else {
-                let stub = fs::File::create(path).map_err(|e| SentinelError::Quarantine {
-                    path: path.to_path_buf(),
-                    source: e,
-                })?;
-                stub.sync_all().map_err(|e| SentinelError::Quarantine {
-                    path: path.to_path_buf(),
-                    source: e,
-                })?;
-            }
+        snapshot
+            .persist_noclobber(&quarantine_path)
+            .map_err(|e| storage_error(e.error))?;
+        let meta_path = self.metadata_path(&id);
+        if let Err(e) = meta_file.persist_noclobber(&meta_path) {
+            let _ = fs::remove_file(&quarantine_path);
+            return Err(storage_error(e.error));
+        }
+
+        // Replace the directory entry atomically. Other hard links to the
+        // original inode and targets of symlinks retain their contents.
+        if let Err(e) = stub.persist(path) {
+            let _ = fs::remove_file(&meta_path);
+            let _ = fs::remove_file(&quarantine_path);
+            return Err(original_error(e.error));
         }
 
         let quarantined_at = metadata_with_time.quarantined_at;
@@ -599,35 +591,13 @@ impl Quarantine {
     pub fn restore(&self, id: &str) -> Result<(), SentinelError> {
         validate_id(id, &self.quarantine_dir)?;
         let quarantine_path = self.quarantine_dir.join(id);
-        let meta_path = quarantine_path.with_extension("json");
+        let meta_path = self.metadata_path(id);
 
         // Read metadata to find original path
         let meta_str = fs::read_to_string(&meta_path)
             .map_err(|_| SentinelError::QuarantineEntryNotFound { id: id.to_string() })?;
         let metadata: QuarantineMetadata = serde_json::from_str(&meta_str)
             .map_err(|_| SentinelError::QuarantineEntryNotFound { id: id.to_string() })?;
-
-        // Read quarantined content
-        let content = fs::read(&quarantine_path).map_err(|e| SentinelError::Quarantine {
-            path: quarantine_path.clone(),
-            source: e,
-        })?;
-
-        // Verify content integrity: SHA-256 hash must match the stored metadata hash
-        // Uses constant-time comparison to prevent timing side-channels.
-        let actual_hash = crate::pth::analyser::content_hash(&content);
-        if !constant_time_eq(&actual_hash, &metadata.content_hash) {
-            return Err(SentinelError::Quarantine {
-                path: quarantine_path,
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "quarantined file has been tampered with: expected hash {}, got {}",
-                        metadata.content_hash, actual_hash
-                    ),
-                ),
-            });
-        }
 
         // Validate the restore path before writing
         validate_restore_path(&metadata.original_path)?;
@@ -650,13 +620,27 @@ impl Quarantine {
             });
         }
 
-        // Atomic restore: write to temp file in the quarantine directory (which
-        // we control), sync, then rename into place.  Writing the temp file
-        // inside the quarantine directory avoids TOCTOU races where an attacker
-        // could plant a symlink at a predictable temp-file path next to the
-        // original.
-        let restore_tmp = self.quarantine_dir.join(format!("{id}.restore_tmp"));
-        write_temp_and_rename(&restore_tmp, &content, &metadata.original_path)?;
+        let restore = |staging_dir: &Path| {
+            restore_snapshot(
+                &quarantine_path,
+                &metadata.original_path,
+                &metadata.content_hash,
+                staging_dir,
+            )
+        };
+        restore(&self.quarantine_dir)
+            .or_else(|e| {
+                if e.kind() == io::ErrorKind::CrossesDevices {
+                    if let Some(parent) = metadata.original_path.parent() {
+                        return restore(parent);
+                    }
+                }
+                Err(e)
+            })
+            .map_err(|source| SentinelError::Quarantine {
+                path: metadata.original_path.clone(),
+                source,
+            })?;
 
         // Clean up quarantine files
         let _ = fs::remove_file(&quarantine_path);
@@ -673,7 +657,7 @@ impl Quarantine {
     pub fn delete(&self, id: &str) -> Result<(), SentinelError> {
         validate_id(id, &self.quarantine_dir)?;
         let quarantine_path = self.quarantine_dir.join(id);
-        let meta_path = quarantine_path.with_extension("json");
+        let meta_path = self.metadata_path(id);
 
         // Remove the quarantined file directly; treat NotFound as "entry not found"
         match fs::remove_file(&quarantine_path) {
@@ -715,38 +699,40 @@ impl Quarantine {
 
         for entry in dir_entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                match fs::read_to_string(&path) {
-                    Ok(meta_str) => match serde_json::from_str::<QuarantineMetadata>(&meta_str) {
-                        Ok(metadata) => {
-                            let id = path
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            let quarantined_at = metadata.quarantined_at;
-                            entries.push(QuarantineEntry {
-                                id: id.clone(),
-                                quarantine_path: self.quarantine_dir.join(&id),
-                                metadata,
-                                quarantined_at,
-                                state: QuarantineState::Active,
-                            });
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                path = %path.display(),
-                                %e,
-                                "corrupted quarantine metadata — entry will not appear in list"
-                            );
-                        }
-                    },
+            let Some(id) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|s| s.strip_suffix(".json"))
+                .map(ToOwned::to_owned)
+            else {
+                continue;
+            };
+            match fs::read_to_string(&path) {
+                Ok(meta_str) => match serde_json::from_str::<QuarantineMetadata>(&meta_str) {
+                    Ok(metadata) => {
+                        let quarantined_at = metadata.quarantined_at;
+                        entries.push(QuarantineEntry {
+                            id: id.clone(),
+                            quarantine_path: self.quarantine_dir.join(&id),
+                            metadata,
+                            quarantined_at,
+                            state: QuarantineState::Active,
+                        });
+                    }
                     Err(e) => {
                         tracing::warn!(
                             path = %path.display(),
                             %e,
-                            "failed to read quarantine metadata"
+                            "corrupted quarantine metadata — entry will not appear in list"
                         );
                     }
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %e,
+                        "failed to read quarantine metadata"
+                    );
                 }
             }
         }
@@ -766,7 +752,7 @@ mod tests {
             content_hash: "sha256:test".into(),
             creator_pid: Some(12345),
             reason: "test quarantine".into(),
-            quarantined_at: Utc::now(),
+            quarantined_at: OffsetDateTime::now_utc(),
         }
     }
 
@@ -777,7 +763,7 @@ mod tests {
             content_hash: crate::pth::analyser::content_hash(content),
             creator_pid: Some(12345),
             reason: "test quarantine".into(),
-            quarantined_at: Utc::now(),
+            quarantined_at: OffsetDateTime::now_utc(),
         }
     }
 
@@ -800,7 +786,7 @@ mod tests {
         assert!(result.quarantine_path.exists());
 
         // Metadata file exists
-        let meta_path = result.quarantine_path.with_extension("json");
+        let meta_path = q.metadata_path(&result.id);
         assert!(meta_path.exists());
     }
 
@@ -983,7 +969,7 @@ mod tests {
             .expect("quarantine");
 
         // Tamper with metadata to set original_path to /etc/passwd
-        let meta_path = entry.quarantine_path.with_extension("json");
+        let meta_path = q.metadata_path(&entry.id);
         let meta_str = fs::read_to_string(&meta_path).expect("read meta");
         let mut metadata: QuarantineMetadata = serde_json::from_str(&meta_str).expect("parse meta");
         metadata.original_path = PathBuf::from("/etc/passwd");
@@ -1006,7 +992,7 @@ mod tests {
             .expect("quarantine");
 
         // Tamper with metadata to set a relative path
-        let meta_path = entry.quarantine_path.with_extension("json");
+        let meta_path = q.metadata_path(&entry.id);
         let meta_str = fs::read_to_string(&meta_path).expect("read meta");
         let mut metadata: QuarantineMetadata = serde_json::from_str(&meta_str).expect("parse meta");
         metadata.original_path = PathBuf::from("relative/path/file.txt");
@@ -1029,7 +1015,7 @@ mod tests {
             .expect("quarantine");
 
         // Tamper with metadata to include traversal
-        let meta_path = entry.quarantine_path.with_extension("json");
+        let meta_path = q.metadata_path(&entry.id);
         let meta_str = fs::read_to_string(&meta_path).expect("read meta");
         let mut metadata: QuarantineMetadata = serde_json::from_str(&meta_str).expect("parse meta");
         metadata.original_path = PathBuf::from("/tmp/../../../etc/passwd");
@@ -1209,7 +1195,7 @@ mod tests {
     }
 
     #[test]
-    fn quarantine_rejects_oversized_file() {
+    fn oversized_file_quarantine_restore_roundtrip() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pth_path = dir.path().join("huge.pth");
         // Create a file just over 1MB
@@ -1217,8 +1203,12 @@ mod tests {
         fs::write(&pth_path, &content).expect("write");
 
         let q = Quarantine::new(dir.path().join("quarantine"));
-        let result = q.quarantine_file(&pth_path, &default_meta(&pth_path));
-        assert!(result.is_err(), "should reject file larger than 1MB");
+        let entry = q
+            .quarantine_file(&pth_path, &default_meta(&pth_path))
+            .expect("quarantine");
+        assert_eq!(fs::metadata(&pth_path).expect("stub").len(), 0);
+        q.restore(&entry.id).expect("restore");
+        assert_eq!(fs::read(&pth_path).expect("restored snapshot"), content);
     }
 
     #[test]
@@ -1364,7 +1354,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn quarantine_rejects_symlink_on_initial_read() {
+    fn quarantine_unlinks_symlink_records_target_and_replaces_with_stub() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let real_file = dir.path().join("real.pth");
         let link_path = dir.path().join("link.pth");
@@ -1374,17 +1366,143 @@ mod tests {
         std::os::unix::fs::symlink(&real_file, &link_path).expect("symlink");
 
         let q = Quarantine::new(dir.path().join("quarantine"));
-        // Quarantine the symlink path — should fail at the initial read
-        // because O_NOFOLLOW rejects symlinks with ELOOP.
-        let result = q.quarantine_file(&link_path, &default_meta(&link_path));
-        assert!(
-            result.is_err(),
-            "quarantine should reject symlink on initial read"
-        );
+        // Quarantine the symlink — must NOT fail open with ELOOP!
+        let entry = q
+            .quarantine_file(&link_path, &default_meta(&link_path))
+            .expect("quarantine should safely neutralise symlink .pth");
 
-        // The real file should not have been modified
+        // The symlink must be replaced with an empty regular file stub
+        let stub_meta = fs::symlink_metadata(&link_path).expect("stub metadata");
+        assert!(
+            !stub_meta.file_type().is_symlink(),
+            "link_path must no longer be a symlink"
+        );
+        assert!(stub_meta.file_type().is_file());
+        assert_eq!(fs::read_to_string(&link_path).expect("read stub"), "");
+
+        // The real target file must remain completely untouched
         let real_content = fs::read_to_string(&real_file).expect("read");
         assert_eq!(real_content, "payload", "real file should not be modified");
+
+        // Metadata JSON must record the symlink target and be 0o600
+        let meta_path = q.metadata_path(&entry.id);
+        let meta_str = fs::read_to_string(&meta_path).expect("read meta");
+        assert!(
+            meta_str.contains("symlink_target"),
+            "metadata JSON should record symlink_target: {meta_str}"
+        );
+        assert!(
+            entry.metadata.reason.contains("symlink target"),
+            "metadata reason should record symlink target"
+        );
+        let meta_mode = fs::metadata(&meta_path)
+            .expect("meta permissions")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(meta_mode, 0o600, "metadata file should be 0o600");
+    }
+
+    #[test]
+    fn dot_stem_quarantine_list_restore_and_delete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pth_path = dir.path().join("zope.interface.pth");
+        let content = "import zope.interface";
+        fs::write(&pth_path, content).expect("write");
+
+        let q = Quarantine::new(dir.path().join("quarantine"));
+        let entry = q
+            .quarantine_file(&pth_path, &meta_with_hash(&pth_path, content.as_bytes()))
+            .expect("quarantine dot-stem file");
+
+        // Metadata file must be `<id>.json` (not truncated at first dot)
+        assert!(q.metadata_path(&entry.id).exists());
+        assert!(entry.id.contains("zope.interface"));
+
+        let listed = q.list().expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, entry.id);
+
+        q.restore(&entry.id).expect("restore dot-stem entry");
+        assert_eq!(fs::read_to_string(&pth_path).expect("read"), content);
+        assert!(q.list().expect("list after restore").is_empty());
+
+        // Re-quarantine and delete
+        let entry2 = q
+            .quarantine_file(&pth_path, &meta_with_hash(&pth_path, content.as_bytes()))
+            .expect("second quarantine");
+        q.delete(&entry2.id).expect("delete dot-stem entry");
+        assert!(!q.metadata_path(&entry2.id).exists());
+    }
+
+    #[test]
+    fn validate_id_rejects_dot_and_json_suffix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let q = Quarantine::new(dir.path().join("quarantine"));
+
+        for bad_id in [".", "entry.json", "ENTRY.JSON", "foo\0bar"] {
+            let err = q.restore(bad_id).expect_err("bad ID must be rejected");
+            assert!(
+                matches!(err, SentinelError::InvalidQuarantineId { .. }),
+                "expected InvalidQuarantineId for {bad_id:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_restore_path_blocks_hardened_sensitive_paths() {
+        let blocked = [
+            "/private/etc/hosts",
+            "/PRIVATE/ETC/passwd",
+            "/private/var/spool/cron/root",
+            "/private/var/root/.bashrc",
+            "/var/spool/cron/crontabs/root",
+            "/usr/local/bin/evil",
+            "/opt/homebrew/bin/evil",
+            "/Users/alice/Library/LaunchAgents/com.evil.plist",
+            "/Users/alice/.aws/credentials",
+            "/Users/alice/.gnupg/gpg.conf",
+            "/Users/alice/.zprofile",
+            "/Users/alice/.zshenv",
+            r"C:\Windows\System32\evil.dll",
+            r"\\?\C:\Windows\System32\evil.dll",
+            r"c:\program files\app\evil.dll",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\evil.bat",
+        ];
+        for p in blocked {
+            assert!(
+                validate_restore_path(Path::new(p)).is_err(),
+                "sensitive restore path must be rejected: {p}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_restore_path_blocks_parent_symlink_escape() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let link_to_etc = dir.path().join("sneaky_parent");
+        std::os::unix::fs::symlink("/etc", &link_to_etc).expect("symlink to /etc");
+
+        let target = link_to_etc.join("nonexistent_sub").join("evil.pth");
+        assert!(
+            validate_restore_path(&target).is_err(),
+            "parent symlink pointing to /etc must be rejected"
+        );
+    }
+
+    #[test]
+    fn dest_temp_and_rename_fallback_writes_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("restored.pth");
+        let source = dir.path().join("archive");
+        fs::write(&source, b"restored payload").expect("archive");
+        let hash = crate::pth::analyser::content_hash(b"restored payload");
+        restore_snapshot(&source, &target, &hash, dir.path()).expect("fallback restore");
+        assert_eq!(
+            fs::read_to_string(&target).expect("read"),
+            "restored payload"
+        );
     }
 
     #[cfg(unix)]
@@ -1507,8 +1625,8 @@ mod kani_proofs {
         // `validate_id` calls this syntax gate before touching the filesystem;
         // unit tests cover the full path-level behavior.
         if let Ok(id) = std::str::from_utf8(&bytes[..len]) {
-            let invalid =
-                id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..");
+            let invalid = matches!(id, "" | "." | "..")
+                || bytes[..len].iter().any(|b| matches!(b, 0 | b'/' | b'\\'));
             if invalid {
                 assert!(invalid_quarantine_id_reason(id).is_some());
             }

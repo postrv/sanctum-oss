@@ -47,6 +47,13 @@ pub enum ProxyError {
         reason: String,
     },
 
+    /// The effective proxy policy rejected an outbound request.
+    #[error("outbound request blocked: {reason}")]
+    PolicyBlocked {
+        /// Policy reason without request content.
+        reason: String,
+    },
+
     /// Model not in allowed list.
     #[error("model not allowed: {model} (provider: {provider})")]
     ModelNotAllowed {
@@ -129,7 +136,9 @@ impl ProxyError {
         match self {
             Self::PayloadTooLarge { .. } => 413,
             Self::BudgetBlocked { .. } => 429,
-            Self::ModelNotAllowed { .. } | Self::SsrfBlocked { .. } => 403,
+            Self::ModelNotAllowed { .. }
+            | Self::SsrfBlocked { .. }
+            | Self::PolicyBlocked { .. } => 403,
             Self::InvalidPath { .. } | Self::ConflictingContentLength => 400,
             Self::MethodNotAllowed { .. } => 405,
             Self::DnsResolutionFailed { .. }

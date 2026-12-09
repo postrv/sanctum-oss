@@ -1,0 +1,41 @@
+name: Candidate checks
+
+on:
+  push:
+    branches: ['codex/release-*']
+    paths-ignore: ['**/*.md']
+
+# Only the candidate branch uses this workflow. The release workflow runs the full suite.
+permissions:
+  contents: read
+
+concurrency:
+  group: candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: 1.94.0
+      - run: cargo test --locked --workspace --all-features
+      - if: runner.os == 'Linux'
+        run: |
+          cargo test --locked --workspace --all-features -- --ignored
+          cargo build --locked --workspace --bins
+          archive="$RUNNER_TEMP/nono.tar.gz"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 2 \
+            https://github.com/nolabs-ai/nono/releases/download/v0.81.0/nono-v0.81.0-x86_64-unknown-linux-gnu.tar.gz -o "$archive"
+          python3 scripts/test-sandbox.py target/debug "$archive"

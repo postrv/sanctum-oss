@@ -5,22 +5,726 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Supported configuration schema versions.
+pub const MAX_SUPPORTED_CONFIG_VERSION: u32 = 2;
+
+/// Security posture profile — provides a one-line baseline that individual
+/// fields can refine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecurityProfile {
+    /// Observe-only posture: logs and warns without blocking workflows (good for initial rollout).
+    Audit,
+    /// Sensible default posture: blocks high-confidence threats, warns/asks on gray areas.
+    #[default]
+    Balanced,
+    /// Hardened posture: fail-closed registry checks, `--ignore-scripts` & `--only-binary` required, strict MCP.
+    Strict,
+    /// Maximum containment posture: fails closed on all errors, denies unknown MCP & new packages, requires sandbox.
+    Paranoid,
+}
+
+/// Unified enforcement action ordered from least strict to most strict.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum PolicyAction {
+    /// Explicitly allow the action.
+    Allow,
+    /// Allow and record an audit log entry silently.
+    Log,
+    /// Allow and surface a warning to the agent/user.
+    Warn,
+    /// Pause and ask the user for interactive confirmation (supported by Claude Code & Cursor).
+    Ask,
+    /// Redact sensitive data in-flight while allowing the request to continue.
+    Redact,
+    /// Block execution (fail-closed, exit code 2 / HTTP 403/429).
+    #[default]
+    Block,
+    /// Quarantine offending file and replace with a safe empty stub.
+    Quarantine,
+}
+
+impl PolicyAction {
+    /// Return the stricter of two actions (`Allow < Log < Warn < Ask < Redact < Block < Quarantine`).
+    #[must_use]
+    pub fn strictest(self, other: Self) -> Self {
+        self.max(other)
+    }
+
+    /// Returns `true` if this action prevents normal unprompted execution.
+    #[must_use]
+    pub const fn is_blocking(self) -> bool {
+        matches!(self, Self::Block | Self::Quarantine)
+    }
+}
+
+/// Explicit failure-boundary policy — eliminates silent fail-opens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FailModeConfig {
+    /// Action when a configuration file fails to parse (`block` or `warn`).
+    pub on_config_error: PolicyAction,
+    /// Action when hook stdin / payload fails to parse (`block` or `warn`).
+    pub on_parse_error: PolicyAction,
+    /// Action when a package registry check times out (`block`, `ask`, `warn`, `allow`).
+    pub on_registry_timeout: PolicyAction,
+    /// Action when a package registry returns an unexpected error or invalid package name.
+    pub on_registry_error: PolicyAction,
+    /// Action when the background daemon cannot be reached over IPC.
+    pub on_daemon_unavailable: PolicyAction,
+    /// Action when `sanctum run --sandbox` cannot invoke the configured sandbox backend (`nono`).
+    pub on_sandbox_unavailable: PolicyAction,
+    /// Action when a monitored `.pth` / `sitecustomize.py` / `package.json` exceeds max scan size.
+    pub on_oversized_file: PolicyAction,
+    /// Action when a CEL rule fails to compile or raises a runtime evaluation error.
+    pub on_cel_error: PolicyAction,
+}
+
+impl Default for FailModeConfig {
+    fn default() -> Self {
+        Self {
+            on_config_error: PolicyAction::Block,
+            on_parse_error: PolicyAction::Block,
+            on_registry_timeout: PolicyAction::Ask,
+            on_registry_error: PolicyAction::Ask,
+            on_daemon_unavailable: PolicyAction::Warn,
+            on_sandbox_unavailable: PolicyAction::Block,
+            on_oversized_file: PolicyAction::Quarantine,
+            on_cel_error: PolicyAction::Block,
+        }
+    }
+}
+
+/// Additive list modifier so users can extend or exclude defaults without copy-pasting them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ListModifier {
+    /// Entries added on top of built-in defaults.
+    pub add: Vec<String>,
+    /// Entries excluded from built-in defaults (ignored in untrusted repo configs).
+    pub exclude: Vec<String>,
+}
+
+/// User-defined regex pattern for organization-specific secret detection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomSecretPattern {
+    /// Unique identifier for the pattern (e.g. `"acme-token"`).
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Regular expression pattern (validated at config load).
+    pub regex: String,
+    /// Enforcement action when matched.
+    #[serde(default)]
+    pub action: PolicyAction,
+}
+
+/// Secret detection & redaction policy across hooks and proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecretsPolicyConfig {
+    /// Action when a secret is detected in `pre-write` file content.
+    pub action_on_write: PolicyAction,
+    /// Action when a secret is detected in `pre-bash` command text.
+    pub action_on_bash: PolicyAction,
+    /// Action when a secret is detected in `pre-mcp` tool arguments.
+    pub action_on_mcp_args: PolicyAction,
+    /// Action when a secret is detected in outbound proxy request bodies.
+    pub action_on_proxy_egress: PolicyAction,
+    /// Action for mixed-script Unicode homoglyph detections (defaults to `Warn` so legitimate
+    /// multilingual text such as CJK/Cyrillic commit messages is never falsely blocked).
+    pub homoglyph_action: PolicyAction,
+    /// Organization-specific custom secret patterns.
+    pub custom_patterns: Vec<CustomSecretPattern>,
+}
+
+impl Default for SecretsPolicyConfig {
+    fn default() -> Self {
+        Self {
+            action_on_write: PolicyAction::Block,
+            action_on_bash: PolicyAction::Block,
+            action_on_mcp_args: PolicyAction::Block,
+            action_on_proxy_egress: PolicyAction::Redact,
+            homoglyph_action: PolicyAction::Warn,
+            custom_patterns: Vec::new(),
+        }
+    }
+}
+
+/// Custom sensitive read / protected write path modifiers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PathsPolicyConfig {
+    /// Modifiers for sensitive read paths (blocks `pre-read` / `pre-bash` / `pre-mcp`).
+    pub sensitive_read: ListModifier,
+    /// Modifiers for high-risk protected write paths (`pre-write`).
+    pub protected_write: ListModifier,
+    /// Additional sensitive environment variable names or prefixes (`*_SECRET`).
+    pub sensitive_env_vars: ListModifier,
+}
+
+/// Private package registry routing rule (Artifactory, Verdaccio, `CodeArtifact`, Nexus).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateRegistryConfig {
+    /// Ecosystem name (`npm`, `pypi`, `cargo`, or `go`).
+    pub ecosystem: String,
+    /// Optional scope or package prefix (e.g. `"@acme/*"` or `"acme-"`).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Base registry URL (`https://...`).
+    pub url: String,
+}
+
+/// Cross-ecosystem package supply-chain policy (age gating, caching, private registries).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PackagesPolicyConfig {
+    /// Minimum package publication age in hours before automatic installation is permitted
+    /// (`0` disables age gating; `48` matches Aikido Safe Chain's cooldown window).
+    pub min_age_hours: u64,
+    /// Action when a package was published more recently than `min_age_hours`.
+    pub action_on_new_package: PolicyAction,
+    /// Action when a package does not exist in its registry (slopsquatting).
+    pub action_on_missing_package: PolicyAction,
+    /// Action when install-time lifecycle scripts are requested without disable flags.
+    pub action_on_install_scripts: PolicyAction,
+    /// Action when a package name is within edit-distance 1-2 of a popular package (typosquat).
+    pub action_on_typosquat: PolicyAction,
+    /// Action when a package version matches an `OpenSSF` Malicious Packages (`MAL-*`) advisory.
+    pub action_on_malicious: PolicyAction,
+    /// Action when a package version matches a known vulnerability advisory (CVE/GHSA).
+    pub action_on_vulnerability: PolicyAction,
+    /// Whether to query OSV.dev for malicious package (`MAL-*`) and vulnerability advisories.
+    pub check_osv_advisories: bool,
+    /// Whether `sanctum run` routes npm/yarn/pnpm/pip/uv through Sanctum's local Registry Firewall
+    /// (`http://127.0.0.1:<proxy_port>/registry/...`) when `[proxy] enabled = true`.
+    pub registry_proxy: bool,
+    /// Local metadata cache TTL in seconds (`0` disables caching).
+    pub cache_ttl_secs: u64,
+    /// Private/internal package registries.
+    pub private_registries: Vec<PrivateRegistryConfig>,
+}
+
+impl Default for PackagesPolicyConfig {
+    fn default() -> Self {
+        Self {
+            min_age_hours: 0,
+            action_on_new_package: PolicyAction::Warn,
+            action_on_missing_package: PolicyAction::Block,
+            action_on_install_scripts: PolicyAction::Warn,
+            action_on_typosquat: PolicyAction::Ask,
+            action_on_malicious: PolicyAction::Block,
+            action_on_vulnerability: PolicyAction::Warn,
+            check_osv_advisories: true,
+            registry_proxy: false,
+            cache_ttl_secs: 300,
+            private_registries: Vec::new(),
+        }
+    }
+}
+
+/// First-class per-server MCP policy (replaces `restricted_paths = []` allowlist hacks).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpServerPolicyConfig {
+    /// Tool names (or glob patterns like `read_*`) explicitly allowed on this server.
+    pub allow_tools: Vec<String>,
+    /// Tool names (or glob patterns) explicitly denied on this server.
+    pub deny_tools: Vec<String>,
+    /// Restricted path globs applied to tools on this server.
+    pub restricted_paths: Vec<String>,
+    /// Argument keys exempt from path scanning ONLY for this server (replaces global `CODE_VALUE_KEYS`).
+    pub skip_path_keys: Vec<String>,
+}
+
+/// Enhanced MCP security controls (schema pinning, payload DLP, server-scoped policies).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpPolicyV2Config {
+    /// Pin MCP tool schemas in `.sanctum/mcp-lock.json` to detect rug-pulls.
+    pub pin_schemas: bool,
+    /// Scan MCP tool arguments for credentials before invoking the server.
+    pub scan_arguments_for_secrets: bool,
+    /// Action when prompt-injection patterns are detected in MCP tool outputs/descriptions.
+    pub scan_outputs_for_injection: PolicyAction,
+    /// Per-server policies keyed by MCP server name (e.g. `"forgemax"`, `"github"`).
+    pub servers: std::collections::HashMap<String, McpServerPolicyConfig>,
+}
+
+impl Default for McpPolicyV2Config {
+    fn default() -> Self {
+        Self {
+            pin_schemas: false,
+            scan_arguments_for_secrets: true,
+            scan_outputs_for_injection: PolicyAction::Allow,
+            servers: std::collections::HashMap::new(),
+        }
+    }
+}
+
+/// Hook / enforcement surface targeted by a unified [`PolicyRule`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleScope {
+    /// Applies across all scopes.
+    #[default]
+    All,
+    /// Shell execution (`pre-bash`).
+    Bash,
+    /// File read (`pre-read`).
+    Read,
+    /// File write / edit (`pre-write`).
+    Write,
+    /// MCP tool execution (`pre-mcp`).
+    Mcp,
+    /// Package install / manifest (`pre-bash` / `pre-write` / `sanctum pkg`).
+    Package,
+    /// Outbound network / proxy requests.
+    Network,
+    /// LLM proxy requests and responses.
+    Proxy,
+}
+
+/// Unified declarative rule evaluated by the universal CEL engine across all surfaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRule {
+    /// Unique identifier for diagnostics, `policy explain`, and scoped exceptions.
+    pub id: String,
+    /// Scope where this rule runs.
+    #[serde(default)]
+    pub scope: RuleScope,
+    /// CEL boolean expression evaluated against structured context for the scope.
+    pub when: String,
+    /// Enforcement action when `when` evaluates to `true`.
+    #[serde(default)]
+    pub action: PolicyAction,
+    /// Optional custom message shown to the agent and developer.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Scoped, time-boxed policy exception (only honored in global / managed configs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedException {
+    /// Unique exception identifier.
+    pub id: String,
+    /// Optional rule ID this exception applies to.
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    /// Optional package name/glob scope.
+    #[serde(default)]
+    pub package: Option<String>,
+    /// Optional file path glob scope.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Optional MCP tool name scope.
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// Optional repository root path scope.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Optional RFC 3339 expiration timestamp; expired exceptions are ignored.
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    /// Human-readable audit reason for this exception.
+    pub reason: String,
+}
+
+/// Trusted per-repository override stored inside the user's **global** config (`[repos."/abs/path"]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RepoOverrideConfig {
+    /// Optional posture override for this trusted repository.
+    pub profile: Option<SecurityProfile>,
+    /// Additional MCP allowed tools for this trusted repository.
+    pub mcp_allow_tools: Vec<String>,
+    /// Additional package allowlist entries for this trusted repository.
+    pub package_allowlist: Vec<String>,
+    /// Additional read-path exclusions for this trusted repository.
+    pub sensitive_read_exclude: Vec<String>,
+}
+
+/// Supported OS containment backends for `sanctum run --sandbox`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxBackend {
+    /// Delegate OS-kernel containment to `nono` (Seatbelt on macOS, Landlock on Linux).
+    #[default]
+    Nono,
+}
+
+/// Configuration for `sanctum run --sandbox` containment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    /// Containment backend (`nono`).
+    pub backend: SandboxBackend,
+    /// Fail closed (refuse to run) if the sandbox backend is not installed or fails.
+    pub fail_closed: bool,
+    /// Optional named `nono` profile (e.g. `"claude-code"`). When `None`, Sanctum compiles a
+    /// strict profile automatically from the active Sanctum policy.
+    pub profile: Option<String>,
+    /// Extra hostnames allowed through the sandbox network boundary.
+    pub allow_network_hosts: Vec<String>,
+    /// Extra read-only filesystem paths granted inside the sandbox.
+    pub extra_read_paths: Vec<String>,
+    /// Extra read-write filesystem paths granted inside the sandbox (workspace cwd is granted automatically).
+    pub extra_write_paths: Vec<String>,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            backend: SandboxBackend::Nono,
+            fail_closed: true,
+            profile: None,
+            allow_network_hosts: Vec::new(),
+            extra_read_paths: Vec::new(),
+            extra_write_paths: Vec::new(),
+        }
+    }
+}
+
+/// Proxy operating mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyMode {
+    /// Transparent HTTPS CONNECT TLS MITM (primary default for zero-SDK-change interception).
+    #[default]
+    Mitm,
+    /// Explicit reverse-proxy gateway (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, etc.).
+    Gateway,
+    /// Support both transparent HTTPS CONNECT MITM and explicit gateway requests on the same port.
+    Both,
+}
+
+/// Custom LLM host mapping for `sanctum-proxy` (Azure `OpenAI`, `OpenRouter`, Bedrock, Ollama, `LiteLLM`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomProxyHost {
+    /// Logical provider name used for budget tracking (e.g. `"openrouter"`, `"xai"`, `"ollama"`).
+    pub provider: String,
+    /// API dialect (`"openai"`, `"openai_responses"`, `"anthropic"`, `"google"`).
+    #[serde(default = "default_openai_dialect")]
+    pub dialect: String,
+    /// Allow routing to loopback/private IP (e.g. local Ollama/vLLM). Default `false` (SSRF-safe).
+    #[serde(default)]
+    pub allow_private_ip: bool,
+}
+
+fn default_openai_dialect() -> String {
+    "openai".to_owned()
+}
+
+/// Custom per-model token pricing (in USD per 1 million tokens).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomModelPricing {
+    /// Input token cost in USD per 1M tokens.
+    pub input_per_million_usd: f64,
+    /// Output token cost in USD per 1M tokens.
+    pub output_per_million_usd: f64,
+    /// Optional 5-minute cache creation input token cost in USD per 1M tokens.
+    #[serde(default)]
+    pub cache_creation_per_million_usd: Option<f64>,
+    /// Optional 1-hour cache creation input token cost in USD per 1M tokens (Anthropic).
+    #[serde(default)]
+    pub cache_creation_1h_per_million_usd: Option<f64>,
+    /// Optional cache read input token cost in USD per 1M tokens.
+    #[serde(default)]
+    pub cache_read_per_million_usd: Option<f64>,
+}
+
+/// Deserialise `config_version`, rejecting unsupported future versions.
+fn deserialize_config_version<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let version = Option::<u32>::deserialize(deserializer)?;
+    if let Some(v) = version {
+        if v == 0 || v > MAX_SUPPORTED_CONFIG_VERSION {
+            return Err(serde::de::Error::custom(format!(
+                "unsupported config_version {v} (supported: 1..={MAX_SUPPORTED_CONFIG_VERSION})"
+            )));
+        }
+    }
+    Ok(version)
+}
+
+/// Deserialise `entropy_threshold`, rejecting `NaN`/`Inf` and clamping finite values to `3.5..=6.5`.
+fn deserialize_entropy_threshold<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f64::deserialize(deserializer)?;
+    if !value.is_finite() {
+        return Err(serde::de::Error::custom(
+            "entropy_threshold must be a finite number (NaN and infinity are rejected)",
+        ));
+    }
+    Ok(value.clamp(3.5, 6.5))
+}
+
+/// Deserialise `entropy_min_length`, clamping to `16..=128`.
+fn deserialize_entropy_min_length<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = usize::deserialize(deserializer)?;
+    Ok(value.clamp(16, 128))
+}
+
+/// Deserialise `package_check_timeout_ms`, clamping to `500..=30_000`.
+fn deserialize_package_check_timeout<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u64::deserialize(deserializer)?;
+    Ok(value.clamp(500, 30_000))
+}
+
 /// Top-level Sanctum configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[derive(Default)]
 pub struct SanctumConfig {
-    /// Configuration file version for forward compatibility.
-    #[serde(default)]
+    /// Configuration schema version (1 or 2).
+    #[serde(default, deserialize_with = "deserialize_config_version")]
     pub config_version: Option<u32>,
+    /// One-line security posture profile (`audit` | `balanced` | `strict` | `paranoid`).
+    #[serde(default)]
+    pub profile: SecurityProfile,
+    /// Explicit fail-closed / fail-mode settings for every error boundary.
+    #[serde(default)]
+    pub fail_mode: FailModeConfig,
     /// Sentinel module configuration.
     pub sentinel: SentinelConfig,
     /// AI Firewall configuration.
     pub ai_firewall: AiFirewallConfig,
+    /// Secret scanning and custom pattern configuration.
+    #[serde(default)]
+    pub secrets: SecretsPolicyConfig,
+    /// Custom sensitive read / protected write path modifiers.
+    #[serde(default)]
+    pub paths: PathsPolicyConfig,
+    /// Cross-ecosystem package supply-chain policy (age gate, typosquat, cache, private registries).
+    #[serde(default)]
+    pub packages: PackagesPolicyConfig,
+    /// Enhanced MCP firewall configuration (schema pinning, server policies, payload DLP).
+    #[serde(default)]
+    pub mcp: McpPolicyV2Config,
+    /// Unified CEL policy rules evaluated across all hooks and proxy surfaces.
+    #[serde(default)]
+    pub rules: Vec<PolicyRule>,
+    /// Scoped, time-boxed exceptions (honored only from global/managed config).
+    #[serde(default)]
+    pub exceptions: Vec<ScopedException>,
+    /// Trusted per-repository overrides keyed by canonical repository path (global config only).
+    #[serde(default)]
+    pub repos: std::collections::HashMap<String, RepoOverrideConfig>,
+    /// Containment sandbox configuration (`sanctum run --sandbox`, `nono` backend).
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
     /// Budget controller configuration.
     pub budgets: BudgetConfig,
-    /// HTTP Budget Proxy configuration.
+    /// Transparent TLS MITM & HTTP Budget Proxy configuration.
     pub proxy: ProxyConfig,
+}
+
+impl SanctumConfig {
+    /// Apply baseline posture tightening implied by `self.profile`.
+    ///
+    /// - `Audit`: downgrades blocking package/MCP defaults to `Warn` (keeps credential & `.pth` visibility).
+    /// - `Balanced`: leaves defaults as configured.
+    /// - `Strict`: requires `--ignore-scripts`, `--only-binary :all:`, fail-closed registry checks and explicit MCP grants.
+    /// - `Paranoid`: also blocks daemon/sandbox unavailability, typosquats and secrets on proxy egress.
+    pub fn apply_profile_posture(&mut self) {
+        match self.profile {
+            SecurityProfile::Audit => {
+                self.ai_firewall.default_mcp_policy = McpDefaultPolicy::Warn;
+                self.fail_mode.on_registry_timeout = PolicyAction::Warn;
+                self.fail_mode.on_registry_error = PolicyAction::Warn;
+                self.packages.action_on_missing_package = PolicyAction::Warn;
+                self.packages.action_on_install_scripts = PolicyAction::Warn;
+            }
+            SecurityProfile::Balanced => {}
+            SecurityProfile::Strict => {
+                self.sentinel.npm.ignore_scripts_required = true;
+                self.sentinel.pip.require_binary_only = true;
+                self.ai_firewall.default_mcp_policy = McpDefaultPolicy::Deny;
+                self.fail_mode.on_registry_timeout = PolicyAction::Block;
+                self.fail_mode.on_registry_error = PolicyAction::Block;
+                self.fail_mode.on_cel_error = PolicyAction::Block;
+                self.fail_mode.on_sandbox_unavailable = PolicyAction::Block;
+                self.packages.action_on_install_scripts = self
+                    .packages
+                    .action_on_install_scripts
+                    .strictest(PolicyAction::Block);
+                self.mcp.scan_arguments_for_secrets = true;
+            }
+            SecurityProfile::Paranoid => {
+                self.sentinel.npm.ignore_scripts_required = true;
+                self.sentinel.pip.require_binary_only = true;
+                self.sentinel.watch_pth = true;
+                self.sentinel.watch_credentials = true;
+                self.sentinel.pth_response = PthResponse::Quarantine;
+                self.ai_firewall.default_mcp_policy = McpDefaultPolicy::Deny;
+                self.fail_mode.on_config_error = PolicyAction::Block;
+                self.fail_mode.on_parse_error = PolicyAction::Block;
+                self.fail_mode.on_registry_timeout = PolicyAction::Block;
+                self.fail_mode.on_registry_error = PolicyAction::Block;
+                self.fail_mode.on_daemon_unavailable = PolicyAction::Block;
+                self.fail_mode.on_sandbox_unavailable = PolicyAction::Block;
+                self.fail_mode.on_oversized_file = PolicyAction::Quarantine;
+                self.fail_mode.on_cel_error = PolicyAction::Block;
+                self.packages.action_on_missing_package = PolicyAction::Block;
+                self.packages.action_on_install_scripts = PolicyAction::Block;
+                self.packages.action_on_typosquat = PolicyAction::Block;
+                self.mcp.scan_arguments_for_secrets = true;
+                self.secrets.action_on_proxy_egress = PolicyAction::Block;
+                self.sandbox.fail_closed = true;
+            }
+        }
+    }
+
+    /// Perform semantic validation checks that serde alone cannot express.
+    /// Returns a list of human-readable diagnostic errors (empty when valid).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn validate_semantics(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if !self.ai_firewall.entropy_threshold.is_finite() {
+            errors.push("ai_firewall.entropy_threshold must be finite".to_owned());
+        }
+        if self.sentinel.network.exfiltration_warn_bytes
+            > self.sentinel.network.exfiltration_block_bytes
+        {
+            errors.push(format!(
+                "sentinel.network.exfiltration_warn_bytes ({}) exceeds exfiltration_block_bytes ({})",
+                self.sentinel.network.exfiltration_warn_bytes,
+                self.sentinel.network.exfiltration_block_bytes
+            ));
+        }
+        for (provider, settings) in &self.budgets.providers {
+            if let Some(ref fmt) = settings.api_format {
+                if !matches!(
+                    fmt.as_str(),
+                    "openai" | "openai_responses" | "anthropic" | "google"
+                ) {
+                    errors.push(format!(
+                        "budgets.providers.{provider}.api_format has unsupported dialect '{fmt}' \
+                         (expected one of: openai, openai_responses, anthropic, google)"
+                    ));
+                }
+            }
+        }
+        for (host, settings) in &self.proxy.custom_hosts {
+            if !matches!(
+                settings.dialect.as_str(),
+                "openai" | "openai_responses" | "anthropic" | "google"
+            ) {
+                errors.push(format!(
+                    "proxy.custom_hosts.{host}.dialect has unsupported dialect '{}' \
+                     (expected one of: openai, openai_responses, anthropic, google)",
+                    settings.dialect
+                ));
+            }
+        }
+        if !matches!(
+            self.budgets.action_on_limit,
+            PolicyAction::Block | PolicyAction::Warn | PolicyAction::Log
+        ) {
+            errors.push(format!(
+                "budgets.action_on_limit '{:?}' is not supported for headless proxy enforcement \
+                 (expected one of: block, warn, log)",
+                self.budgets.action_on_limit
+            ));
+        }
+        if self.mcp.pin_schemas {
+            errors.push("mcp.pin_schemas requires MCP schema observations, which the current hooks do not supply".to_owned());
+        }
+        for (idx, reg) in self.packages.private_registries.iter().enumerate() {
+            let eco = reg.ecosystem.to_ascii_lowercase();
+            if !matches!(eco.as_str(), "npm" | "pypi" | "cargo" | "go") {
+                errors.push(format!(
+                    "packages.private_registries[{idx}]: unsupported ecosystem '{}'",
+                    reg.ecosystem
+                ));
+            }
+            let url_ok = url::Url::parse(&reg.url).is_ok_and(|url| {
+                let loopback = match url.host() {
+                    Some(url::Host::Domain(host)) => host == "localhost",
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    None => false,
+                };
+                url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+            });
+            if !url_ok {
+                errors.push(format!(
+                    "packages.private_registries[{idx}]: URL must use https:// (or loopback http://) without credentials, query or fragment"
+                ));
+            }
+        }
+        for (model, price) in &self.budgets.custom_pricing {
+            if [
+                Some(price.input_per_million_usd),
+                Some(price.output_per_million_usd),
+                price.cache_creation_per_million_usd,
+                price.cache_creation_1h_per_million_usd,
+                price.cache_read_per_million_usd,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|rate| !rate.is_finite() || rate < 0.0)
+            {
+                errors.push(format!(
+                    "budgets.custom_pricing.{model} must have finite non-negative prices"
+                ));
+            }
+        }
+        for pattern in &self.secrets.custom_patterns {
+            if let Err(e) = regex::Regex::new(&pattern.regex) {
+                errors.push(format!(
+                    "secrets.custom_patterns[{}]: invalid regex: {e}",
+                    pattern.id
+                ));
+            }
+        }
+        for rule in &self.rules {
+            if rule.id.trim().is_empty() {
+                errors.push("rules entry has an empty id".to_owned());
+            }
+            if rule.when.trim().is_empty() {
+                errors.push(format!("rule '{}' has an empty 'when' expression", rule.id));
+            }
+        }
+        for exc in &self.exceptions {
+            if let Some(ref ts) = exc.expires_at {
+                if time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
+                    .is_err()
+                {
+                    errors.push(format!(
+                        "exception '{}' has invalid RFC 3339 expires_at: {ts}",
+                        exc.id
+                    ));
+                }
+            }
+        }
+        errors
+    }
 }
 
 /// How to respond when a suspicious `.pth` file is detected.
@@ -37,7 +741,7 @@ pub enum PthResponse {
 
 /// Sentinel module configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct SentinelConfig {
     /// Whether to watch for `.pth` file modifications.
@@ -112,7 +816,7 @@ const fn default_true() -> bool {
 
 /// Configuration for npm ecosystem monitoring.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NpmConfig {
     /// Monitor npm lifecycle scripts during install.
     #[serde(default = "default_true")]
@@ -177,7 +881,7 @@ pub fn default_npm_allowlist() -> Vec<String> {
 
 /// Configuration for Go module ecosystem monitoring.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GoConfig {
     /// Go module paths whose slopsquatting checks are bypassed.
     #[serde(default)]
@@ -215,7 +919,7 @@ pub fn default_go_trusted_prefixes() -> Vec<String> {
 
 /// Configuration for Rust/Cargo ecosystem monitoring.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CargoConfig {
     /// Crate names that skip slopsquatting checks (exact match).
     #[serde(default)]
@@ -237,7 +941,7 @@ impl Default for CargoConfig {
 
 /// Configuration for Python/pip ecosystem monitoring.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PipConfig {
     /// Package names that skip slopsquatting checks (exact match).
     #[serde(default)]
@@ -264,7 +968,7 @@ impl Default for PipConfig {
 
 /// Configuration for Homebrew ecosystem monitoring.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct HomebrewConfig {
     /// Formula or cask names that skip official Homebrew API existence checks.
@@ -318,7 +1022,7 @@ pub fn default_homebrew_trusted_taps() -> Vec<String> {
 
 /// Configuration for NuGet/.NET ecosystem monitoring.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NugetConfig {
     /// `NuGet` package IDs whose checks are bypassed.
     #[serde(default)]
@@ -350,7 +1054,7 @@ pub fn default_nuget_trusted_sources() -> Vec<String> {
 
 /// Configuration for Maven ecosystem monitoring.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MavenConfig {
     /// Maven coordinates in `groupId:artifactId` format whose checks are bypassed.
     #[serde(default)]
@@ -377,7 +1081,7 @@ impl Default for MavenConfig {
 
 /// Configuration for Gradle ecosystem monitoring.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GradleConfig {
     /// Gradle coordinates or plugin IDs whose checks are bypassed.
     #[serde(default)]
@@ -415,7 +1119,7 @@ pub fn default_java_trusted_prefixes() -> Vec<String> {
 
 /// Configuration for Docker image safety checks.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DockerConfig {
     /// Docker registries considered trusted. Images from other registries
     /// trigger warnings.
@@ -490,7 +1194,7 @@ where
 
 /// Network monitoring configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NetworkConfig {
     /// Polling interval in seconds (clamped to 1..=3600).
     #[serde(deserialize_with = "deserialize_poll_interval")]
@@ -560,6 +1264,7 @@ where
 
 /// An entry in the `.pth` allowlist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PthAllowlistEntry {
     /// Package name (e.g., "setuptools").
     pub package: String,
@@ -569,15 +1274,16 @@ pub struct PthAllowlistEntry {
 
 /// Default policy for MCP tools that do not match any explicit rule.
 ///
-/// Controls what happens when an MCP tool invocation has no matching
-/// policy rule. `Deny` ensures fail-closed behaviour when no config exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Ordered from least strict to most strict (`Allow < Warn < Ask < Deny`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum McpDefaultPolicy {
     /// Allow unmatched MCP tools.
     Allow,
     /// Allow but emit a warning for unmatched MCP tools.
     Warn,
+    /// Prompt the developer interactively for confirmation.
+    Ask,
     /// Block unmatched MCP tools entirely (secure default).
     #[default]
     Deny,
@@ -585,6 +1291,7 @@ pub enum McpDefaultPolicy {
 
 /// Configuration for a single MCP policy rule.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpPolicyRuleConfig {
     /// The MCP tool name this rule applies to.
     pub tool: String,
@@ -593,19 +1300,20 @@ pub struct McpPolicyRuleConfig {
 }
 
 /// A CEL (Common Expression Language) policy rule for MCP tools.
-///
-/// CEL rules are evaluated **after** glob-based rules, providing more
-/// expressive policy logic (payload size checks, tool call counts, etc.).
-/// CEL is non-Turing-complete, so expressions always terminate.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpCelRule {
+    /// Optional rule identifier for diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// A CEL expression that evaluates to a boolean.
-    /// Available variables: `tool_name` (string), `paths` (list of strings),
-    /// `payload_size` (int).
     pub expression: String,
     /// Action to take when the expression evaluates to `true`.
     #[serde(default)]
     pub action: CelRuleAction,
+    /// Optional custom message shown when this rule fires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// Action taken when a CEL rule expression matches.
@@ -614,16 +1322,35 @@ pub struct McpCelRule {
 pub enum CelRuleAction {
     /// Allow the MCP tool invocation.
     Allow,
+    /// Warn but allow the MCP tool invocation.
+    Warn,
+    /// Prompt the developer interactively for confirmation.
+    Ask,
     /// Block the MCP tool invocation.
     #[default]
     Deny,
-    /// Warn but allow the MCP tool invocation.
-    Warn,
+}
+
+/// Additional MCP policy evaluated independently and combined with the trusted decision.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpRestrictions {
+    /// Matching paths are denied. Other paths inherit the trusted decision.
+    pub rules: Vec<McpPolicyRuleConfig>,
+    /// Matching CEL rules can only increase the severity of the trusted decision.
+    pub cel_rules: Vec<McpCelRule>,
+}
+
+impl McpRestrictions {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.rules.is_empty() && self.cel_rules.is_empty()
+    }
 }
 
 /// AI Firewall configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct AiFirewallConfig {
     /// Whether to redact credentials from outbound prompts.
@@ -635,8 +1362,11 @@ pub struct AiFirewallConfig {
     /// Enable slopsquatting detection (registry existence check before install).
     #[serde(default = "default_true")]
     pub check_package_existence: bool,
-    /// Timeout in milliseconds for package registry lookups (fail-open).
-    #[serde(default = "default_package_check_timeout")]
+    /// Timeout in milliseconds for package registry lookups (clamped to 500..=30000).
+    #[serde(
+        default = "default_package_check_timeout",
+        deserialize_with = "deserialize_package_check_timeout"
+    )]
     pub package_check_timeout_ms: u64,
     /// MCP tool policy rules. Each rule restricts specific tools from accessing certain paths.
     pub mcp_rules: Vec<McpPolicyRuleConfig>,
@@ -644,18 +1374,22 @@ pub struct AiFirewallConfig {
     #[serde(default)]
     pub default_mcp_policy: McpDefaultPolicy,
     /// CEL expression rules for advanced MCP policy logic.
-    /// Evaluated after glob-based rules; CEL can express conditions that
-    /// globs cannot (payload size, tool call counts, multi-field logic).
     #[serde(default)]
     pub mcp_cel_rules: Vec<McpCelRule>,
-    /// Shannon entropy threshold for high-entropy secret detection (bits/char).
-    /// Higher values mean fewer false positives but may miss some secrets.
-    /// Security floor: minimum 3.5.
-    #[serde(default = "default_entropy_threshold")]
+    /// Supplemental MCP restrictions, including those contributed by project-local policy.
+    #[serde(default, skip_serializing_if = "McpRestrictions::is_empty")]
+    pub mcp_restrictions: McpRestrictions,
+    /// Shannon entropy threshold for high-entropy secret detection (bits/char, finite 3.5..=6.5).
+    #[serde(
+        default = "default_entropy_threshold",
+        deserialize_with = "deserialize_entropy_threshold"
+    )]
     pub entropy_threshold: f64,
-    /// Minimum string length for entropy-based secret detection.
-    /// Security floor: minimum 16.
-    #[serde(default = "default_entropy_min_length")]
+    /// Minimum string length for entropy-based secret detection (clamped 16..=128).
+    #[serde(
+        default = "default_entropy_min_length",
+        deserialize_with = "deserialize_entropy_min_length"
+    )]
     pub entropy_min_length: usize,
     /// Docker image safety configuration.
     #[serde(default)]
@@ -688,6 +1422,7 @@ impl Default for AiFirewallConfig {
             mcp_rules: Vec::new(),
             default_mcp_policy: McpDefaultPolicy::Deny,
             mcp_cel_rules: Vec::new(),
+            mcp_restrictions: McpRestrictions::default(),
             entropy_threshold: default_entropy_threshold(),
             entropy_min_length: default_entropy_min_length(),
             docker: DockerConfig::default(),
@@ -701,12 +1436,14 @@ impl Default for AiFirewallConfig {
 /// to ensure consistent defaults across the codebase.
 pub const DEFAULT_PROXY_PORT: u16 = 9847;
 
-/// HTTP Budget Proxy configuration.
+/// Transparent TLS MITM & HTTP Budget Proxy configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProxyConfig {
     /// Whether the proxy is enabled.
     pub enabled: bool,
+    /// Operating mode (`mitm` [default], `gateway`, or `both`).
+    pub mode: ProxyMode,
     /// Listen port (binds to 127.0.0.1 only).
     pub listen_port: u16,
     /// Whether to block requests when budget is exceeded.
@@ -719,34 +1456,55 @@ pub struct ProxyConfig {
     /// Maximum response body size to buffer for usage extraction (bytes, clamped to 1..=100MB).
     #[serde(deserialize_with = "deserialize_max_response_body_bytes")]
     pub max_response_body_bytes: usize,
+    /// Allowed destination ports for non-LLM CONNECT blind tunnels (default: `[443]`).
+    pub allow_blind_tunnel_ports: Vec<u16>,
+    /// Keep-alive idle timeout in seconds.
+    pub idle_timeout_secs: u64,
+    /// Upstream request timeout in seconds (0 disables per-stream total timeout; connect stays bounded).
+    pub upstream_timeout_secs: u64,
+    /// Additional LLM hostnames (e.g. `OpenRouter`, Azure `OpenAI`, Ollama, `LiteLLM`) to intercept.
+    pub custom_hosts: std::collections::HashMap<String, CustomProxyHost>,
 }
 
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: ProxyMode::Mitm,
             listen_port: DEFAULT_PROXY_PORT,
             enforce_budget: true,
             enforce_allowed_models: true,
             ca_validity_days: 365,
             max_response_body_bytes: 10 * 1024 * 1024, // 10 MB
+            allow_blind_tunnel_ports: vec![443],
+            idle_timeout_secs: 60,
+            upstream_timeout_secs: 300,
+            custom_hosts: std::collections::HashMap::new(),
         }
     }
 }
 
 /// Budget controller configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BudgetConfig {
     /// Default per-session budget (e.g., "$50").
     pub default_session: Option<BudgetAmount>,
     /// Default per-day budget (e.g., "$200").
     pub default_daily: Option<BudgetAmount>,
+    /// Optional aggregate daily spend cap across all providers.
+    pub total_daily: Option<BudgetAmount>,
+    /// Optional aggregate monthly spend cap across all providers.
+    pub total_monthly: Option<BudgetAmount>,
+    /// Action taken when a budget limit is exceeded (`block`, `warn`, `ask`).
+    pub action_on_limit: PolicyAction,
     /// Percentage at which to send an alert notification (clamped to 0..=100).
     #[serde(deserialize_with = "deserialize_alert_at_percent")]
     pub alert_at_percent: u8,
     /// Per-provider budget and model restrictions.
     pub providers: std::collections::HashMap<String, ProviderBudgetConfig>,
+    /// User-defined per-model pricing overrides (USD per 1M tokens).
+    pub custom_pricing: std::collections::HashMap<String, CustomModelPricing>,
 }
 
 impl Default for BudgetConfig {
@@ -754,30 +1512,47 @@ impl Default for BudgetConfig {
         Self {
             default_session: None,
             default_daily: None,
+            total_daily: None,
+            total_monthly: None,
+            action_on_limit: PolicyAction::Block,
             alert_at_percent: 75,
             providers: std::collections::HashMap::new(),
+            custom_pricing: std::collections::HashMap::new(),
         }
     }
 }
 
 /// Per-provider budget and model restrictions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProviderBudgetConfig {
     /// Per-session budget override for this provider.
     pub session: Option<BudgetAmount>,
     /// Per-day budget override for this provider.
     pub daily: Option<BudgetAmount>,
-    /// Allowed model identifiers. If `None`, all models are allowed.
-    /// If `Some(vec)`, only models in the list may be used.
+    /// Allowed model identifiers (supports prefix/glob `*` and exact match).
+    /// If `None`, all models are allowed.
     pub allowed_models: Option<Vec<String>>,
+    /// Optional custom upstream base URL for gateway mode.
+    pub base_url: Option<String>,
+    /// Optional API dialect (`openai`, `openai_responses`, `anthropic`, `google`).
+    pub api_format: Option<String>,
 }
 
 /// A monetary budget amount, parsed from strings like "$50" or "$200.00".
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetAmount {
     /// Amount in cents to avoid floating-point issues.
     pub cents: u64,
+}
+
+impl Serialize for BudgetAmount {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
 }
 
 impl<'de> Deserialize<'de> for BudgetAmount {

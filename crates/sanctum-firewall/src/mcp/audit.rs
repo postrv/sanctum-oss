@@ -7,8 +7,8 @@
 use std::io::Write;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::hooks::protocol::HookDecision;
 
@@ -16,7 +16,8 @@ use crate::hooks::protocol::HookDecision;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
     /// When the tool invocation occurred.
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub timestamp: OffsetDateTime,
     /// The name of the MCP tool that was invoked.
     pub tool_name: String,
     /// The arguments passed to the tool (may be redacted).
@@ -54,7 +55,7 @@ impl McpAuditLog {
         reason: Option<String>,
     ) {
         self.entries.push(AuditEntry {
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
             tool_name: tool_name.into(),
             arguments,
             decision,

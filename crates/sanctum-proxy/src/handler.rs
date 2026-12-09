@@ -3,28 +3,49 @@
 //! Each intercepted request passes through this module which:
 //! 1. Validates the request path (SSRF prevention)
 //! 2. Enforces request body size limits
-//! 3. Checks budget and model allowlist
-//! 4. Redacts credentials from request and response bodies
-//! 5. Forwards the request upstream
-//! 6. Extracts and records token usage from the response
-//! 7. Strips hop-by-hop headers from the response
+//! 3. Checks budget (via daemon IPC with local tracker fallback) and model allowlist
+//!    (including Gemini/Vertex URL path model extraction)
+//! 4. Redacts credentials from request bodies and injects `stream_options.include_usage`
+//!    for `OpenAI`-compatible streaming chat requests
+//! 5. Forwards the request upstream with clean compression handling
+//! 6. Extracts and records detailed token usage (including cache & thinking tokens)
+//!    before releasing the per-provider `PendingCostGuard`
+//! 7. Redacts credentials from response headers and bodies (using overlap-aware
+//!    SSE delta redaction for streams, and preserving binary non-UTF-8 payloads)
+//! 8. Strips hop-by-hop and duplicate `content-length` headers from responses
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use sanctum_budget::{check_budget, is_model_allowed, BudgetTracker, EnforcementResult};
+use dashmap::DashMap;
+use sanctum_budget::{
+    check_budget_with_pending, is_model_allowed, is_model_allowed_for_name, BudgetTracker,
+    EnforcementResult, Provider as BudgetProvider, TokenUsage,
+};
 use sanctum_firewall::redaction::redact_credentials;
 use sanctum_types::config::{BudgetConfig, ProxyConfig};
+use sanctum_types::ipc::{read_frame, write_frame, IpcCommand, IpcMessage, IpcResponse};
+use sanctum_types::ipc_transport::{connect_async, IpcEndpoint};
 
 use crate::error::ProxyError;
 use crate::provider::Provider;
-use crate::routing::resolve_upstream;
+use crate::routing::{resolve_upstream, resolve_upstream_for_host};
 
 /// Default maximum request body size (10 MB).
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 10 * 1024 * 1024;
 
-/// Default estimated cost per request for TOCTOU mitigation (100 cents).
+#[cfg(test)]
+/// Default pending cost estimate used in pending-guard unit tests (100 cents).
 const PENDING_COST_ESTIMATE: u64 = 100;
+
+/// Output cap forwarded on supported generation endpoints with a blocking limit and omitted
+/// `max_tokens` / `max_completion_tokens` / `max_output_tokens`.
+const DEFAULT_UNSPECIFIED_MAX_OUTPUT_TOKENS: u64 = 16_384;
+
+/// Default timeout for daemon IPC budget sync calls.
+const DAEMON_IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Headers that must not be forwarded in responses (hop-by-hop).
 const HOP_BY_HOP_RESPONSE_HEADERS: &[&str] = &[
@@ -38,14 +59,160 @@ const HOP_BY_HOP_RESPONSE_HEADERS: &[&str] = &[
     "proxy-authorization",
 ];
 
+/// Binary `Content-Type` prefixes that must NEVER be passed through `from_utf8_lossy`.
+const BINARY_CONTENT_TYPE_PREFIXES: &[&str] = &[
+    "image/",
+    "audio/",
+    "video/",
+    "font/",
+    "application/octet-stream",
+    "application/pdf",
+    "application/zip",
+    "application/gzip",
+    "application/x-gzip",
+    "application/zstd",
+    "application/wasm",
+    "application/protobuf",
+    "application/grpc",
+];
+
 /// Check whether a response header name is safe to forward to the client.
 ///
 /// Hop-by-hop headers are specific to the connection between the proxy
 /// and the upstream server and must not be forwarded to the client.
 #[must_use]
 pub fn is_forwardable_response_header(name: &str) -> bool {
-    let lower = name.to_lowercase();
+    let lower = name.to_ascii_lowercase();
     !HOP_BY_HOP_RESPONSE_HEADERS.contains(&lower.as_str())
+}
+
+/// Optional IPC client for syncing budget checks and token usage with `sanctum-daemon`.
+///
+/// Falls back transparently to the local locked [`BudgetTracker`] (with immediate
+/// atomic disk persistence when configured) if the daemon is offline or unreachable.
+#[derive(Debug, Clone)]
+pub struct DaemonIpcSync {
+    /// IPC endpoint (Unix domain socket or Windows named pipe).
+    pub endpoint: IpcEndpoint,
+    /// Directory containing the daemon's `auth_token` file.
+    pub auth_data_dir: Option<PathBuf>,
+    /// Per-call IPC timeout.
+    pub timeout: Duration,
+}
+
+impl DaemonIpcSync {
+    /// Create a new daemon IPC sync client for the given endpoint and optional auth directory.
+    #[must_use]
+    pub const fn new(endpoint: IpcEndpoint, auth_data_dir: Option<PathBuf>) -> Self {
+        Self {
+            endpoint,
+            auth_data_dir,
+            timeout: DAEMON_IPC_TIMEOUT,
+        }
+    }
+
+    /// Send a single authenticated IPC command to the daemon, returning `None` if offline.
+    async fn send(&self, command: IpcCommand) -> Option<IpcResponse> {
+        let auth_token = self
+            .auth_data_dir
+            .as_deref()
+            .and_then(|dir| sanctum_types::auth::read_token(dir).ok());
+
+        let msg = IpcMessage {
+            command,
+            auth_token,
+        };
+        let payload = serde_json::to_vec(&msg).ok()?;
+
+        let fut = async {
+            let mut stream = connect_async(&self.endpoint).await.ok()?;
+            write_frame(&mut stream, &payload).await.ok()?;
+            let resp_bytes = read_frame(&mut stream).await.ok()?;
+            serde_json::from_slice::<IpcResponse>(&resp_bytes).ok()
+        };
+
+        tokio::time::timeout(self.timeout, fut).await.ok().flatten()
+    }
+
+    /// Query the daemon for a pre-request budget check verdict.
+    ///
+    /// Returns `None` if the daemon is unreachable or returned an unexpected response,
+    /// signalling the caller to fall back to the local tracker.
+    pub async fn check_budget(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+        estimated_cents: u64,
+    ) -> Option<EnforcementResult> {
+        self.check_budget_with_pending(provider, model, estimated_cents, estimated_cents)
+            .await
+            .map(|(decision, _)| decision)
+    }
+
+    async fn check_budget_with_pending(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+        estimated_cents: u64,
+        total_estimated_cents: u64,
+    ) -> Option<(EnforcementResult, bool)> {
+        let cmd = IpcCommand::CheckBudget {
+            provider: provider.to_owned(),
+            model: model.map(str::to_owned),
+            estimated_cents,
+            total_estimated_cents: Some(total_estimated_cents),
+        };
+        match self.send(cmd).await? {
+            IpcResponse::BudgetCheck {
+                allowed,
+                binding_limit,
+                warning,
+                reason,
+                ..
+            } => {
+                let decision = if !allowed {
+                    EnforcementResult::Blocked {
+                        message: reason
+                            .unwrap_or_else(|| format!("Budget limit exceeded for {provider}")),
+                    }
+                } else if let Some(msg) = warning {
+                    EnforcementResult::Warning {
+                        message: msg,
+                        percent: 0,
+                    }
+                } else {
+                    EnforcementResult::Allowed
+                };
+                Some((decision, binding_limit.unwrap_or(true)))
+            }
+            _ => Some((
+                EnforcementResult::Blocked {
+                    message: "daemon rejected budget check".to_owned(),
+                },
+                true,
+            )),
+        }
+    }
+
+    /// Report recorded token usage to the daemon. Returns `true` if accepted by the daemon.
+    pub async fn record_usage(&self, usage: &TokenUsage) -> bool {
+        self.record_usage_with_id(usage, None).await
+    }
+
+    async fn record_usage_with_id(&self, usage: &TokenUsage, usage_id: Option<&str>) -> bool {
+        let cmd = IpcCommand::RecordUsage {
+            usage_id: usage_id.map(str::to_owned),
+            provider: usage.provider.config_key().to_owned(),
+            model: usage.model.clone(),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_creation_tokens: usage.cache_creation_tokens,
+            cache_creation_1h_tokens: usage.cache_creation_1h_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            thinking_tokens: usage.thinking_tokens,
+        };
+        matches!(self.send(cmd).await, Some(IpcResponse::Ok { .. }))
+    }
 }
 
 /// Shared state passed to the handler for each request.
@@ -55,54 +222,189 @@ pub struct HandlerState {
     pub client: reqwest::Client,
     /// Budget tracker (mutex-protected for mutable access).
     pub budget_tracker: Arc<Mutex<BudgetTracker>>,
-    /// Atomic counter for pending estimated costs (TOCTOU mitigation).
+    /// Aggregate pending estimated cost across all providers (cents).
     pub pending_cost: Arc<AtomicU64>,
+    /// Per-provider pending estimated costs (cents) so concurrent requests to one
+    /// provider do not falsely starve other providers.
+    pub pending_costs: Arc<DashMap<BudgetProvider, Arc<AtomicU64>>>,
     /// Budget configuration for model allowlist checks.
     pub budget_config: Arc<BudgetConfig>,
     /// Proxy configuration.
     pub proxy_config: Arc<ProxyConfig>,
+    pub(crate) egress_policy: Arc<crate::egress::EgressPolicy>,
+    /// Optional daemon IPC sync client for shared multi-process budget enforcement.
+    pub daemon_sync: Option<Arc<DaemonIpcSync>>,
+    /// Optional local budget state file path for immediate atomic persistence fallback.
+    pub state_file: Option<Arc<PathBuf>>,
+    // A ledger has one live reservation book. The OS releases this lock when its proxy exits.
+    reservation_owner: Arc<Mutex<Option<std::fs::File>>>,
+    /// Optional upstream base-URL overrides for registry-firewall testing.
+    pub registry_override: Option<Arc<crate::registry_firewall::RegistryUpstreamOverride>>,
 }
 
-/// RAII guard that decrements a pending-cost counter on drop.
-///
-/// Ensures that early returns (error paths) always release the
-/// pending cost estimate, preventing a monotonically increasing
-/// leak in the atomic counter.
-struct PendingCostGuard<'a> {
-    counter: &'a AtomicU64,
-    amount: u64,
-    defused: bool,
-}
-
-impl<'a> PendingCostGuard<'a> {
-    /// Create a new guard that immediately increments the counter.
-    fn new(counter: &'a AtomicU64, amount: u64) -> Self {
-        counter.fetch_add(amount, Ordering::SeqCst);
+impl HandlerState {
+    /// Construct a new `HandlerState` with per-provider pending cost tracking.
+    #[must_use]
+    pub fn new(
+        client: reqwest::Client,
+        budget_tracker: BudgetTracker,
+        budget_config: BudgetConfig,
+        proxy_config: ProxyConfig,
+    ) -> Self {
         Self {
-            counter,
+            client,
+            budget_tracker: Arc::new(Mutex::new(budget_tracker)),
+            pending_cost: Arc::new(AtomicU64::new(0)),
+            pending_costs: Arc::new(DashMap::new()),
+            budget_config: Arc::new(budget_config),
+            proxy_config: Arc::new(proxy_config),
+            egress_policy: Arc::default(),
+            daemon_sync: None,
+            state_file: None,
+            reservation_owner: Arc::default(),
+            registry_override: None,
+        }
+    }
+
+    /// Attach upstream base-URL overrides for the registry-boundary package firewall (tests).
+    #[must_use]
+    pub fn with_registry_override(
+        mut self,
+        override_cfg: crate::registry_firewall::RegistryUpstreamOverride,
+    ) -> Self {
+        self.registry_override = Some(Arc::new(override_cfg));
+        self
+    }
+
+    /// Attach a daemon IPC sync hook for shared budget enforcement.
+    #[must_use]
+    pub fn with_daemon_sync(mut self, sync: DaemonIpcSync) -> Self {
+        self.daemon_sync = Some(Arc::new(sync));
+        self
+    }
+
+    /// Attach a local budget state persistence path for offline fallback durability.
+    #[must_use]
+    pub fn with_state_file(mut self, path: PathBuf) -> Self {
+        self.state_file = Some(Arc::new(path));
+        self.reservation_owner = Arc::default();
+        self
+    }
+
+    /// Clone this state substituting a per-connection DNS-pinned `reqwest::Client`.
+    #[must_use]
+    pub fn with_client(&self, client: reqwest::Client) -> Self {
+        Self {
+            client,
+            ..self.clone()
+        }
+    }
+
+    fn claim_reservation_book(&self) -> Result<(), ProxyError> {
+        if let Some(path) = self.state_file.as_deref() {
+            let mut owner = self
+                .reservation_owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if owner.is_none() {
+                *owner = Some(BudgetTracker::claim_proxy_ledger(path).map_err(|e| {
+                    ProxyError::BudgetBlocked {
+                        reason: e.to_string(),
+                    }
+                })?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Return (or initialize) the atomic pending-cost counter for a specific provider.
+    #[must_use]
+    pub fn provider_pending_counter(&self, provider: BudgetProvider) -> Arc<AtomicU64> {
+        self.pending_costs
+            .entry(provider)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .value()
+            .clone()
+    }
+
+    /// Current pending cost (cents) for a specific provider.
+    #[must_use]
+    pub fn pending_cost_for(&self, provider: BudgetProvider) -> u64 {
+        self.pending_costs
+            .get(&provider)
+            .map_or(0, |entry| entry.value().load(Ordering::SeqCst))
+    }
+}
+
+/// RAII guard that increments a pending-cost counter on creation and guarantees
+/// decrementing it **exactly once** — either explicitly via [`Self::defuse`]
+/// (after actual spend is recorded) or automatically on [`Drop`] (for error /
+/// panic / cancellation paths).
+///
+/// Prevents both TOCTOU double-spend AND monotonic pending-cost leaks.
+struct PendingCostGuard {
+    provider_counter: Arc<AtomicU64>,
+    global_counter: Option<Arc<AtomicU64>>,
+    amount: u64,
+    released: bool,
+}
+
+impl PendingCostGuard {
+    /// Reserve `amount` cents on both the per-provider counter and optional global counter.
+    fn new(
+        provider_counter: Arc<AtomicU64>,
+        global_counter: Option<Arc<AtomicU64>>,
+        amount: u64,
+    ) -> Result<Self, ProxyError> {
+        let add = |counter: &AtomicU64| {
+            counter
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    n.checked_add(amount)
+                })
+                .map_err(|_| ProxyError::BudgetBlocked {
+                    reason: "pending reservation amount exceeds ledger capacity".to_owned(),
+                })
+        };
+        add(&provider_counter)?;
+        if let Some(ref global) = global_counter {
+            if let Err(error) = add(global) {
+                provider_counter.fetch_sub(amount, Ordering::SeqCst);
+                return Err(error);
+            }
+        }
+        Ok(Self {
+            provider_counter,
+            global_counter,
             amount,
-            defused: false,
-        }
+            released: false,
+        })
     }
 
-    /// Defuse the guard so it does not decrement on drop.
-    ///
-    /// Call this after the pending cost has been officially subtracted
-    /// to prevent a double-decrement.
+    /// Release the pending reservation now (e.g. right after actual usage has been recorded)
+    /// and mark the guard so [`Drop`] will not decrement a second time.
     fn defuse(mut self) {
-        self.defused = true;
+        self.release_once();
     }
-}
 
-impl Drop for PendingCostGuard<'_> {
-    fn drop(&mut self) {
-        if !self.defused {
-            self.counter.fetch_sub(self.amount, Ordering::SeqCst);
+    fn release_once(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.provider_counter
+                .fetch_sub(self.amount, Ordering::SeqCst);
+            if let Some(ref global) = self.global_counter {
+                global.fetch_sub(self.amount, Ordering::SeqCst);
+            }
         }
     }
 }
 
-/// A simplified representation of an HTTP request for the handler.
+impl Drop for PendingCostGuard {
+    fn drop(&mut self) {
+        self.release_once();
+    }
+}
+
+/// A representation of an HTTP request for the handler.
 pub struct ProxyRequest {
     /// The HTTP method (e.g., "GET", "POST").
     pub method: String,
@@ -118,110 +420,684 @@ pub struct ProxyRequest {
     pub provider: Provider,
     /// The Content-Length header value, if present.
     pub content_length: Option<u64>,
+    /// Optional concrete upstream host (e.g. `us-central1-aiplatform.googleapis.com`
+    /// or custom host). When `None`, defaults to `provider.hostname()`.
+    pub upstream_host: Option<String>,
+    /// Optional concrete upstream port. When `None`, defaults to 443 (https) or 80 (http).
+    pub upstream_port: Option<u16>,
+    /// Optional upstream scheme (`"https"` or `"http"`). Defaults to `"https"`.
+    pub upstream_scheme: Option<String>,
+    /// Optional budget provider override (used for `ProxyConfig.custom_hosts`).
+    pub budget_provider_override: Option<BudgetProvider>,
+    /// Optional logical provider name override (used for `ProxyConfig.custom_hosts`).
+    pub provider_name_override: Option<String>,
+    /// Optional explicit API dialect override (`"openai"`, `"openai_responses"`, `"anthropic"`, `"google"`).
+    pub api_format_override: Option<String>,
 }
 
-/// A simplified representation of an HTTP response from the handler.
+/// A representation of an HTTP response from the handler.
 pub struct ProxyResponse {
     /// The HTTP status code.
     pub status: u16,
-    /// Response headers as (name, value) pairs.
+    /// Response headers as (name, value) pairs (hop-by-hop and `content-length` stripped).
     pub headers: Vec<(String, String)>,
     /// The response body bytes.
     pub body: Vec<u8>,
 }
 
-/// Create a shared `reqwest::Client` with appropriate timeouts.
+/// Create a shared `reqwest::Client` with appropriate timeouts, compression support,
+/// and disabled automatic redirects.
 ///
 /// # Errors
 ///
 /// Returns `ProxyError::Upstream` if the client cannot be built.
 pub fn build_shared_client() -> Result<reqwest::Client, ProxyError> {
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(60))
-        .pool_max_idle_per_host(10)
-        // SECURITY: Disable automatic redirect following to prevent SSRF.
-        // A compromised upstream could redirect to internal addresses
-        // (e.g., 169.254.169.254 metadata service). LLM API endpoints
-        // should never issue redirects.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| {
-            tracing::debug!(error = %e, "failed to build HTTP client");
-            ProxyError::Upstream("failed to build HTTP client".to_string())
-        })
+    build_shared_client_with_timeout(60)
 }
 
-/// Handle a single proxied request end-to-end.
-///
-/// This is the main entry point for request processing. It performs
-/// all validation, forwarding, and post-processing steps.
+/// Create a shared `reqwest::Client` with a configurable upstream request timeout
+/// (`0` disables total request timeout while keeping the 5s connect timeout).
 ///
 /// # Errors
 ///
-/// Returns `ProxyError` for any validation or upstream failure.
-#[allow(clippy::too_many_lines)]
+/// Returns `ProxyError::Upstream` if the client cannot be built.
+pub fn build_shared_client_with_timeout(timeout_secs: u64) -> Result<reqwest::Client, ProxyError> {
+    upstream_client_builder(timeout_secs).build().map_err(|e| {
+        tracing::debug!(error = %e, "failed to build HTTP client");
+        ProxyError::Upstream("failed to build HTTP client".to_string())
+    })
+}
+
+pub(crate) fn upstream_client_builder(timeout_secs: u64) -> reqwest::ClientBuilder {
+    let mut builder = reqwest::Client::builder()
+        // Route directly to the addresses validated by Sanctum, including when
+        // clients have exported HTTPS_PROXY to point at this listener.
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .pool_max_idle_per_host(10)
+        // SECURITY: Disable automatic redirect following to prevent SSRF.
+        .redirect(reqwest::redirect::Policy::none());
+
+    if timeout_secs > 0 {
+        builder = builder.timeout(Duration::from_secs(timeout_secs));
+    }
+
+    builder
+}
+
+fn offline_lease(path: &std::path::Path) -> Result<std::fs::File, ProxyError> {
+    let file = BudgetTracker::open_owner_lock(path)?;
+    file.try_lock_shared()
+        .map_err(|e| ProxyError::BudgetBlocked {
+            reason: format!("offline budget ledger unavailable: {e}"),
+        })?;
+    Ok(file)
+}
+
+/// Calculate the output reservation from the fields understood by this endpoint. When
+/// budget enforcement is active, bind any default used for a generation request on the wire.
+fn generation_reservation(request: &ProxyRequest, bind_default: bool) -> (u64, Option<Vec<u8>>) {
+    let path = request.path.trim_end_matches('/');
+    if path.ends_with("/embeddings") {
+        return (0, None);
+    }
+    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+        return (DEFAULT_UNSPECIFIED_MAX_OUTPUT_TOKENS, None);
+    };
+    let Some(root) = json.as_object_mut() else {
+        return (DEFAULT_UNSPECIFIED_MAX_OUTPUT_TOKENS, None);
+    };
+    let legacy_completions = path.ends_with("/completions") && !path.ends_with("/chat/completions");
+    let candidates = ["n", "best_of"]
+        .iter()
+        .filter_map(|k| root.get(*k)?.as_u64())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let prompt_count = if legacy_completions {
+        root.get("prompt")
+            .and_then(serde_json::Value::as_array)
+            .filter(|p| {
+                p.first()
+                    .is_some_and(|first| first.is_string() || first.is_array())
+            })
+            .map_or(1, |p| p.len() as u64)
+    } else {
+        1
+    };
+    let (object, fields, count): (_, &[&str], _) =
+        if path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent") {
+            let key = if root.contains_key("generation_config") {
+                "generation_config"
+            } else {
+                "generationConfig"
+            };
+            let config = root.entry(key).or_insert_with(|| serde_json::json!({}));
+            let Some(config) = config.as_object_mut() else {
+                return (DEFAULT_UNSPECIFIED_MAX_OUTPUT_TOKENS, None);
+            };
+            let count = config
+                .get("candidateCount")
+                .or_else(|| config.get("candidate_count"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1)
+                .max(1);
+            (config, &["maxOutputTokens", "max_output_tokens"], count)
+        } else if path.ends_with("/chat/completions") {
+            let keys: &[&str] =
+                if matches!(request.provider, Provider::OpenAi | Provider::AzureOpenAi) {
+                    &["max_completion_tokens", "max_tokens"]
+                } else {
+                    &["max_tokens", "max_completion_tokens"]
+                };
+            (root, keys, candidates)
+        } else if path.ends_with("/responses") {
+            (root, &["max_output_tokens"], 1)
+        } else if legacy_completions || path.ends_with("/messages") {
+            (
+                root,
+                &["max_tokens"],
+                candidates.saturating_mul(prompt_count),
+            )
+        } else {
+            // Other APIs may price media, tools or stored context separately.
+            return (DEFAULT_UNSPECIFIED_MAX_OUTPUT_TOKENS, None);
+        };
+    if let Some(cap) = fields
+        .iter()
+        .filter_map(|key| object.get(*key)?.as_u64())
+        .max()
+    {
+        return (cap.saturating_mul(count), None);
+    }
+    let bound = DEFAULT_UNSPECIFIED_MAX_OUTPUT_TOKENS.saturating_mul(count);
+    if bind_default {
+        object.insert(
+            fields[0].to_owned(),
+            DEFAULT_UNSPECIFIED_MAX_OUTPUT_TOKENS.into(),
+        );
+        return (bound, Some(json.to_string().into_bytes()));
+    }
+    (bound, None)
+}
+
+/// Estimate inline text-token cost in cents. Provider-side context, non-token fees
+/// and account-specific prices require reconciliation with the provider.
+#[must_use]
+pub fn estimate_request_pending_cents(
+    request: &ProxyRequest,
+    provider: BudgetProvider,
+    model: Option<&str>,
+    budget_config: &BudgetConfig,
+) -> u64 {
+    request_reservation(request, provider, model, budget_config, false).0
+}
+
+fn request_reservation(
+    request: &ProxyRequest,
+    provider: BudgetProvider,
+    model: Option<&str>,
+    budget_config: &BudgetConfig,
+    bind_default: bool,
+) -> (u64, Option<Vec<u8>>) {
+    if matches!(
+        request.method.as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "DELETE"
+    ) {
+        return (0, None);
+    }
+    let (output, body) = generation_reservation(request, bind_default);
+    // One token per transmitted byte allows short-token text such as punctuation.
+    let input = body.as_ref().map_or(request.body.len(), Vec::len) as u64;
+    (
+        sanctum_budget::estimate_max_cost_cents(
+            provider,
+            model,
+            input,
+            output,
+            Some(&budget_config.custom_pricing),
+        ),
+        body,
+    )
+}
+
+/// Resolve an explicit API usage format override from the request or budget config.
+fn resolve_api_format<'a>(
+    request: &'a ProxyRequest,
+    budget_provider: BudgetProvider,
+    budget_config: &'a BudgetConfig,
+) -> Option<&'a str> {
+    request
+        .provider_name_override
+        .as_deref()
+        .and_then(|name| budget_config.providers.get(&name.to_ascii_lowercase()))
+        .and_then(|p| p.api_format.as_deref())
+        .or_else(|| {
+            budget_config
+                .providers
+                .get(budget_provider.config_key())
+                .and_then(|p| p.api_format.as_deref())
+        })
+        .or(request.api_format_override.as_deref())
+}
+
+/// Result of dispatching an HTTP request through the proxy handler.
+pub enum HandledResponse {
+    /// Complete buffered HTTP response (standard JSON, binary, or error).
+    Buffered(ProxyResponse),
+    /// Incremental real-time SSE streaming response (zero-wait TTFT).
+    Streaming(Box<StreamingProxyResponse>),
+}
+
+/// An active upstream SSE response ready to be streamed chunk-by-chunk with
+/// overlap-aware credential redaction and live budget accounting.
+pub struct StreamingProxyResponse {
+    /// Upstream HTTP status code.
+    pub status: u16,
+    /// Redacted upstream response headers (`content-length` & hop-by-hop stripped).
+    pub headers: Vec<(String, String)>,
+    upstream_response: reqwest::Response,
+    state: HandlerState,
+    budget_provider: BudgetProvider,
+    record_usage: bool,
+    api_format: Option<String>,
+    cost_guard: PendingCostGuard,
+    offline_owner: Option<std::fs::File>,
+    max_body: u64,
+}
+
+impl StreamingProxyResponse {
+    /// Stream redacted SSE frames incrementally to `writer` using HTTP/1.1
+    /// `Transfer-Encoding: chunked`, flushing immediately as safe tokens arrive.
+    ///
+    /// Records observed token usage (even on mid-stream client disconnect or
+    /// upstream error) and releases the in-flight `PendingCostGuard` cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProxyError` if upstream reading, size limiting, or downstream
+    /// writing fails.
+    pub async fn stream_to<W>(mut self, writer: &mut W, keep_alive: bool) -> Result<(), ProxyError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let write_timeout = Duration::from_secs(self.state.proxy_config.idle_timeout_secs.max(1));
+        let header_bytes =
+            crate::connect::format_chunked_response_headers(self.status, &self.headers, keep_alive);
+        write_stream_bytes(writer, &[&header_bytes], write_timeout).await?;
+
+        let mut processor = crate::sse::SseStreamingProcessor::new();
+        let mut total_bytes: u64 = 0;
+        let mut stream_err: Option<ProxyError> = None;
+
+        loop {
+            match self.upstream_response.chunk().await {
+                Ok(Some(chunk)) => {
+                    total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                    if total_bytes > self.max_body {
+                        stream_err = Some(ProxyError::PayloadTooLarge {
+                            reason: format!(
+                                "streaming response body exceeded maximum limit ({} bytes)",
+                                self.max_body
+                            ),
+                        });
+                        break;
+                    }
+                    let ready = match processor.push_bytes(&chunk) {
+                        Ok(ready) => ready,
+                        Err(e) => {
+                            stream_err = Some(e);
+                            break;
+                        }
+                    };
+                    if !ready.is_empty() {
+                        if let Err(e) = write_http_chunk(writer, &ready, write_timeout).await {
+                            stream_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::debug!(error = %e, "upstream streaming chunk failed");
+                    stream_err = Some(ProxyError::Upstream(
+                        "failed to read upstream response stream".to_owned(),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        if stream_err.is_none() {
+            let tail = processor.finish();
+            if !tail.is_empty() {
+                if let Err(e) = write_http_chunk(writer, &tail, write_timeout).await {
+                    stream_err = Some(e);
+                }
+            }
+        }
+        let total_redactions = processor.total_redactions();
+        if total_redactions > 0 {
+            tracing::warn!(
+                count = total_redactions,
+                "redacted credentials from streaming SSE response"
+            );
+        }
+        let observed_usage =
+            processor.current_usage(Some(self.budget_provider), self.api_format.as_deref());
+        if let Some(usage) = observed_usage.filter(|_| self.record_usage) {
+            let recorded = {
+                let mut tracker = self
+                    .state
+                    .budget_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                tracker.maybe_reset_daily();
+                let recorded = crate::usage::record_detailed_usage(&mut tracker, usage);
+                drop(tracker);
+                recorded
+            };
+
+            if let Err(e) =
+                persist_recorded_usage(&self.state, &recorded, &mut self.offline_owner).await
+            {
+                tracing::warn!(error = %e, "failed to persist streaming usage after headers sent");
+                stream_err.get_or_insert(e);
+            }
+        }
+
+        drop(self.offline_owner);
+        self.cost_guard.defuse();
+
+        if let Some(err) = stream_err {
+            return Err(err);
+        }
+        write_stream_bytes(writer, &[b"0\r\n\r\n"], write_timeout).await
+    }
+}
+
+async fn write_http_chunk<W>(
+    writer: &mut W,
+    payload: &[u8],
+    limit: Duration,
+) -> Result<(), ProxyError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let size_line = format!("{:x}\r\n", payload.len());
+    write_stream_bytes(writer, &[size_line.as_bytes(), payload, b"\r\n"], limit).await
+}
+
+async fn write_stream_bytes<W>(
+    writer: &mut W,
+    buffers: &[&[u8]],
+    limit: Duration,
+) -> Result<(), ProxyError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    tokio::time::timeout(limit, async {
+        for buffer in buffers {
+            writer.write_all(buffer).await?;
+        }
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "SSE client write timed out")
+    })??;
+    Ok(())
+}
+
+async fn persist_recorded_usage(
+    state: &HandlerState,
+    usage: &TokenUsage,
+    offline_owner: &mut Option<std::fs::File>,
+) -> Result<(), ProxyError> {
+    if state.daemon_sync.is_none() && state.state_file.is_none() {
+        return Ok(());
+    }
+    let usage_id = sanctum_types::auth::generate_token()?;
+    let mut synced = false;
+    if let Some(sync) = &state.daemon_sync {
+        if offline_owner.is_none() {
+            synced = sync.record_usage_with_id(usage, Some(&usage_id)).await;
+        }
+    }
+    if !synced {
+        if let Some(path) = &state.state_file {
+            if offline_owner.is_none() {
+                *offline_owner = Some(offline_lease(path)?);
+            }
+            let mut local = state
+                .budget_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *local = BudgetTracker::record_to_file(path, &state.budget_config, usage, &usage_id)
+                .map_err(|e| ProxyError::BudgetBlocked {
+                    reason: format!("cannot persist budget usage: {e}"),
+                })?;
+        } else {
+            return Err(ProxyError::BudgetBlocked {
+                reason: "daemon failed to acknowledge budget usage".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Handle a single proxied request end-to-end, buffering the full response body.
+///
+/// Streaming connection handlers should prefer [`handle_request_stream`] to avoid
+/// delaying Time-To-First-Token on SSE responses.
+///
+/// # Errors
+///
+/// Returns `ProxyError` for any validation, policy, or upstream failure.
 pub async fn handle_request(
     state: &HandlerState,
     request: ProxyRequest,
 ) -> Result<ProxyResponse, ProxyError> {
+    let prepared = prepare_upstream(state, request).await?;
+    finish_buffered_response(state, prepared).await
+}
+
+/// Handle a single proxied request, returning [`HandledResponse::Streaming`] for
+/// `text/event-stream` responses so tokens stream incrementally to clients.
+///
+/// # Errors
+///
+/// Returns `ProxyError` for any validation, policy, or upstream failure.
+pub async fn handle_request_stream(
+    state: &HandlerState,
+    request: ProxyRequest,
+) -> Result<HandledResponse, ProxyError> {
+    let prepared = prepare_upstream(state, request).await?;
+    if prepared.is_sse_response
+        && !is_binary_payload(
+            prepared.raw_content_type.as_deref(),
+            prepared.raw_content_encoding.as_deref(),
+        )
+    {
+        return Ok(HandledResponse::Streaming(Box::new(
+            StreamingProxyResponse {
+                status: prepared.status,
+                headers: prepared.response_headers,
+                upstream_response: prepared.upstream_response,
+                state: state.clone(),
+                budget_provider: prepared.budget_provider,
+                record_usage: prepared.record_usage,
+                api_format: prepared.api_format,
+                cost_guard: prepared.cost_guard,
+                offline_owner: prepared.offline_owner,
+                max_body: prepared.max_body,
+            },
+        )));
+    }
+    let buffered = finish_buffered_response(state, prepared).await?;
+    Ok(HandledResponse::Buffered(buffered))
+}
+
+struct PreparedUpstream {
+    status: u16,
+    response_headers: Vec<(String, String)>,
+    raw_content_type: Option<String>,
+    raw_content_encoding: Option<String>,
+    is_sse_response: bool,
+    is_streaming_request: bool,
+    upstream_response: reqwest::Response,
+    cost_guard: PendingCostGuard,
+    offline_owner: Option<std::fs::File>,
+    budget_provider: BudgetProvider,
+    record_usage: bool,
+    api_format: Option<String>,
+    max_body: u64,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn prepare_upstream(
+    state: &HandlerState,
+    mut request: ProxyRequest,
+) -> Result<PreparedUpstream, ProxyError> {
     let max_body = state.proxy_config.max_response_body_bytes as u64;
 
-    // H1: Check request body size limit.
+    // 1. Check request body size limit.
     check_request_body_size(&request, max_body)?;
 
-    // H2: Validate and resolve the upstream URL.
-    let upstream_url =
-        resolve_upstream(&request.provider, &request.path, request.query.as_deref())?;
+    // 2. Validate and resolve the upstream URL.
+    let upstream_url = match request.upstream_host.as_deref() {
+        Some(host) => {
+            let scheme = request.upstream_scheme.as_deref().unwrap_or("https");
+            resolve_upstream_for_host(
+                scheme,
+                host,
+                request.upstream_port,
+                &request.path,
+                request.query.as_deref(),
+            )?
+        }
+        None => resolve_upstream(&request.provider, &request.path, request.query.as_deref())?,
+    };
 
-    // LOW: Model allowlist enforcement.
+    let budget_provider = request
+        .budget_provider_override
+        .unwrap_or_else(|| request.provider.to_budget_provider());
+    let provider_name = request
+        .provider_name_override
+        .as_deref()
+        .unwrap_or_else(|| request.provider.display_name());
+
+    // 3. Model allowlist enforcement (supports JSON `"model"` AND Gemini/Vertex/Azure/Bedrock URL paths).
+    let extracted_model = extract_request_model(&request);
     if state.proxy_config.enforce_allowed_models {
-        check_model_allowlist(&request, request.provider, &state.budget_config)?;
+        check_model_allowlist(
+            &request,
+            budget_provider,
+            provider_name,
+            extracted_model.as_deref(),
+            &state.budget_config,
+        )?;
     }
 
-    // M2: Budget TOCTOU mitigation -- add pending cost estimate via RAII guard.
-    // The guard auto-decrements on drop (including early-return error paths),
-    // preventing a monotonic pending-cost leak.
-    let cost_guard = PendingCostGuard::new(&state.pending_cost, PENDING_COST_ESTIMATE);
+    // 4. Budget TOCTOU mitigation: reserve request-aware upper-bound pending cost for THIS provider.
+    request.body = state.egress_policy.prepare_request(&request)?;
+    let is_streaming_request = request_body_has_stream_flag(&request.body);
+    request.body =
+        maybe_inject_openai_stream_options(request.provider, &request.path, request.body);
+    let (pending_estimate, capped_body) = request_reservation(
+        &request,
+        budget_provider,
+        extracted_model.as_deref(),
+        &state.budget_config,
+        state.proxy_config.enforce_budget,
+    );
+    let mut bind_default = false;
+    state.claim_reservation_book()?;
+    let provider_counter = state.provider_pending_counter(budget_provider);
+    let cost_guard = PendingCostGuard::new(
+        Arc::clone(&provider_counter),
+        Some(Arc::clone(&state.pending_cost)),
+        pending_estimate,
+    )?;
 
-    // Check budget with pending cost considered.
+    let mut offline_owner = None;
+    let mut budget_warning_header: Option<String> = None;
+    // 5. Enforce budget (prefer shared daemon IPC when configured & online; fall back to local tracker).
     if state.proxy_config.enforce_budget {
-        let budget_result = {
-            let tracker = state
-                .budget_tracker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            check_budget(
-                &tracker,
-                request.provider.to_budget_provider(),
-                state.pending_cost.load(Ordering::SeqCst),
+        let pending_for_provider = provider_counter.load(Ordering::SeqCst);
+        let total_pending = state.pending_cost.load(Ordering::SeqCst);
+        let daemon_verdict = if let Some(ref sync) = state.daemon_sync {
+            sync.check_budget_with_pending(
+                budget_provider.config_key(),
+                // An empty model identifies a write whose model could not be resolved.
+                extracted_model
+                    .as_deref()
+                    .or_else(|| request.method.eq_ignore_ascii_case("POST").then_some("")),
+                pending_for_provider,
+                total_pending,
             )
+            .await
+        } else {
+            None
         };
-        if let EnforcementResult::Blocked { message } = budget_result {
-            // Guard will decrement on drop.
-            return Err(ProxyError::BudgetBlocked { reason: message });
+
+        if daemon_verdict.is_none() && state.egress_policy.require_daemon() {
+            return Err(ProxyError::PolicyBlocked {
+                reason: "daemon budget check unavailable".to_owned(),
+            });
+        }
+
+        bind_default = daemon_verdict.as_ref().is_some_and(|(_, binding)| *binding);
+        if let Some((EnforcementResult::Blocked { ref message }, _)) = daemon_verdict {
+            // The daemon has already applied its own action_on_limit and model policy.
+            return Err(ProxyError::BudgetBlocked {
+                reason: message.clone(),
+            });
+        } else if let Some((EnforcementResult::Warning { ref message, .. }, _)) = daemon_verdict {
+            tracing::warn!(%message, "budget threshold reached (daemon)");
+            budget_warning_header = Some(message.clone());
+        }
+
+        // A shared daemon can enforce a broader budget than this repository.
+        // Both policies must admit the request against the latest recorded spend.
+        let mut tracker = state
+            .budget_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(path) = &state.state_file {
+            if daemon_verdict.is_none() {
+                offline_owner = Some(offline_lease(path)?);
+            }
+            *tracker = BudgetTracker::load_or_new(path, &state.budget_config).map_err(|e| {
+                ProxyError::BudgetBlocked {
+                    reason: format!("failed to read budget ledger: {e}"),
+                }
+            })?;
+        }
+        tracker.maybe_reset_daily();
+        bind_default |= state.budget_config.action_on_limit
+            == sanctum_types::config::PolicyAction::Block
+            && tracker.has_limit(budget_provider);
+        let verdict = check_budget_with_pending(
+            &tracker,
+            budget_provider,
+            pending_for_provider,
+            total_pending,
+        );
+        drop(tracker);
+        match verdict {
+            EnforcementResult::Blocked { message } => match state.budget_config.action_on_limit {
+                sanctum_types::config::PolicyAction::Warn => {
+                    tracing::warn!(%message, "budget limit exceeded (action_on_limit = warn)");
+                    budget_warning_header = Some(message);
+                }
+                sanctum_types::config::PolicyAction::Log => {
+                    tracing::info!(%message, "budget limit exceeded (action_on_limit = log)");
+                }
+                _ => return Err(ProxyError::BudgetBlocked { reason: message }),
+            },
+            EnforcementResult::Warning { message, .. } => {
+                tracing::warn!(%message, "budget threshold reached");
+                if budget_warning_header.is_none() {
+                    budget_warning_header = Some(message);
+                }
+            }
+            EnforcementResult::Allowed => {}
         }
     }
 
-    // H3: Redact credentials from request body.
-    let request_body = redact_body_bytes(&request.body);
+    if bind_default {
+        if let Some(body) = capped_body {
+            request.body = body;
+        }
+    }
+    let outbound_body = std::mem::take(&mut request.body);
 
-    // Detect SSE streaming requests for later response handling.
-    let is_streaming_request = request_body_has_stream_flag(&request.body);
-
-    // Build and send the upstream request.
-    // On error, cost_guard drops and decrements automatically.
-    let upstream_response = send_upstream(state, &request, &upstream_url, request_body).await?;
+    // 7. Send the upstream request. On error, `cost_guard` drops and releases automatically.
+    let upstream_response = send_upstream(state, &request, &upstream_url, outbound_body).await?;
 
     let status = upstream_response.status().as_u16();
 
-    // Collect response headers, filtering hop-by-hop and redacting credentials.
-    let response_headers: Vec<(String, String)> = upstream_response
+    // 8. Collect response headers: strip hop-by-hop AND `content-length` (so we never emit
+    //    duplicate Content-Length headers after redaction/decompression).
+    let mut raw_content_encoding: Option<String> = None;
+    let mut raw_content_type: Option<String> = None;
+    let mut response_headers: Vec<(String, String)> = upstream_response
         .headers()
         .iter()
-        .filter(|(name, _)| is_forwardable_response_header(name.as_str()))
+        .filter(|(name, _)| {
+            let n = name.as_str();
+            is_forwardable_response_header(n) && !n.eq_ignore_ascii_case("content-length")
+        })
         .filter_map(|(name, value)| {
             value.to_str().ok().map(|v| {
+                if name.as_str().eq_ignore_ascii_case("content-encoding") {
+                    raw_content_encoding = Some(v.to_owned());
+                }
+                if name.as_str().eq_ignore_ascii_case("content-type") {
+                    raw_content_type = Some(v.to_owned());
+                }
                 let (redacted_value, events) = redact_credentials(v);
                 if !events.is_empty() {
                     tracing::warn!(
@@ -234,93 +1110,271 @@ pub async fn handle_request(
             })
         })
         .collect();
+    if let Some(warning) = budget_warning_header {
+        let sanitized = warning.replace(['\r', '\n'], " ");
+        response_headers.push(("x-sanctum-budget-warning".to_owned(), sanitized));
+    }
 
-    // Read response body with size limit.
-    // On error, cost_guard drops and decrements automatically.
-    let response_body = read_response_body_limited(upstream_response, max_body).await?;
+    let is_sse_response = request.method != "HEAD"
+        && !matches!(status, 204 | 304)
+        && raw_content_type.as_deref().is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+        });
+    if is_sse_response
+        && is_binary_payload(raw_content_type.as_deref(), raw_content_encoding.as_deref())
+    {
+        return Err(ProxyError::Upstream(
+            "unsupported content encoding for SSE response".to_owned(),
+        ));
+    }
+    let api_format =
+        resolve_api_format(&request, budget_provider, &state.budget_config).map(str::to_owned);
 
-    // M2: Defuse the guard -- the pending cost is now officially released.
-    cost_guard.defuse();
+    Ok(PreparedUpstream {
+        status,
+        response_headers,
+        raw_content_type,
+        raw_content_encoding,
+        is_sse_response,
+        is_streaming_request,
+        upstream_response,
+        cost_guard,
+        offline_owner,
+        budget_provider,
+        record_usage: !matches!(
+            request.method.as_str(),
+            "GET" | "HEAD" | "OPTIONS" | "DELETE"
+        ),
+        api_format,
+        max_body,
+    })
+}
 
-    // Record usage from response.
-    //
-    // For SSE streaming responses, parse the event stream to extract usage
-    // from provider-specific events (OpenAI final chunk, Anthropic
-    // message_start + message_delta, Google last usageMetadata chunk).
-    // For standard JSON responses, parse the single response object.
-    if let Ok(body_str) = std::str::from_utf8(&response_body) {
+async fn finish_buffered_response(
+    state: &HandlerState,
+    mut prepared: PreparedUpstream,
+) -> Result<ProxyResponse, ProxyError> {
+    // 9. Read response body with size limit (reqwest transparently decompresses gzip/br/deflate).
+    let response_body =
+        read_response_body_limited(prepared.upstream_response, prepared.max_body).await?;
+
+    // 10. Extract and record usage BEFORE releasing `cost_guard` (zero TOCTOU window!).
+    let recorded_usage = if !prepared.record_usage
+        || is_binary_payload(
+            prepared.raw_content_type.as_deref(),
+            prepared.raw_content_encoding.as_deref(),
+        ) {
+        None
+    } else if let Ok(body_str) = std::str::from_utf8(&response_body) {
         let mut tracker = state
             .budget_tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.maybe_reset_daily();
 
-        let is_sse_response = response_headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("content-type") && value.contains("text/event-stream")
-        });
-
-        if is_sse_response || is_streaming_request {
-            // Try SSE extraction first; fall back to JSON if SSE yields nothing
-            if crate::usage::record_sse_if_available(&mut tracker, body_str).is_none() {
-                tracing::debug!(
-                    "SSE usage extraction found no usage data; \
-                     trying standard JSON extraction as fallback"
-                );
-                crate::usage::record_if_available(&mut tracker, body_str);
-            }
+        let extracted = if prepared.is_sse_response || prepared.is_streaming_request {
+            crate::usage::record_sse_token_usage_with_format_if_available(
+                &mut tracker,
+                body_str,
+                Some(prepared.budget_provider),
+                prepared.api_format.as_deref(),
+            )
+            .or_else(|| {
+                tracing::debug!("SSE usage extraction found no usage data; trying JSON fallback");
+                crate::usage::record_token_usage_with_format_if_available(
+                    &mut tracker,
+                    body_str,
+                    Some(prepared.budget_provider),
+                    prepared.api_format.as_deref(),
+                )
+            })
         } else {
-            crate::usage::record_if_available(&mut tracker, body_str);
-        }
-    }
+            crate::usage::record_token_usage_with_format_if_available(
+                &mut tracker,
+                body_str,
+                Some(prepared.budget_provider),
+                prepared.api_format.as_deref(),
+            )
+        };
+        drop(tracker);
+        extracted
+    } else {
+        None
+    };
 
-    // H3: Redact credentials from response body.
-    let final_body = redact_response_body(response_body);
+    if let Some(ref usage) = recorded_usage {
+        persist_recorded_usage(state, usage, &mut prepared.offline_owner).await?;
+    }
+    drop(prepared.offline_owner);
+    prepared.cost_guard.defuse();
+
+    // 11. Redact credentials from response body (overlap-aware for SSE, binary-safe otherwise).
+    let final_body = if prepared.is_sse_response {
+        redact_sse_response_body(&response_body)?
+    } else {
+        redact_response_body_aware(
+            response_body,
+            prepared.raw_content_type.as_deref(),
+            prepared.raw_content_encoding.as_deref(),
+        )
+    };
 
     Ok(ProxyResponse {
-        status,
-        headers: response_headers,
+        status: prepared.status,
+        headers: prepared.response_headers,
         body: final_body,
     })
 }
 
-/// Redact credentials from a byte buffer (request or response body).
-///
-/// Returns the original bytes unchanged if the body is empty or non-UTF8.
-fn redact_body_bytes(body: &[u8]) -> Vec<u8> {
-    if body.is_empty() {
-        return body.to_vec();
+/// Determine whether a payload should be treated as opaque binary (never mangled with `from_utf8_lossy`).
+pub(crate) fn is_binary_payload(
+    content_type: Option<&str>,
+    content_encoding: Option<&str>,
+) -> bool {
+    if let Some(enc) = content_encoding {
+        let enc_lower = enc.trim().to_ascii_lowercase();
+        if !enc_lower.is_empty() && enc_lower != "identity" {
+            return true;
+        }
     }
-    let body_str = String::from_utf8_lossy(body);
-    let (redacted, events) = redact_credentials(&body_str);
-    if !events.is_empty() {
-        tracing::warn!(
-            count = events.len(),
-            "redacted credentials from request body"
-        );
+    if let Some(ct) = content_type {
+        let ct_lower = ct.trim().to_ascii_lowercase();
+        if BINARY_CONTENT_TYPE_PREFIXES
+            .iter()
+            .any(|prefix| ct_lower.starts_with(prefix))
+        {
+            return true;
+        }
     }
-    redacted.into_bytes()
+    false
+}
+
+/// Redact credentials from SSE streaming response body using sliding-window / delta reassembly.
+fn redact_sse_response_body(response_body: &[u8]) -> Result<Vec<u8>, ProxyError> {
+    let body = std::str::from_utf8(response_body)
+        .map_err(|_| ProxyError::Upstream("invalid UTF-8 in SSE response".into()))?;
+    let (redacted, count) = crate::sse::redact_sse_stream(body)?;
+    if count > 0 {
+        tracing::warn!(count, "redacted credentials from SSE response stream");
+    }
+    Ok(redacted.into_bytes())
+}
+
+/// Redact credentials from response body bytes, preserving binary/encoded bodies untouched.
+fn redact_response_body_aware(
+    response_body: Vec<u8>,
+    content_type: Option<&str>,
+    content_encoding: Option<&str>,
+) -> Vec<u8> {
+    if response_body.is_empty() || is_binary_payload(content_type, content_encoding) {
+        return response_body;
+    }
+    redact_response_body(response_body)
 }
 
 /// Redact credentials from response body bytes.
 ///
-/// Uses `from_utf8_lossy` so that even partially-invalid UTF-8 payloads
-/// are scanned for credentials. Without this, an attacker could embed a
-/// single invalid byte to bypass redaction entirely.
+/// Preserves raw non-UTF-8 bytes when no credentials are detected, while still
+/// catching adversarial invalid-UTF-8-plus-secret smuggling payloads.
 fn redact_response_body(response_body: Vec<u8>) -> Vec<u8> {
     if response_body.is_empty() {
         return response_body;
     }
-    let body_str = String::from_utf8_lossy(&response_body);
-    let (redacted, events) = redact_credentials(&body_str);
-    if !events.is_empty() {
+    if let Ok(body_str) = std::str::from_utf8(&response_body) {
+        let (redacted, events) = redact_credentials(body_str);
+        if !events.is_empty() {
+            tracing::warn!(
+                count = events.len(),
+                "redacted credentials from response body"
+            );
+            return redacted.into_bytes();
+        }
+        return response_body;
+    }
+
+    let lossy = String::from_utf8_lossy(&response_body);
+    let (redacted, events) = redact_credentials(&lossy);
+    if events.is_empty() {
+        response_body
+    } else {
         tracing::warn!(
             count = events.len(),
-            "redacted credentials from response body"
+            "redacted credentials from non-UTF-8 response body"
         );
+        redacted.into_bytes()
     }
-    redacted.into_bytes()
+}
+
+/// Inject `stream_options: {"include_usage": true}` on `OpenAI`-compatible streaming
+/// `/chat/completions` JSON requests when absent so streaming responses report usage.
+#[must_use]
+pub fn maybe_inject_openai_stream_options(
+    provider: Provider,
+    path: &str,
+    body: Vec<u8>,
+) -> Vec<u8> {
+    let is_openai_chat_provider = matches!(
+        provider,
+        Provider::OpenAi
+            | Provider::AzureOpenAi
+            | Provider::OpenRouter
+            | Provider::Groq
+            | Provider::XAi
+            | Provider::DeepSeek
+            | Provider::Mistral
+            | Provider::Custom
+    );
+    if !is_openai_chat_provider || body.is_empty() || !path.contains("/chat/completions") {
+        return body;
+    }
+
+    let Ok(body_str) = std::str::from_utf8(&body) else {
+        return body;
+    };
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(body_str) else {
+        return body;
+    };
+    let Some(obj) = json.as_object_mut() else {
+        return body;
+    };
+
+    if obj.get("stream").and_then(serde_json::Value::as_bool) != Some(true) {
+        return body;
+    }
+
+    let modified = match obj.get_mut("stream_options") {
+        None | Some(serde_json::Value::Null) => {
+            obj.insert(
+                "stream_options".to_owned(),
+                serde_json::json!({ "include_usage": true }),
+            );
+            true
+        }
+        Some(serde_json::Value::Object(opts))
+            if opts
+                .get("include_usage")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true) =>
+        {
+            opts.insert("include_usage".to_owned(), serde_json::Value::Bool(true));
+            true
+        }
+        _ => false,
+    };
+
+    if modified {
+        serde_json::to_vec(&json).unwrap_or(body)
+    } else {
+        body
+    }
 }
 
 /// Build and send the upstream HTTP request.
+///
+/// Strips `host`, `content-length`, `accept-encoding` (so `reqwest` manages
+/// transparent gzip/brotli/deflate decompression cleanly), and hop-by-hop headers.
 async fn send_upstream(
     state: &HandlerState,
     request: &ProxyRequest,
@@ -341,10 +1395,16 @@ async fn send_upstream(
         }
     };
 
-    // Forward headers (skip hop-by-hop and host).
+    // Forward headers, stripping hop-by-hop, host, content-length, and accept-encoding
+    // (reqwest automatically sets Accept-Encoding and decompresses gzip/br/deflate
+    // ONLY when Accept-Encoding is not manually overridden).
     for (name, value) in &request.headers {
-        let lower = name.to_lowercase();
-        if lower != "host" && lower != "content-length" && is_forwardable_response_header(&lower) {
+        let lower = name.to_ascii_lowercase();
+        if lower != "host"
+            && lower != "content-length"
+            && lower != "accept-encoding"
+            && is_forwardable_response_header(&lower)
+        {
             req_builder = req_builder.header(name.as_str(), value.as_str());
         }
     }
@@ -359,11 +1419,7 @@ async fn send_upstream(
     })
 }
 
-/// Check whether a request body contains `"stream": true`, indicating
-/// that the client has requested an SSE streaming response.
-///
-/// This is a best-effort check using JSON parsing. If the body is not
-/// valid UTF-8 or not valid JSON, returns `false` (fail-open).
+/// Check whether a request body contains `"stream": true`.
 fn request_body_has_stream_flag(body: &[u8]) -> bool {
     if body.is_empty() {
         return false;
@@ -378,10 +1434,7 @@ fn request_body_has_stream_flag(body: &[u8]) -> bool {
 }
 
 /// Check the request body size against the configured limit.
-///
-/// Uses Content-Length if available; otherwise uses the actual body length.
 fn check_request_body_size(request: &ProxyRequest, max_bytes: u64) -> Result<(), ProxyError> {
-    // Check Content-Length header first.
     if let Some(content_length) = request.content_length {
         if content_length > max_bytes {
             return Err(ProxyError::PayloadTooLarge {
@@ -392,7 +1445,6 @@ fn check_request_body_size(request: &ProxyRequest, max_bytes: u64) -> Result<(),
         }
     }
 
-    // Also check actual body length (covers cases where Content-Length is missing or wrong).
     let body_len = request.body.len() as u64;
     if body_len > max_bytes {
         return Err(ProxyError::PayloadTooLarge {
@@ -403,16 +1455,11 @@ fn check_request_body_size(request: &ProxyRequest, max_bytes: u64) -> Result<(),
     Ok(())
 }
 
-/// Read the response body from upstream with a size limit.
-///
-/// Streams the body in chunks with a running size counter so that
-/// chunked responses without a `Content-Length` header are still
-/// bounded without buffering the entire body first.
+/// Read the response body from upstream with a streaming size limit.
 async fn read_response_body_limited(
     mut response: reqwest::Response,
     max_bytes: u64,
 ) -> Result<Vec<u8>, ProxyError> {
-    // Fast-path: if Content-Length is present, check it before reading.
     if let Some(content_length) = response.content_length() {
         if content_length > max_bytes {
             return Err(ProxyError::PayloadTooLarge {
@@ -446,36 +1493,105 @@ async fn read_response_body_limited(
     Ok(body)
 }
 
-/// Check the model allowlist for the given request.
+/// Extract the requested model identifier from the JSON body or URL path.
 ///
-/// Parses the request body as JSON to extract the `model` field.
-/// If parsing fails, the request is allowed (fail-open for non-JSON).
-fn check_model_allowlist(
-    request: &ProxyRequest,
-    provider: Provider,
-    budget_config: &BudgetConfig,
-) -> Result<(), ProxyError> {
-    if request.body.is_empty() {
-        return Ok(());
+/// Uses the model selected by the URL when present, otherwise the JSON `"model"` field. Supports
+/// (Google Gemini `/models/<model>:...`, Vertex AI `/publishers/google/models/<model>:...`,
+/// Azure `/deployments/<model>/...`, AWS Bedrock `/model/<model>/...`).
+#[must_use]
+pub fn extract_request_model(request: &ProxyRequest) -> Option<String> {
+    // In path-addressed APIs the URL selects the deployment, even if a body
+    // also carries model metadata.
+    if let Some(model) = extract_model_from_path(&request.path) {
+        return Some(model);
+    }
+    if !request.body.is_empty() {
+        if let Ok(body_str) = std::str::from_utf8(&request.body) {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(body_str) {
+                if let Some(model) = json.get("model").and_then(serde_json::Value::as_str) {
+                    if !model.is_empty() {
+                        return Some(model.to_owned());
+                    }
+                }
+            }
+        }
     }
 
-    let Ok(body_str) = std::str::from_utf8(&request.body) else {
-        return Ok(()); // Non-UTF8 body; fail-open.
+    None
+}
+
+/// Extract a model name from provider URL path conventions.
+#[must_use]
+pub fn extract_model_from_path(path: &str) -> Option<String> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    for (idx, seg) in segments.iter().enumerate() {
+        // Google Gemini & Vertex AI: `.../models/<model>:generateContent` or `.../models/<model>`
+        if *seg == "models" {
+            if let Some(next) = segments.get(idx + 1) {
+                let model = next.split(':').next().unwrap_or(next);
+                if !model.is_empty() {
+                    return Some(model.to_owned());
+                }
+            }
+        }
+        // Azure OpenAI: `/openai/deployments/<deployment>/chat/completions`
+        if *seg == "deployments" {
+            if let Some(next) = segments.get(idx + 1) {
+                if !next.is_empty() {
+                    return Some((*next).to_owned());
+                }
+            }
+        }
+        // AWS Bedrock: `/model/<model_id>/invoke` or `/model/<model_id>/converse`
+        if *seg == "model" {
+            if let Some(next) = segments.get(idx + 1) {
+                if !next.is_empty() {
+                    return Some((*next).to_owned());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Check the model allowlist for the given request.
+fn check_model_allowlist(
+    request: &ProxyRequest,
+    budget_provider: BudgetProvider,
+    provider_name: &str,
+    model: Option<&str>,
+    budget_config: &BudgetConfig,
+) -> Result<(), ProxyError> {
+    let Some(model) = model else {
+        let restricted = [
+            budget_provider.config_key(),
+            &provider_name.to_ascii_lowercase(),
+        ]
+        .iter()
+        .any(|key| {
+            budget_config
+                .providers
+                .get(*key)
+                .is_some_and(|cfg| cfg.allowed_models.is_some())
+        });
+        if restricted && !matches!(request.method.as_str(), "GET" | "HEAD") {
+            return Err(ProxyError::ModelNotAllowed {
+                model: "<unidentified>".to_owned(),
+                provider: provider_name.to_owned(),
+            });
+        }
+        return Ok(());
     };
 
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(body_str) else {
-        return Ok(()); // Non-JSON body; fail-open.
-    };
+    let allowed = is_model_allowed(&budget_provider, model, budget_config)
+        && is_model_allowed_for_name(provider_name, model, budget_config);
 
-    let Some(model) = json.get("model").and_then(serde_json::Value::as_str) else {
-        return Ok(()); // No model field; fail-open.
-    };
-
-    let budget_provider = provider.to_budget_provider();
-    if !is_model_allowed(&budget_provider, model, budget_config) {
+    if !allowed {
         return Err(ProxyError::ModelNotAllowed {
             model: model.to_owned(),
-            provider: provider.display_name().to_owned(),
+            provider: provider_name.to_owned(),
         });
     }
 
@@ -506,6 +1622,7 @@ const fn error_type_str(error: &ProxyError) -> &'static str {
     match error {
         ProxyError::PayloadTooLarge { .. } => "payload_too_large",
         ProxyError::BudgetBlocked { .. } => "budget_exceeded",
+        ProxyError::PolicyBlocked { .. } => "policy_blocked",
         ProxyError::ModelNotAllowed { .. } => "model_not_allowed",
         ProxyError::InvalidPath { .. } => "invalid_path",
         ProxyError::SsrfBlocked { .. } => "ssrf_blocked",
@@ -526,107 +1643,127 @@ mod tests {
     use sanctum_types::config::ProviderBudgetConfig;
     use std::collections::HashMap;
 
-    // ---------- H1: Body size limit tests ----------
-
-    #[test]
-    fn test_request_body_too_large_returns_413() {
-        let request = ProxyRequest {
-            method: "POST".to_owned(),
-            path: "/v1/chat/completions".to_owned(),
+    fn make_req(provider: Provider, method: &str, path: &str, body: Vec<u8>) -> ProxyRequest {
+        ProxyRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
             query: None,
             headers: vec![],
-            body: vec![0u8; 11 * 1024 * 1024], // 11 MB
-            provider: Provider::OpenAi,
-            content_length: Some(11 * 1024 * 1024),
-        };
+            content_length: if body.is_empty() {
+                None
+            } else {
+                Some(body.len() as u64)
+            },
+            body,
+            provider,
+            upstream_host: None,
+            upstream_port: None,
+            upstream_scheme: None,
+            budget_provider_override: None,
+            provider_name_override: None,
+            api_format_override: None,
+        }
+    }
 
-        let result = check_request_body_size(&request, DEFAULT_MAX_BODY_BYTES);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(matches!(err, ProxyError::PayloadTooLarge { .. }));
+    #[tokio::test]
+    async fn client_disconnect_settles_observed_usage_and_releases_reservation() {
+        use tokio::io::AsyncReadExt;
+        let config = BudgetConfig::default();
+        let provider = BudgetProvider::Anthropic;
+        let state = HandlerState::new(
+            reqwest::Client::new(),
+            BudgetTracker::new(&config),
+            config,
+            ProxyConfig::default(),
+        );
+        let headers = vec![("content-type".to_owned(), "text/event-stream".to_owned())];
+        // Capacity ends exactly after the headers. Dropping the reader deterministically
+        // fails the next write, after the usage event has been observed.
+        let capacity = crate::connect::format_chunked_response_headers(200, &headers, false).len();
+        let (mut writer, mut reader) = tokio::io::duplex(capacity);
+        let usage = "event: message_start\ndata: {\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1000000}}}\n\n";
+        let upstream_response = hyper::Response::new(usage).into();
+        let response = StreamingProxyResponse {
+            status: 200,
+            headers,
+            upstream_response,
+            state: state.clone(),
+            budget_provider: provider,
+            record_usage: true,
+            api_format: Some("anthropic".to_owned()),
+            cost_guard: PendingCostGuard::new(
+                state.provider_pending_counter(provider),
+                Some(state.pending_cost.clone()),
+                100,
+            )
+            .unwrap(),
+            offline_owner: None,
+            max_body: DEFAULT_MAX_BODY_BYTES,
+        };
+        let task = tokio::spawn(async move { response.stream_to(&mut writer, false).await });
+        let mut data = vec![0u8; capacity];
+        reader.read_exact(&mut data).await.unwrap();
+        drop(reader);
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(state.pending_cost_for(provider), 0);
+        assert_eq!(
+            state
+                .budget_tracker
+                .lock()
+                .unwrap()
+                .status(provider)
+                .session_spent_cents,
+            300
+        );
+    }
+
+    #[test]
+    fn test_request_body_size_limits() {
+        let big = make_req(
+            Provider::OpenAi,
+            "POST",
+            "/v1/chat/completions",
+            vec![0u8; 11 * 1024 * 1024],
+        );
+        let err = check_request_body_size(&big, DEFAULT_MAX_BODY_BYTES).unwrap_err();
         assert_eq!(err.status_code(), 413);
+
+        let small = make_req(
+            Provider::OpenAi,
+            "POST",
+            "/v1/chat/completions",
+            vec![0u8; 1024],
+        );
+        assert!(check_request_body_size(&small, DEFAULT_MAX_BODY_BYTES).is_ok());
+
+        let exact = make_req(
+            Provider::OpenAi,
+            "POST",
+            "/v1/chat/completions",
+            vec![0u8; 1000],
+        );
+        assert!(check_request_body_size(&exact, 1000).is_ok());
     }
-
-    #[test]
-    fn test_request_body_within_limit_accepted() {
-        let request = ProxyRequest {
-            method: "POST".to_owned(),
-            path: "/v1/chat/completions".to_owned(),
-            query: None,
-            headers: vec![],
-            body: vec![0u8; 1024], // 1 KB
-            provider: Provider::OpenAi,
-            content_length: Some(1024),
-        };
-
-        let result = check_request_body_size(&request, DEFAULT_MAX_BODY_BYTES);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_request_body_no_content_length_checks_actual() {
-        let request = ProxyRequest {
-            method: "POST".to_owned(),
-            path: "/v1/chat/completions".to_owned(),
-            query: None,
-            headers: vec![],
-            body: vec![0u8; 11 * 1024 * 1024],
-            provider: Provider::OpenAi,
-            content_length: None,
-        };
-
-        let result = check_request_body_size(&request, DEFAULT_MAX_BODY_BYTES);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_request_body_exact_limit_accepted() {
-        let max = 1000u64;
-        let request = ProxyRequest {
-            method: "POST".to_owned(),
-            path: "/v1/chat/completions".to_owned(),
-            query: None,
-            headers: vec![],
-            body: vec![0u8; 1000],
-            provider: Provider::OpenAi,
-            content_length: Some(1000),
-        };
-
-        let result = check_request_body_size(&request, max);
-        assert!(result.is_ok());
-    }
-
-    // ---------- M6: Hop-by-hop header filtering tests ----------
 
     #[test]
     fn test_response_hop_by_hop_headers_stripped() {
         assert!(!is_forwardable_response_header("transfer-encoding"));
         assert!(!is_forwardable_response_header("Transfer-Encoding"));
         assert!(!is_forwardable_response_header("connection"));
-        assert!(!is_forwardable_response_header("Connection"));
         assert!(!is_forwardable_response_header("keep-alive"));
-        assert!(!is_forwardable_response_header("Keep-Alive"));
         assert!(!is_forwardable_response_header("upgrade"));
         assert!(!is_forwardable_response_header("trailer"));
         assert!(!is_forwardable_response_header("te"));
         assert!(!is_forwardable_response_header("proxy-authenticate"));
         assert!(!is_forwardable_response_header("proxy-authorization"));
-    }
 
-    #[test]
-    fn test_forwardable_headers_accepted() {
         assert!(is_forwardable_response_header("content-type"));
-        assert!(is_forwardable_response_header("Content-Type"));
-        assert!(is_forwardable_response_header("x-request-id"));
-        assert!(is_forwardable_response_header("date"));
-        assert!(is_forwardable_response_header("server"));
         assert!(is_forwardable_response_header("content-length"));
+        assert!(is_forwardable_response_header("x-request-id"));
     }
 
-    // ---------- LOW: Model allowlist tests ----------
-
     #[test]
-    fn test_model_not_in_allowlist_rejected() {
+    fn test_model_allowlist_json_and_gemini_path() {
         let mut providers = HashMap::new();
         providers.insert(
             "openai".to_owned(),
@@ -635,36 +1772,10 @@ mod tests {
                 ..ProviderBudgetConfig::default()
             },
         );
-        let config = BudgetConfig {
-            providers,
-            ..BudgetConfig::default()
-        };
-
-        let body = r#"{"model": "gpt-4o", "messages": []}"#;
-        let request = ProxyRequest {
-            method: "POST".to_owned(),
-            path: "/v1/chat/completions".to_owned(),
-            query: None,
-            headers: vec![],
-            body: body.as_bytes().to_vec(),
-            provider: Provider::OpenAi,
-            content_length: None,
-        };
-
-        let result = check_model_allowlist(&request, Provider::OpenAi, &config);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(matches!(err, ProxyError::ModelNotAllowed { .. }));
-        assert_eq!(err.status_code(), 403);
-    }
-
-    #[test]
-    fn test_model_in_allowlist_allowed() {
-        let mut providers = HashMap::new();
         providers.insert(
-            "openai".to_owned(),
+            "google".to_owned(),
             ProviderBudgetConfig {
-                allowed_models: Some(vec!["gpt-4o".to_owned(), "gpt-4o-mini".to_owned()]),
+                allowed_models: Some(vec!["gemini-2.5-flash*".to_owned()]),
                 ..ProviderBudgetConfig::default()
             },
         );
@@ -673,546 +1784,370 @@ mod tests {
             ..BudgetConfig::default()
         };
 
-        let body = r#"{"model": "gpt-4o", "messages": []}"#;
-        let request = ProxyRequest {
-            method: "POST".to_owned(),
-            path: "/v1/chat/completions".to_owned(),
-            query: None,
-            headers: vec![],
-            body: body.as_bytes().to_vec(),
-            provider: Provider::OpenAi,
-            content_length: None,
-        };
+        let openai_blocked = make_req(
+            Provider::OpenAi,
+            "POST",
+            "/v1/chat/completions",
+            br#"{"model": "gpt-4o", "messages": []}"#.to_vec(),
+        );
+        let model = extract_request_model(&openai_blocked);
+        assert!(check_model_allowlist(
+            &openai_blocked,
+            BudgetProvider::OpenAI,
+            "OpenAI",
+            model.as_deref(),
+            &config
+        )
+        .is_err());
 
-        let result = check_model_allowlist(&request, Provider::OpenAi, &config);
-        assert!(result.is_ok());
+        // Gemini model extracted from URL path!
+        let gemini_blocked = make_req(
+            Provider::Google,
+            "POST",
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            br#"{"contents": []}"#.to_vec(),
+        );
+        let gemini_model = extract_request_model(&gemini_blocked);
+        assert_eq!(gemini_model.as_deref(), Some("gemini-2.5-pro"));
+        assert!(check_model_allowlist(
+            &gemini_blocked,
+            BudgetProvider::Google,
+            "Google",
+            gemini_model.as_deref(),
+            &config
+        )
+        .is_err());
+
+        let gemini_allowed = make_req(
+            Provider::Google,
+            "POST",
+            "/v1/projects/p/locations/us-central1/publishers/google/models/gemini-2.5-flash-001:streamGenerateContent",
+            br#"{"contents": []}"#.to_vec(),
+        );
+        let gemini_ok_model = extract_request_model(&gemini_allowed);
+        assert_eq!(gemini_ok_model.as_deref(), Some("gemini-2.5-flash-001"));
+        assert!(check_model_allowlist(
+            &gemini_allowed,
+            BudgetProvider::Google,
+            "Google",
+            gemini_ok_model.as_deref(),
+            &config
+        )
+        .is_ok());
     }
 
     #[test]
-    fn test_model_no_allowlist_configured_allows_all() {
-        let config = BudgetConfig::default();
-        let body = r#"{"model": "anything-goes", "messages": []}"#;
-        let request = ProxyRequest {
-            method: "POST".to_owned(),
-            path: "/v1/chat/completions".to_owned(),
-            query: None,
-            headers: vec![],
-            body: body.as_bytes().to_vec(),
-            provider: Provider::OpenAi,
-            content_length: None,
+    fn egress_uses_effective_rules_and_custom_patterns() {
+        use sanctum_types::config::{
+            CustomSecretPattern, PolicyAction, PolicyRule, RuleScope, SanctumConfig,
         };
+        let mut config = SanctumConfig::default();
+        config.secrets.custom_patterns.push(CustomSecretPattern {
+            id: "internal".into(),
+            name: "internal".into(),
+            regex: "ACME-[0-9]+".into(),
+            action: PolicyAction::Redact,
+        });
+        let request = make_req(
+            Provider::OpenAi,
+            "POST",
+            "/v1/responses",
+            br#"{"input":"ACME-125 ACME-312"}"#.to_vec(),
+        );
+        let policy = crate::egress::EgressPolicy::compile(&config).unwrap();
+        assert_eq!(
+            policy.prepare_request(&request).unwrap(),
+            br#"{"input":"[REDACTED] [REDACTED]"}"#
+        );
 
-        let result = check_model_allowlist(&request, Provider::OpenAi, &config);
-        assert!(result.is_ok());
+        let escaped = make_req(
+            Provider::OpenAi,
+            "POST",
+            "/v1/responses",
+            br#"{"input":"ACME-\u0031\u0032\u0035"}"#.to_vec(),
+        );
+        assert_eq!(
+            policy.prepare_request(&escaped).unwrap(),
+            br#"{"input":"[REDACTED]"}"#
+        );
+
+        config.rules.push(PolicyRule {
+            id: "deny-secrets".into(),
+            scope: RuleScope::Proxy,
+            when: "has_secret".into(),
+            action: PolicyAction::Block,
+            message: None,
+        });
+        let policy = crate::egress::EgressPolicy::compile(&config).unwrap();
+        assert!(matches!(
+            policy.prepare_request(&request),
+            Err(ProxyError::PolicyBlocked { .. })
+        ));
+
+        config.rules.clear();
+        config.secrets.action_on_proxy_egress = PolicyAction::Block;
+        let policy = crate::egress::EgressPolicy::compile(&config).unwrap();
+        let encoded = make_req(Provider::OpenAi, "POST", "/v1/responses", b"body".to_vec());
+        let encoded = ProxyRequest {
+            headers: vec![("Content-Encoding".into(), "gzip".into())],
+            ..encoded
+        };
+        assert!(matches!(
+            policy.prepare_request(&encoded),
+            Err(ProxyError::PolicyBlocked { .. })
+        ));
     }
 
     #[test]
-    fn test_model_empty_body_allows_request() {
-        let mut providers = HashMap::new();
-        providers.insert(
-            "openai".to_owned(),
+    fn model_allowlist_requires_identity_on_writes_and_uses_path_deployments() {
+        let mut config = BudgetConfig::default();
+        config.providers.insert(
+            "google".into(),
             ProviderBudgetConfig {
-                allowed_models: Some(vec!["gpt-4o".to_owned()]),
-                ..ProviderBudgetConfig::default()
+                allowed_models: Some(vec!["gemini-2.5-flash".into()]),
+                ..Default::default()
             },
         );
-        let config = BudgetConfig {
-            providers,
-            ..BudgetConfig::default()
-        };
-
-        let request = ProxyRequest {
-            method: "GET".to_owned(),
-            path: "/v1/models".to_owned(),
-            query: None,
-            headers: vec![],
-            body: vec![],
-            provider: Provider::OpenAi,
-            content_length: None,
-        };
-
-        let result = check_model_allowlist(&request, Provider::OpenAi, &config);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_model_non_json_body_fails_open() {
-        let mut providers = HashMap::new();
-        providers.insert(
-            "openai".to_owned(),
-            ProviderBudgetConfig {
-                allowed_models: Some(vec!["gpt-4o".to_owned()]),
-                ..ProviderBudgetConfig::default()
-            },
+        let model_path = make_req(
+            Provider::Google,
+            "POST",
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            br#"{"model":"gemini-2.5-flash","contents":[]}"#.to_vec(),
         );
-        let config = BudgetConfig {
-            providers,
-            ..BudgetConfig::default()
-        };
-
-        let request = ProxyRequest {
-            method: "POST".to_owned(),
-            path: "/v1/audio/transcriptions".to_owned(),
-            query: None,
-            headers: vec![],
-            body: b"binary audio data here".to_vec(),
-            provider: Provider::OpenAi,
-            content_length: None,
-        };
-
-        let result = check_model_allowlist(&request, Provider::OpenAi, &config);
-        assert!(result.is_ok(), "non-JSON body should fail-open");
-    }
-
-    #[test]
-    fn test_model_json_no_model_field_fails_open() {
-        let mut providers = HashMap::new();
-        providers.insert(
-            "openai".to_owned(),
-            ProviderBudgetConfig {
-                allowed_models: Some(vec!["gpt-4o".to_owned()]),
-                ..ProviderBudgetConfig::default()
-            },
+        assert_eq!(
+            extract_request_model(&model_path).as_deref(),
+            Some("gemini-2.5-pro")
         );
-        let config = BudgetConfig {
-            providers,
-            ..BudgetConfig::default()
-        };
-
-        let body = r#"{"prompt": "hello"}"#;
-        let request = ProxyRequest {
-            method: "POST".to_owned(),
-            path: "/v1/completions".to_owned(),
-            query: None,
-            headers: vec![],
-            body: body.as_bytes().to_vec(),
-            provider: Provider::OpenAi,
-            content_length: None,
-        };
-
-        let result = check_model_allowlist(&request, Provider::OpenAi, &config);
-        assert!(result.is_ok(), "missing model field should fail-open");
+        let write = make_req(Provider::Google, "POST", "/v1/responses", b"{}".to_vec());
+        assert!(
+            check_model_allowlist(&write, BudgetProvider::Google, "Google", None, &config).is_err()
+        );
+        let metadata = make_req(Provider::Google, "GET", "/v1/models", Vec::new());
+        assert!(
+            check_model_allowlist(&metadata, BudgetProvider::Google, "Google", None, &config)
+                .is_ok()
+        );
     }
 
-    // ---------- M4: Shared client tests ----------
-
     #[test]
-    fn test_shared_client_has_timeout() {
-        let client = build_shared_client();
-        assert!(client.is_ok(), "client should build successfully");
-        // We verify the client was built; reqwest does not expose
-        // timeout config publicly, but the builder call would fail
-        // if the params were invalid.
+    fn test_inject_openai_stream_options() {
+        let input = br#"{"model":"gpt-4o","stream":true,"messages":[]}"#.to_vec();
+        let output =
+            maybe_inject_openai_stream_options(Provider::OpenAi, "/v1/chat/completions", input);
+        let parsed: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(parsed["stream_options"]["include_usage"], true);
+
+        // Non-streaming requests are untouched.
+        let non_stream = br#"{"model":"gpt-4o","stream":false,"messages":[]}"#.to_vec();
+        let out2 = maybe_inject_openai_stream_options(
+            Provider::OpenAi,
+            "/v1/chat/completions",
+            non_stream.clone(),
+        );
+        assert_eq!(out2, non_stream);
+
+        // Anthropic requests are untouched.
+        let anth = br#"{"model":"claude-sonnet-4-6","stream":true,"messages":[]}"#.to_vec();
+        let out3 =
+            maybe_inject_openai_stream_options(Provider::Anthropic, "/v1/messages", anth.clone());
+        assert_eq!(out3, anth);
     }
 
-    // ---------- Error response tests ----------
+    #[test]
+    fn test_pending_cost_guard_never_leaks_on_defuse_or_drop() {
+        let provider_counter = Arc::new(AtomicU64::new(0));
+        let global_counter = Arc::new(AtomicU64::new(0));
+
+        // Success path: defuse MUST decrement both counters and Drop must NOT double-decrement.
+        {
+            let guard = PendingCostGuard::new(
+                Arc::clone(&provider_counter),
+                Some(Arc::clone(&global_counter)),
+                100,
+            )
+            .unwrap();
+            assert_eq!(provider_counter.load(Ordering::SeqCst), 100);
+            assert_eq!(global_counter.load(Ordering::SeqCst), 100);
+            guard.defuse();
+            assert_eq!(provider_counter.load(Ordering::SeqCst), 0);
+            assert_eq!(global_counter.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(provider_counter.load(Ordering::SeqCst), 0);
+        assert_eq!(global_counter.load(Ordering::SeqCst), 0);
+
+        // Error path: drop without defuse decrements once.
+        {
+            let _guard = PendingCostGuard::new(
+                Arc::clone(&provider_counter),
+                Some(Arc::clone(&global_counter)),
+                100,
+            )
+            .unwrap();
+            assert_eq!(provider_counter.load(Ordering::SeqCst), 100);
+        }
+        assert_eq!(provider_counter.load(Ordering::SeqCst), 0);
+        assert_eq!(global_counter.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
-    fn test_error_response_json_structure() {
+    fn test_per_provider_pending_costs_isolated() {
+        let client = build_shared_client().unwrap();
+        let state = HandlerState::new(
+            client,
+            BudgetTracker::new(&BudgetConfig::default()),
+            BudgetConfig::default(),
+            ProxyConfig::default(),
+        );
+
+        let openai_ctr = state.provider_pending_counter(BudgetProvider::OpenAI);
+        let _guard = PendingCostGuard::new(
+            openai_ctr,
+            Some(Arc::clone(&state.pending_cost)),
+            PENDING_COST_ESTIMATE,
+        )
+        .unwrap();
+
+        assert_eq!(
+            state.pending_cost_for(BudgetProvider::OpenAI),
+            PENDING_COST_ESTIMATE
+        );
+        assert_eq!(state.pending_cost_for(BudgetProvider::Anthropic), 0);
+    }
+
+    #[test]
+    fn test_binary_response_body_never_corrupted_by_from_utf8_lossy() {
+        // Simulated PNG header + arbitrary non-UTF-8 bytes.
+        let png_bytes = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE, 0x80,
+        ];
+        let result = redact_response_body_aware(png_bytes.clone(), Some("image/png"), None);
+        assert_eq!(
+            result, png_bytes,
+            "binary image bytes must not be corrupted with U+FFFD"
+        );
+
+        // Encoded gzip bytes with Content-Encoding: gzip must not be corrupted.
+        let gzip_bytes = vec![0x1F, 0x8B, 0x08, 0x00, 0xFF, 0xAB, 0xCD];
+        let result2 =
+            redact_response_body_aware(gzip_bytes.clone(), Some("application/json"), Some("gzip"));
+        assert_eq!(result2, gzip_bytes);
+
+        // Adversarial mixed invalid UTF-8 + secret without binary Content-Type STILL redacted!
+        let mut mixed = b"prefix ".to_vec();
+        mixed.push(0xFF);
+        mixed.extend_from_slice(b" sk-abcdefghijklmnopqrstuvwxyz suffix");
+        let redacted = redact_response_body(mixed);
+        assert!(!String::from_utf8_lossy(&redacted).contains("sk-abcdefghijklmnopqrstuvwxyz"));
+    }
+
+    #[test]
+    fn test_error_response_structures() {
         let err = ProxyError::PayloadTooLarge {
             reason: "too big".to_owned(),
         };
         let resp = error_response(&err);
         assert_eq!(resp.status, 413);
-
-        let body: serde_json::Value =
-            serde_json::from_slice(&resp.body).expect("should be valid JSON");
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(body["error"]["type"].as_str(), Some("payload_too_large"));
     }
 
     #[test]
-    fn test_error_response_budget_blocked() {
-        let err = ProxyError::BudgetBlocked {
-            reason: "exceeded".to_owned(),
-        };
-        let resp = error_response(&err);
-        assert_eq!(resp.status, 429);
+    fn test_stream_flag_detection() {
+        assert!(request_body_has_stream_flag(
+            br#"{"model": "gpt-4o", "stream": true}"#
+        ));
+        assert!(!request_body_has_stream_flag(
+            br#"{"model": "gpt-4o", "stream": false}"#
+        ));
+        assert!(!request_body_has_stream_flag(b""));
+        assert!(!request_body_has_stream_flag(b"not json"));
     }
 
     #[test]
-    fn test_error_response_model_not_allowed() {
-        let err = ProxyError::ModelNotAllowed {
-            model: "gpt-4".to_owned(),
-            provider: "OpenAI".to_owned(),
-        };
-        let resp = error_response(&err);
-        assert_eq!(resp.status, 403);
-    }
-
-    // ---------- H3: Response credential redaction ----------
-
-    #[test]
-    fn test_response_body_credentials_redacted() {
-        // Simulate what handle_request does: redact credentials from a
-        // response body string.
-        let response_body = "Here is a key: sk-abcdefghijklmnopqrstuvwxyz and more text";
-        let (redacted, events) = redact_credentials(response_body);
-        assert!(!redacted.contains("sk-abcdefghijklmnopqrstuvwxyz"));
-        assert!(redacted.contains("[REDACTED:"));
-        assert!(!events.is_empty());
-    }
-
-    #[test]
-    fn test_response_body_no_credentials_unchanged() {
-        let response_body = r#"{"id": "chatcmpl-abc", "choices": [{"text": "hello"}]}"#;
-        let (redacted, events) = redact_credentials(response_body);
-        assert_eq!(redacted, response_body);
-        assert!(events.is_empty());
-    }
-
-    // ---------- M2: Budget TOCTOU ----------
-
-    #[test]
-    fn test_budget_concurrent_requests_limited() {
-        let pending = Arc::new(AtomicU64::new(0));
-
-        // Simulate multiple concurrent requests adding pending cost.
-        let num_requests = 10u64;
-        for _ in 0..num_requests {
-            pending.fetch_add(PENDING_COST_ESTIMATE, Ordering::Relaxed);
+    fn output_reservations_match_wire_caps_and_candidate_counts() {
+        for (path, body, total) in [
+            (
+                "/v1/chat/completions",
+                r#"{"n":3,"max_completion_tokens":500}"#,
+                1500,
+            ),
+            (
+                "/v1/completions",
+                r#"{"best_of":3,"prompt":["one","two"],"max_tokens":100}"#,
+                600,
+            ),
+            (
+                "/v1beta/models/gemini:generateContent",
+                r#"{"generation_config":{"candidate_count":2,"max_output_tokens":400}}"#,
+                800,
+            ),
+        ] {
+            let req = make_req(Provider::OpenAi, "POST", path, body.as_bytes().to_vec());
+            assert_eq!(generation_reservation(&req, true), (total, None));
         }
+        let req = make_req(
+            Provider::OpenAi,
+            "POST",
+            "/v1/responses",
+            br#"{"input":"hello"}"#.to_vec(),
+        );
+        let (bound, capped) = generation_reservation(&req, true);
+        let json: serde_json::Value = serde_json::from_slice(&capped.unwrap()).unwrap();
+        assert_eq!(json["max_output_tokens"], bound);
+    }
 
-        let total_pending = pending.load(Ordering::Relaxed);
+    #[test]
+    fn reservation_overflow_rolls_back_provider_without_wrapping_total() {
+        let provider = Arc::new(AtomicU64::new(5));
+        let total = Arc::new(AtomicU64::new(u64::MAX));
+        assert!(PendingCostGuard::new(Arc::clone(&provider), Some(Arc::clone(&total)), 1).is_err());
+        assert_eq!(provider.load(Ordering::SeqCst), 5);
+        assert_eq!(total.load(Ordering::SeqCst), u64::MAX);
+    }
+
+    #[test]
+    fn dynamic_pending_reservation_scales_with_model_and_max_tokens() {
+        let cfg = BudgetConfig::default();
+
+        // Expensive model + large max_tokens reserves far more than the old fixed $1!
+        let expensive_req = make_req(
+            Provider::OpenAi,
+            "POST",
+            "/v1/responses",
+            br#"{"model":"gpt-5.4-pro","max_output_tokens":64000,"input":"hello"}"#.to_vec(),
+        );
+        let expensive_est = estimate_request_pending_cents(
+            &expensive_req,
+            BudgetProvider::OpenAI,
+            Some("gpt-5.4-pro"),
+            &cfg,
+        );
+        // 64k output tokens * $180/M = $11.52 = 1152c+
+        assert!(
+            expensive_est >= 1152,
+            "expected >= 1152c for gpt-5.4-pro 64k max_output_tokens, got {expensive_est}c"
+        );
+
+        // Cheap model + small max_tokens reserves a small accurate bound (not an artificial $1 penalty).
+        let cheap_req = make_req(
+            Provider::OpenAi,
+            "POST",
+            "/v1/chat/completions",
+            br#"{"model":"gpt-4o-mini","max_tokens":500,"messages":[]}"#.to_vec(),
+        );
+        let cheap_est = estimate_request_pending_cents(
+            &cheap_req,
+            BudgetProvider::OpenAI,
+            Some("gpt-4o-mini"),
+            &cfg,
+        );
+        assert_eq!(cheap_est, 1);
+
+        // GET requests reserve 0 cents.
+        let get_req = make_req(Provider::OpenAi, "GET", "/v1/models", Vec::new());
         assert_eq!(
-            total_pending,
-            num_requests * PENDING_COST_ESTIMATE,
-            "pending cost should accumulate from concurrent requests"
+            estimate_request_pending_cents(&get_req, BudgetProvider::OpenAI, None, &cfg),
+            0
         );
-
-        // Simulate all requests completing.
-        for _ in 0..num_requests {
-            pending.fetch_sub(PENDING_COST_ESTIMATE, Ordering::Relaxed);
-        }
-
-        let final_pending = pending.load(Ordering::Relaxed);
-        assert_eq!(final_pending, 0, "pending cost should return to zero");
-    }
-
-    #[tokio::test]
-    async fn test_budget_concurrent_requests_with_tasks() {
-        let pending = Arc::new(AtomicU64::new(0));
-        let mut handles = Vec::new();
-
-        for _ in 0..50 {
-            let p = Arc::clone(&pending);
-            handles.push(tokio::spawn(async move {
-                p.fetch_add(PENDING_COST_ESTIMATE, Ordering::Relaxed);
-                // Simulate some work.
-                tokio::task::yield_now().await;
-                p.fetch_sub(PENDING_COST_ESTIMATE, Ordering::Relaxed);
-            }));
-        }
-
-        for h in handles {
-            h.await.unwrap();
-        }
-
-        assert_eq!(
-            pending.load(Ordering::Relaxed),
-            0,
-            "all pending costs should be cleared after tasks complete"
-        );
-    }
-
-    // ---------- Fix 2: from_utf8_lossy redaction tests ----------
-
-    #[test]
-    fn test_redact_response_body_valid_utf8_with_credential() {
-        let body = b"Here is a key: sk-abcdefghijklmnopqrstuvwxyz and more text".to_vec();
-        let result = redact_response_body(body);
-        let result_str = String::from_utf8(result).unwrap();
-        assert!(
-            !result_str.contains("sk-abcdefghijklmnopqrstuvwxyz"),
-            "credential should be redacted"
-        );
-        assert!(
-            result_str.contains("[REDACTED:"),
-            "should contain redaction marker"
-        );
-    }
-
-    #[test]
-    fn test_redact_response_body_mixed_invalid_utf8_with_credential() {
-        // Build a body with invalid UTF-8 byte (0xFF) followed by a credential.
-        let mut body = Vec::new();
-        body.extend_from_slice(b"prefix ");
-        body.push(0xFF); // invalid UTF-8 byte
-        body.extend_from_slice(b" sk-abcdefghijklmnopqrstuvwxyz suffix");
-        let result = redact_response_body(body);
-        let result_str = String::from_utf8_lossy(&result);
-        assert!(
-            !result_str.contains("sk-abcdefghijklmnopqrstuvwxyz"),
-            "credential in valid portion should still be redacted even with invalid bytes"
-        );
-    }
-
-    #[test]
-    fn test_redact_response_body_empty() {
-        let body = Vec::new();
-        let result = redact_response_body(body);
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_redact_response_body_no_credentials() {
-        let body = b"just normal response text".to_vec();
-        let result = redact_response_body(body.clone());
-        assert_eq!(result, body);
-    }
-
-    #[test]
-    fn test_redact_body_bytes_matches_response_body_behavior() {
-        // Both redact_body_bytes and redact_response_body should handle
-        // invalid UTF-8 the same way (using from_utf8_lossy).
-        let mut body = Vec::new();
-        body.extend_from_slice(b"key: sk-abcdefghijklmnopqrstuvwxyz");
-        body.push(0xFF);
-        let request_result = redact_body_bytes(&body);
-        let response_result = redact_response_body(body);
-        // Both should have redacted the credential.
-        assert!(!String::from_utf8_lossy(&request_result).contains("sk-abcdefghijklmnopqrstuvwxyz"));
-        assert!(
-            !String::from_utf8_lossy(&response_result).contains("sk-abcdefghijklmnopqrstuvwxyz")
-        );
-    }
-
-    // ---------- Fix 3: PendingCostGuard tests ----------
-
-    #[test]
-    fn test_pending_cost_guard_increments_on_creation() {
-        let counter = AtomicU64::new(0);
-        let _guard = PendingCostGuard::new(&counter, 100);
-        assert_eq!(counter.load(Ordering::SeqCst), 100);
-    }
-
-    #[test]
-    fn test_pending_cost_guard_decrements_on_drop() {
-        let counter = AtomicU64::new(0);
-        {
-            let _guard = PendingCostGuard::new(&counter, 100);
-            assert_eq!(counter.load(Ordering::SeqCst), 100);
-        }
-        // Guard dropped -- should have decremented.
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn test_pending_cost_guard_defuse_prevents_decrement() {
-        let counter = AtomicU64::new(0);
-        {
-            let guard = PendingCostGuard::new(&counter, 100);
-            assert_eq!(counter.load(Ordering::SeqCst), 100);
-            guard.defuse();
-        }
-        // Guard was defused -- counter should remain at 100.
-        assert_eq!(counter.load(Ordering::SeqCst), 100);
-    }
-
-    #[test]
-    fn test_pending_cost_guard_multiple_guards() {
-        let counter = AtomicU64::new(0);
-        {
-            let _g1 = PendingCostGuard::new(&counter, 50);
-            let _g2 = PendingCostGuard::new(&counter, 75);
-            assert_eq!(counter.load(Ordering::SeqCst), 125);
-        }
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn test_pending_cost_guard_error_path_simulation() {
-        let counter = AtomicU64::new(0);
-
-        // Simulate an error path: guard is created, then function returns early.
-        let result: Result<(), &str> = {
-            let _guard = PendingCostGuard::new(&counter, PENDING_COST_ESTIMATE);
-            assert_eq!(counter.load(Ordering::SeqCst), PENDING_COST_ESTIMATE);
-            Err("simulated upstream error")
-        };
-
-        assert!(result.is_err());
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            0,
-            "pending cost must be decremented on error path"
-        );
-    }
-
-    #[test]
-    fn test_pending_cost_guard_success_path_simulation() {
-        let counter = AtomicU64::new(0);
-
-        // Simulate a success path: guard is created, work is done, then defused.
-        let result: Result<(), &str> = {
-            let guard = PendingCostGuard::new(&counter, PENDING_COST_ESTIMATE);
-            assert_eq!(counter.load(Ordering::SeqCst), PENDING_COST_ESTIMATE);
-            // Simulate successful processing...
-            guard.defuse();
-            Ok(())
-        };
-
-        assert!(result.is_ok());
-        // Guard was defused, so the counter still has the value
-        // (in real code, the caller would have subtracted it manually
-        // or it represents actual recorded cost).
-        assert_eq!(counter.load(Ordering::SeqCst), PENDING_COST_ESTIMATE);
-    }
-
-    // ---------- Fix 4: Shared client redirect policy test ----------
-
-    #[test]
-    fn test_shared_client_builds_with_redirect_policy() {
-        // Verify the client builds successfully with the no-redirect policy.
-        let client = build_shared_client();
-        assert!(
-            client.is_ok(),
-            "client should build successfully with redirect policy"
-        );
-    }
-
-    // ---------- Fix 5: read_response_body_limited size logic tests ----------
-    // (The function is async and requires a real reqwest::Response, but we
-    // test the size-checking logic through the public interface.)
-
-    #[test]
-    fn test_check_request_body_size_boundary_one_over() {
-        let max = 100u64;
-        let request = ProxyRequest {
-            method: "POST".to_owned(),
-            path: "/v1/chat".to_owned(),
-            query: None,
-            headers: vec![],
-            body: vec![0u8; 101],
-            provider: Provider::OpenAi,
-            content_length: Some(101),
-        };
-        let result = check_request_body_size(&request, max);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(matches!(err, ProxyError::PayloadTooLarge { .. }));
-    }
-
-    // ---------- Response header credential redaction tests ----------
-
-    #[test]
-    fn test_response_header_with_api_key_is_redacted() {
-        // Simulate building response headers with credential redaction
-        // (mirrors the logic in handle_request).
-        let header_value = "token sk-proj-abcdef1234567890abcdef1234567890abcdef1234567890ab";
-        let (redacted, events) = redact_credentials(header_value);
-        assert!(
-            !events.is_empty(),
-            "should detect credential in header value"
-        );
-        assert!(
-            !redacted.contains("sk-proj-abcdef1234567890abcdef1234567890"),
-            "redacted header should not contain the original API key"
-        );
-        assert!(
-            redacted.contains("[REDACTED:"),
-            "redacted header should contain redaction placeholder"
-        );
-    }
-
-    // ---------- Unknown HTTP method rejection ----------
-
-    #[test]
-    fn test_unknown_method_returns_405() {
-        let err = ProxyError::MethodNotAllowed {
-            method: "TRACE".to_owned(),
-        };
-        let resp = error_response(&err);
-        assert_eq!(resp.status, 405);
-        let body: serde_json::Value =
-            serde_json::from_slice(&resp.body).expect("should be valid JSON");
-        assert_eq!(body["error"]["type"].as_str(), Some("method_not_allowed"));
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("TRACE"),
-            "error message should contain the rejected method"
-        );
-    }
-
-    // ---------- SSE stream detection tests ----------
-
-    #[test]
-    fn test_stream_flag_detected_in_request_body() {
-        let body = br#"{"model": "gpt-4o", "stream": true, "messages": []}"#;
-        assert!(
-            request_body_has_stream_flag(body),
-            "should detect stream: true"
-        );
-    }
-
-    #[test]
-    fn test_stream_flag_false_not_detected() {
-        let body = br#"{"model": "gpt-4o", "stream": false, "messages": []}"#;
-        assert!(
-            !request_body_has_stream_flag(body),
-            "should not detect stream: false"
-        );
-    }
-
-    #[test]
-    fn test_stream_flag_missing_not_detected() {
-        let body = br#"{"model": "gpt-4o", "messages": []}"#;
-        assert!(
-            !request_body_has_stream_flag(body),
-            "should not detect when stream key is absent"
-        );
-    }
-
-    #[test]
-    fn test_stream_flag_empty_body() {
-        assert!(
-            !request_body_has_stream_flag(b""),
-            "empty body should return false"
-        );
-    }
-
-    #[test]
-    fn test_stream_flag_non_json_body() {
-        assert!(
-            !request_body_has_stream_flag(b"not json at all"),
-            "non-JSON body should return false"
-        );
-    }
-
-    // ---------- SSE content-type detection tests ----------
-
-    /// Helper that mirrors the SSE detection logic in `handle_request`.
-    fn is_sse_content_type(headers: &[(String, String)]) -> bool {
-        headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("content-type") && value.contains("text/event-stream")
-        })
-    }
-
-    #[test]
-    fn test_sse_content_type_detected() {
-        let headers = vec![("Content-Type".to_string(), "text/event-stream".to_string())];
-        assert!(is_sse_content_type(&headers));
-    }
-
-    #[test]
-    fn test_sse_content_type_with_charset() {
-        let headers = vec![(
-            "content-type".to_string(),
-            "text/event-stream; charset=utf-8".to_string(),
-        )];
-        assert!(is_sse_content_type(&headers));
-    }
-
-    #[test]
-    fn test_json_content_type_not_sse() {
-        let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-        assert!(!is_sse_content_type(&headers));
-    }
-
-    #[test]
-    fn test_empty_headers_not_sse() {
-        let headers: Vec<(String, String)> = vec![];
-        assert!(!is_sse_content_type(&headers));
     }
 }

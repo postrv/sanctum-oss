@@ -42,7 +42,11 @@ pub fn run(action: Option<&BudgetAction>) -> Result<(), CliError> {
                 )),
             }
         }
-        Some(BudgetAction::Set { session, daily }) => {
+        Some(BudgetAction::Set {
+            provider,
+            session,
+            daily,
+        }) => {
             if session.is_none() && daily.is_none() {
                 return Err(CliError::InvalidArgs(
                     "specify at least one of --session or --daily".into(),
@@ -51,34 +55,48 @@ pub fn run(action: Option<&BudgetAction>) -> Result<(), CliError> {
             let session_cents = session.as_deref().map(parse_dollar_amount).transpose()?;
             let daily_cents = daily.as_deref().map(parse_dollar_amount).transpose()?;
             send_and_print(&IpcCommand::BudgetSet {
+                provider: provider.clone(),
                 session_cents,
                 daily_cents,
             })
         }
-        Some(BudgetAction::Extend { session }) => {
+        Some(BudgetAction::Extend { provider, session }) => {
             let amount = match session.as_deref() {
                 Some(s) => parse_dollar_amount(s)?,
                 None => {
                     return Err(CliError::InvalidArgs(
-                        "usage: sanctum budget extend --session <amount>".to_string(),
+                        "usage: sanctum budget extend --session <amount> [--provider <name>]"
+                            .to_string(),
                     ));
                 }
             };
             send_and_print(&IpcCommand::BudgetExtend {
+                provider: provider.clone(),
                 additional_cents: amount,
             })
         }
-        Some(BudgetAction::Reset) => send_and_print(&IpcCommand::BudgetReset),
+        Some(BudgetAction::Reset { provider, daily }) => send_and_print(&IpcCommand::BudgetReset {
+            provider: provider.clone(),
+            daily: *daily,
+        }),
         Some(BudgetAction::Record {
             provider,
             model,
             input_tokens,
             output_tokens,
+            cache_creation_tokens,
+            cache_read_tokens,
+            thinking_tokens,
         }) => send_and_print(&IpcCommand::RecordUsage {
+            usage_id: None,
             provider: provider.clone(),
             model: model.clone(),
             input_tokens: *input_tokens,
             output_tokens: *output_tokens,
+            cache_creation_tokens: *cache_creation_tokens,
+            cache_creation_1h_tokens: 0,
+            cache_read_tokens: *cache_read_tokens,
+            thinking_tokens: *thinking_tokens,
         }),
     }
 }
@@ -167,7 +185,9 @@ fn display_budget_table(providers: &[ProviderBudgetInfo]) {
 /// Format a one-line budget summary for use in status output.
 pub fn format_budget_summary(providers: &[ProviderBudgetInfo]) -> String {
     let total_session_spent: u64 = providers.iter().map(|p| p.session_spent_cents).sum();
-    let any_exceeded = providers.iter().any(|p| p.session_exceeded);
+    let any_exceeded = providers
+        .iter()
+        .any(|p| p.session_exceeded || p.daily_exceeded);
     let any_alert = providers.iter().any(|p| p.alert_triggered);
 
     let status = if any_exceeded {
@@ -320,10 +340,15 @@ mod tests {
     #[test]
     fn record_usage_constructs_correct_ipc_command() {
         let cmd = IpcCommand::RecordUsage {
+            usage_id: None,
             provider: "anthropic".to_string(),
             model: "claude-sonnet-4-6".to_string(),
             input_tokens: 1000,
             output_tokens: 500,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            cache_read_tokens: 0,
+            thinking_tokens: 0,
         };
         let json = serde_json::to_string(&cmd).expect("serialise");
         assert!(json.contains("\"command\":\"RecordUsage\""));
@@ -336,10 +361,15 @@ mod tests {
     #[test]
     fn record_usage_roundtrips_via_json() {
         let cmd = IpcCommand::RecordUsage {
+            usage_id: None,
             provider: "openai".to_string(),
             model: "gpt-4o".to_string(),
             input_tokens: 42,
             output_tokens: 17,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            cache_read_tokens: 0,
+            thinking_tokens: 0,
         };
         let json = serde_json::to_string(&cmd).expect("serialise");
         let roundtripped: IpcCommand = serde_json::from_str(&json).expect("deserialise");
@@ -349,6 +379,7 @@ mod tests {
                 model,
                 input_tokens,
                 output_tokens,
+                ..
             } => {
                 assert_eq!(provider, "openai");
                 assert_eq!(model, "gpt-4o");
@@ -371,10 +402,15 @@ mod tests {
         let result = ipc_client::send_command_to_path(
             &bogus_socket,
             &IpcCommand::RecordUsage {
+                usage_id: None,
                 provider: "anthropic".to_string(),
                 model: "claude-sonnet-4-6".to_string(),
                 input_tokens: 100,
                 output_tokens: 50,
+                cache_creation_tokens: 0,
+                cache_creation_1h_tokens: 0,
+                cache_read_tokens: 0,
+                thinking_tokens: 0,
             },
         );
         // Should fail gracefully with DaemonNotRunning (socket doesn't exist).

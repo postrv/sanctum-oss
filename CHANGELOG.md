@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 0.6.0 candidate
+
+- Added layered policy configuration, a fail-closed sandbox launcher, client-specific agent hooks and a Claude MCP result-replacement hook.
+- Added version-specific package advisory checks, lockfile scanning and opt-in registry routing for npm and Python clients.
+- Added incremental LLM response inspection, request-aware token reservations, UTC monthly budgeting and separate rates for Anthropic cache-write durations.
+- Added signed release manifests, per-binary SBOMs and a verified upgrade and rollback check. The installer accepts a published tag via `SANCTUM_VERSION`.
+- Candidate branches run bounded Windows and Linux checks. Full proofs and reproducible builds run on manual or tagged CI, and extended fuzzing is opt-in.
+
 ### Security
 - Guarded `~/.grok/` and `~/.codex/`, which were previously unprotected: Grok CLI's `auth.json` and `config.toml` hold live OAuth tokens and API keys that any agent could read.
 - Post-tool hooks now read the tool result (`tool_response`, Grok's `toolResult`, Cursor's `output`) instead of only the tool input, so output scanning for leaked credentials and API spend actually sees command output.

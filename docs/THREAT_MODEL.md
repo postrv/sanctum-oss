@@ -6,9 +6,9 @@
 
 **Threat**: A malicious package installs a `.pth` file in `site-packages` that executes arbitrary code on every Python interpreter startup. This was the exact vector in the LiteLLM/TeamPCP compromise (CVE-2026-33634).
 
-**Mitigation**: Sanctum monitors all `site-packages` directories for `.pth` file creation/modification. Content analysis classifies lines as benign (path entries), suspicious (executable imports), or critical (obfuscated execution). Process lineage tracing verifies the creator is a legitimate package manager. Critical files are quarantined immediately.
+**Mitigation**: Sanctum monitors discovered `site-packages` directories for `.pth` file creation/modification. Content analysis classifies lines as benign (path entries), suspicious (executable imports), or critical (obfuscated execution). The daemon records available process-lineage evidence and attempts quarantine according to policy.
 
-**Residual risk**: If the attacker has root access and can disable inotify/FSEvent, the watcher can be blinded.
+**Residual risk**: Filesystem notifications arrive after the write. A process can load the file before quarantine. Watch coverage also depends on discovery, permissions and event delivery.
 
 ### 2. Credential file access by unexpected processes
 
@@ -24,16 +24,11 @@
 
 **Mitigation**: The AI Firewall provides layered credential detection:
 
-- **Pattern-based detection**: 37 compiled regex patterns covering API keys from major providers (OpenAI, Anthropic, Google, AWS, GitHub, GitLab, Stripe, Slack, SendGrid, npm, PyPI, DigitalOcean, Datadog, Azure SAS, Vercel, Docker Hub, Hashicorp Vault, Hugging Face, Shopify, Linear, Supabase, PlanetScale, Fly.io, Railway, Render, Terraform Cloud, Mailgun, Grafana, Neon DB, and others), plus JWTs, Bearer tokens, private key headers, and database connection strings. Patterns are ordered from most specific to least specific to avoid misclassification.
-- **Shannon entropy detection**: Strings not matching known patterns are evaluated by an entropy calculator (`entropy.rs`). Strings at least N characters long with entropy above a configurable threshold and at least 70% alphanumeric characters are flagged as potential secrets.
-- **Claude Code hooks** enforce security policy across five interception points:
-  - **pre-bash**: Blocks reading credential files via direct commands (cat, less, head, tail, more, tac, nl, strings, rev, sort, od, hexdump, xxd, source, .) and indirect commands (grep, awk, sed, python, base64, xargs, node -e, ruby -e, perl -e, php -r, git show, git diff, git log, docker exec, kubectl exec, deno eval, openssl, gpg, ssh-keygen, age, cp, mv, dd, find, ln, rsync, scp, tar, zip, 7z, diff, bat, batcat), including tab-delimited bypass attempts, shell input redirections (`<`), curl data exfiltration (`-d @file`, `--data @file`), network exfiltration commands (nc, ncat, socat, telnet, wget --post), and indirect access constructs (eval, source, $(), backticks, exec). Blocks echoing/printing sensitive environment variables. Blocks environment-dumping commands: bare `env`, `printenv`, `declare -p`, `declare -x`, `env | grep`, `set | grep`, `export | grep`, and `printf` referencing sensitive vars. Detects `/proc/self/environ` reads. Warns on `pip install` (typosquatting risk) and outbound `curl POST` (exfiltration risk).
-  - **pre-write**: Blocks writing `.pth` files and `sitecustomize.py` (supply chain attack vectors). Scans file content (including Edit tool `old_string`/`new_string` fields) for credentials using the pattern registry and blocks writes containing detected secrets. Blocks writes to high-risk paths (`authorized_keys`, cron, systemd autostart). Warns on writes to persistence paths (`.bashrc`, `.zshrc`).
-  - **pre-read**: Blocks reading files under `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `~/.config/gcloud/`, `~/.config/gh/`, and `.env` files (including `.env.local`, `.env.production`, `.env.staging`, `.env.development`), shell history files, and other sensitive paths.
-  - **pre-mcp**: Audits MCP tool calls against policy rules, blocks access to sensitive paths (`.ssh/`, `.aws/`, `.gnupg/`, `.env`, `.pth`, `sitecustomize.py`) regardless of user rules.
-  - **post-bash**: Warns on suspicious side effects observed after command execution: `.pth` file creation during package installs, crontab modifications, systemd user service creation, network listener activity in command output, and credential values appearing in stdout/stderr. NOTE: post-bash runs AFTER command execution -- "warn" alerts Claude Code to the risk but cannot undo actions already taken.
+- **Pattern-based detection**: 43 compiled regex patterns covering API keys from major providers (OpenAI, Anthropic, xAI, Groq, Perplexity, Replicate, Google, AWS, GitHub, GitLab, Stripe, Slack, SendGrid, npm, PyPI, DigitalOcean, Datadog, Azure SAS, Vercel, Docker Hub, Hashicorp Vault, Hugging Face, Shopify, Linear, Supabase, PlanetScale, Fly.io, Railway, Render, Terraform Cloud, Mailgun, Grafana, Neon DB, Sentry, 1Password, and others), plus JWTs, Bearer tokens, PGP/age/PEM private keys, database connection strings (`mongodb+srv`, `rediss`, etc.), and user-defined `[[secrets.custom_patterns]]`. Patterns are ordered from most specific to least specific to avoid misclassification.
+- **Shannon entropy detection**: Strings not matching known patterns (including Base64-decoded segments and SSE-stream chunks) are evaluated by an entropy calculator (`entropy.rs`) using live configured `entropy_threshold` and `entropy_min_length`.
+- **Agent hooks.** Sanctum handles supported file, shell and MCP events from eight clients. Event coverage and approval support vary by client. The shell scanner recognizes quoting and selected directory changes, redirections and variable references. Per-server MCP rules operate on tool names and arguments. An explicit request for MCP schema pinning fails policy validation.
 
-**Residual risk**: Novel credential formats not matching any of the 37 known patterns and falling below the entropy threshold may not be detected. Base64-encoded or split-across-multiple-writes credentials may evade pattern matching, though the entropy fallback partially mitigates this for sufficiently long encoded strings.
+**Residual risk**: Novel credential formats not matching any of the built-in patterns and falling below the entropy threshold may not be detected. Base64-encoded or split-across-multiple-writes credentials may evade pattern matching, though the entropy fallback partially mitigates this for sufficiently long encoded strings.
 
 ### 4. Runaway LLM spend
 
@@ -41,14 +36,11 @@
 
 **Mitigation**: The Budget Controller tracks per-provider spending with session and daily limits:
 
-- **Tracking**: A `BudgetTracker` maintains per-provider spend accumulators (in cents) for both session and daily periods. Costs are computed from token counts using per-model pricing tables. Spend is monotonically increasing within a session (uses `saturating_add`). Daily counters reset automatically at UTC day boundaries.
-- **Enforcement**: `check_budget()` returns one of three decisions: `Allowed` (within budget), `Warning` (alert threshold crossed, configurable as a percentage), or `Blocked` (session or daily limit exceeded). A structured JSON 429 response body is generated for blocked requests.
-- **Model allowlists**: Per-provider `allowed_models` lists restrict which models can be used (case-insensitive matching).
-- **Session management**: Budgets can be extended, reset, queried, and configured via IPC commands (`BudgetStatus`, `BudgetSet`, `BudgetExtend`, `BudgetReset`).
-- **Persistence**: Tracker state is serialized to disk as JSON with 0o600 permissions, allowing recovery across daemon restarts.
-- **Budget recording**: Usage can be reported manually via `sanctum budget record --provider <name> --model <model> --input-tokens <n> --output-tokens <n>`. The `post-bash` hook detects API usage in command output and logs a warning. Automatic IPC-based recording from hooks is planned for a future release.
+- **Tracking**: A `BudgetTracker` maintains per-provider spend accumulators with **sub-cent picodollar precision** (`u128`) across 12 providers (OpenAI, Anthropic, Google, xAI, DeepSeek, Groq, Mistral, Cohere, OpenRouter, Azure OpenAI, Bedrock, Custom) for session, daily, and aggregate `total_daily` caps, including prompt cache creation/read tokens, thinking/reasoning tokens, and user-supplied `custom_pricing`. Daily counters reset automatically at UTC day boundaries (including on startup load).
+- **Enforcement & Transparent Proxy**: `sanctum-proxy` runs a full localhost transparent TLS MITM proxy (with Name-Constrained zeroized CA) and/or HTTP gateway that enforces `CheckBudget` / `RecordUsage` via daemon IPC (with offline locked atomic fallback), glob-based `allowed_models`, sliding-window SSE secret redaction, and DNS-pinned SSRF protection.
+- **Persistence**: Tracker state (including spend, sub-cent remainders, and runtime limit updates) is persisted atomically under an exclusive `File::lock()` with unique temporary filenames and `0o600` permissions.
 
-**Residual risk**: Cost tracking relies on token-based pricing tables, which must be kept in sync with provider pricing. The `sanctum-proxy` crate provides the foundation for transparent API interception; until the full MITM proxy is active, enforcement requires the AI tool to participate via hook-based IPC integration.
+**Residual risk**: Cost tracking relies on token-based pricing tables (overrideable via `[budgets.custom_pricing]`). Spend estimates cover traffic sent through the proxy and depend on providers reporting usage. Each in-flight request reserves $1. The provider can charge more, and a response without usable token counts can leave spend unrecorded. The proxy buffers server-sent events before redaction and delivery, so clients wait for the response to finish. Direct provider access is outside this accounting boundary, including in a sandbox whose network policy permits it.
 
 ### 5. Quarantine metadata tampering
 
@@ -156,9 +148,9 @@
 +----------------------------------------------------------+
 ```
 
-### Residual risk: hook fail-open behavior
+### Residual risk: configurable registry failure mode
 
-The pre-bash hook makes HTTPS HEAD requests to npm, PyPI, Go, crates.io, and Homebrew formula/cask APIs to verify package existence before install (slopsquatting detection). These checks are fail-open by design: if the registry is unreachable (DNS poisoning, network blocking, timeout), the install proceeds with a warning. An attacker who can influence DNS resolution or block outbound HTTPS to registry.npmjs.org, pypi.org, proxy.golang.org, index.crates.io, or formulae.brew.sh can force checks to fail open, reducing slopsquatting protection. The reqwest dependency (with rustls-tls) adds to the supply chain attack surface -- audited in DEPENDENCY_AUDIT.md.
+The `pre-bash` hook verifies package existence against npm, PyPI, Go, crates.io, Homebrew, NuGet, Maven, and Gradle registries (and checks for edit-distance-1 typosquatting) before installation. By default under `profile = "balanced"`, registry timeouts or unreachable registries produce a warning (`[fail_mode].on_registry_timeout = "warn"`). To block installs when a supported lookup fails, select `profile = "strict"` or `profile = "paranoid"` (or `[fail_mode].on_registry_timeout = "block"` and `on_registry_error = "block"`). A successful registry response confirms a name exists. It provides no verdict on the selected version or the dependencies the package manager subsequently resolves.
 
 ### Residual risk: Homebrew formula and cask execution
 

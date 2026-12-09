@@ -3,7 +3,6 @@
 //! Generates shell-specific hooks for bash, zsh, and fish that:
 //! - Auto-start the daemon on first prompt
 //! - Set `SANCTUM_ACTIVE=1` for prompt integrations (Starship, etc.)
-//! - Provide shell completion
 
 /// Supported shells.
 #[derive(Debug, Clone, Copy)]
@@ -19,67 +18,11 @@ pub enum Shell {
 #[must_use]
 pub fn generate_shell_hook(shell: Shell) -> String {
     match shell {
-        Shell::Zsh => generate_zsh_hook(),
-        Shell::Bash => generate_bash_hook(),
-        Shell::Fish => generate_fish_hook(),
+        Shell::Zsh => include_str!("../../../scripts/shell-hook.zsh").to_owned(),
+        Shell::Bash => include_str!("../../../scripts/shell-hook.bash").to_owned(),
+        Shell::Fish => include_str!("../../../scripts/shell-hook.fish").to_owned(),
         Shell::PowerShell => generate_powershell_hook(),
     }
-}
-
-fn generate_zsh_hook() -> String {
-    r#"# Sanctum shell hook — add to ~/.zshrc:
-#   eval "$(sanctum init --shell zsh)"
-
-_sanctum_hook() {
-    # Auto-start daemon if not running
-    if ! sanctum daemon status >/dev/null 2>&1; then
-        sanctum daemon start >/dev/null 2>&1 &!
-    fi
-    export SANCTUM_ACTIVE=1
-}
-
-# Run on first prompt
-if [[ -z "$SANCTUM_ACTIVE" ]]; then
-    _sanctum_hook
-fi
-"#
-    .to_string()
-}
-
-fn generate_bash_hook() -> String {
-    r#"# Sanctum shell hook — add to ~/.bashrc:
-#   eval "$(sanctum init --shell bash)"
-
-_sanctum_hook() {
-    # Auto-start daemon if not running
-    if ! sanctum daemon status >/dev/null 2>&1; then
-        sanctum daemon start >/dev/null 2>&1 &
-        disown
-    fi
-    export SANCTUM_ACTIVE=1
-}
-
-# Run on first prompt
-if [[ -z "$SANCTUM_ACTIVE" ]]; then
-    _sanctum_hook
-fi
-"#
-    .to_string()
-}
-
-fn generate_fish_hook() -> String {
-    r"# Sanctum shell hook — add to ~/.config/fish/config.fish:
-#   sanctum init --shell fish | source
-
-if not set -q SANCTUM_ACTIVE
-    if not sanctum daemon status >/dev/null 2>&1
-        sanctum daemon start >/dev/null 2>&1 &
-        disown
-    end
-    set -gx SANCTUM_ACTIVE 1
-end
-"
-    .to_string()
 }
 
 fn generate_powershell_hook() -> String {
@@ -89,9 +32,9 @@ fn generate_powershell_hook() -> String {
 if (-not $env:SANCTUM_ACTIVE) {
     $null = sanctum daemon status 2>$null
     if ($LASTEXITCODE -ne 0) {
-        Start-Process -WindowStyle Hidden sanctum -ArgumentList @('daemon', 'start') | Out-Null
+        $null = sanctum daemon start 2>$null
     }
-    $env:SANCTUM_ACTIVE = '1'
+    if ($LASTEXITCODE -eq 0) { $env:SANCTUM_ACTIVE = '1' }
 }
 "
     .to_string()
@@ -129,7 +72,7 @@ mod tests {
     fn powershell_hook_contains_daemon_auto_start() {
         let hook = generate_shell_hook(Shell::PowerShell);
         assert!(hook.contains("sanctum daemon status"));
-        assert!(hook.contains("Start-Process"));
+        assert!(hook.contains("sanctum daemon start"));
         assert!(hook.contains("SANCTUM_ACTIVE"));
     }
 }

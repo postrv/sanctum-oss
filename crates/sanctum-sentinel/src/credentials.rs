@@ -136,10 +136,9 @@ impl CredentialWatcher {
                         continue;
                     }
 
-                    let (accessor_pid, accessor_name) = try_find_accessor_info(path);
-                    let allowed = accessor_name
-                        .as_deref()
-                        .is_some_and(|name| is_allowed_accessor_with_custom(name, &custom_al));
+                    let accessors = try_find_all_accessors(path);
+                    let (accessor_pid, accessor_name, allowed) =
+                        evaluate_accessors(&accessors, &custom_al);
 
                     let credential_event = CredentialEvent::AccessDetected {
                         path: path.clone(),
@@ -159,8 +158,10 @@ impl CredentialWatcher {
         // Watch each credential path
         for path in watch_paths {
             if path.is_dir() {
-                // Watch directories directly (e.g. ~/.ssh)
-                if let Err(e) = watcher.watch(path, RecursiveMode::NonRecursive) {
+                // Watch credential directories recursively (e.g. ~/.ssh,
+                // ~/.config/gcloud, ~/.azure, ~/.gnupg) so files in nested
+                // subdirectories are monitored.
+                if let Err(e) = watcher.watch(path, RecursiveMode::Recursive) {
                     tracing::warn!(
                         path = %path.display(),
                         %e,
@@ -220,38 +221,68 @@ fn is_credential_path(path: &Path, credential_paths: &[PathBuf]) -> bool {
     false
 }
 
-/// Best-effort attempt to find the PID and name of the process accessing a file.
+/// Evaluate all processes currently accessing a credential file.
+///
+/// Prevents first-row allowlist masking: if *any* accessor is not on the
+/// allowlist, returns that unallowlisted accessor with `allowed = false`.
+/// Only returns `allowed = true` when at least one accessor was identified
+/// and *every* accessor is allowlisted.
+fn evaluate_accessors(
+    accessors: &[(u32, String)],
+    custom_allowlist: &[String],
+) -> (Option<u32>, Option<String>, bool) {
+    if accessors.is_empty() {
+        return (None, None, false);
+    }
+
+    for (pid, name) in accessors {
+        if !is_allowed_accessor_with_custom(name, custom_allowlist) {
+            return (Some(*pid), Some(name.clone()), false);
+        }
+    }
+
+    let (first_pid, first_name) = &accessors[0];
+    (Some(*first_pid), Some(first_name.clone()), true)
+}
+
+/// Best-effort attempt to find all processes currently accessing a file.
 ///
 /// On Linux, scans `/proc/*/fd/` for open file descriptors pointing to the path.
-/// On macOS, runs `lsof <path>` to find the accessor process.
-/// Returns `(None, None)` if the accessor cannot be determined.
+/// On macOS, runs `lsof +c 0 -- <path>` to find all accessor processes without
+/// command-name truncation.
+/// Returns an empty vector if no accessors can be determined.
 #[allow(clippy::missing_const_for_fn)]
-fn try_find_accessor_info(path: &Path) -> (Option<u32>, Option<String>) {
+fn try_find_all_accessors(path: &Path) -> Vec<(u32, String)> {
     #[cfg(target_os = "linux")]
     {
-        linux_find_accessor(path)
+        linux_find_accessors(path)
     }
 
     #[cfg(target_os = "macos")]
     {
-        macos_find_accessor(path)
+        macos_find_accessors(path)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = path;
-        (None, None)
+        Vec::new()
     }
 }
 
-/// Linux-specific: scan `/proc/*/fd/` to find a process with the given file open.
+/// Linux-specific: scan `/proc/*/fd/` to find all processes with the given file open.
 #[cfg(target_os = "linux")]
-fn linux_find_accessor(path: &Path) -> (Option<u32>, Option<String>) {
+fn linux_find_accessors(path: &Path) -> Vec<(u32, String)> {
+    use std::collections::HashSet;
     use std::fs;
 
     let Ok(proc_entries) = fs::read_dir("/proc") else {
-        return (None, None);
+        return Vec::new();
     };
+
+    let canon_path = fs::canonicalize(path).ok();
+    let mut accessors = Vec::new();
+    let mut seen_pids = HashSet::new();
 
     for entry in proc_entries.flatten() {
         let pid_str = entry.file_name();
@@ -267,63 +298,71 @@ fn linux_find_accessor(path: &Path) -> (Option<u32>, Option<String>) {
             continue;
         };
 
+        let mut matched = false;
         for fd_entry in fds.flatten() {
             if let Ok(link_target) = fs::read_link(fd_entry.path()) {
-                if link_target == path {
-                    // Found the process! Read its name from /proc/<pid>/comm
-                    let name = fs::read_to_string(format!("/proc/{pid}/comm"))
-                        .ok()
-                        .map(|s| s.trim().to_string());
-                    return (Some(pid), name);
+                if link_target == path || canon_path.as_deref() == Some(link_target.as_path()) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+
+        if matched && seen_pids.insert(pid) {
+            if let Ok(name) = fs::read_to_string(format!("/proc/{pid}/comm")) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    accessors.push((pid, trimmed.to_owned()));
                 }
             }
         }
     }
 
-    (None, None)
+    accessors
 }
 
-/// macOS-specific: run `lsof <path>` to find a process with the given file open.
-///
-/// Uses `std::process::Command` with a thread-based timeout to prevent
-/// blocking indefinitely if `lsof` stalls. Without `sudo`, `lsof` only
-/// shows processes owned by the current user -- this is acceptable for
-/// the threat model (detecting same-UID credential theft).
-///
-/// This is best-effort: the file may already be closed by the time `lsof`
-/// runs, or `lsof` may not be installed.
-/// Maximum concurrent `lsof` invocations. Each spawns a thread that lives
-/// up to 5 seconds, so this caps worst-case thread accumulation at 4.
+/// Maximum concurrent `lsof` invocations on macOS.
 #[cfg(target_os = "macos")]
 static LSOF_IN_FLIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 #[cfg(target_os = "macos")]
 const MAX_CONCURRENT_LSOF: u32 = 4;
 
+/// macOS-specific: run `lsof +c 0 -- <path>` to find all processes with the
+/// given file open without 9-char `COMMAND` truncation.
+///
+/// Drains stdout on a bounded reader thread while polling `try_wait()` against
+/// an `Instant` deadline — avoiding both stdout pipe deadlocks and leaked
+/// 5-second sleeping timeout threads.
 #[cfg(target_os = "macos")]
-fn macos_find_accessor(path: &Path) -> (Option<u32>, Option<String>) {
-    // Limit concurrent lsof invocations to prevent thread accumulation
+fn macos_find_accessors(path: &Path) -> Vec<(u32, String)> {
     let current = LSOF_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     if current >= MAX_CONCURRENT_LSOF {
         LSOF_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Release);
         tracing::debug!("too many concurrent lsof calls ({current}), skipping");
-        return (None, None);
+        return Vec::new();
     }
 
-    let result = macos_find_accessor_inner(path);
+    let result = macos_find_accessors_inner(path);
     LSOF_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Release);
     result
 }
 
 #[cfg(target_os = "macos")]
-fn macos_find_accessor_inner(path: &Path) -> (Option<u32>, Option<String>) {
+fn macos_find_accessors_inner(path: &Path) -> Vec<(u32, String)> {
+    use std::io::Read;
     use std::process::Command;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    let path_str = path.to_string_lossy();
+    /// Cap stdout reads at 1 MiB.
+    const MAX_LSOF_STDOUT: u64 = 1_048_576;
 
-    // Spawn lsof as a child process so we can enforce a timeout.
+    // Pass `+c 0` so macOS lsof does not truncate COMMAND names to 9 chars.
     let child = Command::new("lsof")
-        .args(["--", &*path_str])
+        .arg("+c")
+        .arg("0")
+        .arg("--")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn();
@@ -332,84 +371,70 @@ fn macos_find_accessor_inner(path: &Path) -> (Option<u32>, Option<String>) {
         Ok(c) => c,
         Err(e) => {
             tracing::debug!(%e, "failed to spawn lsof for credential access tracing");
-            return (None, None);
+            return Vec::new();
         }
     };
 
-    // Wait with a 5-second timeout using a thread.
-    let timeout = Duration::from_secs(5);
-    let (tx, rx) = std::sync::mpsc::channel();
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Vec::new();
+    };
 
-    // The child's PID is needed so the timeout thread can kill it if necessary.
-    let child_id = child.id();
-
-    std::thread::spawn(move || {
-        std::thread::sleep(timeout);
-        // Signal the main thread that the timeout has elapsed.
-        let _ = tx.send(());
+    // Drain stdout concurrently so lsof cannot block on a full pipe buffer.
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_LSOF_STDOUT).read_to_end(&mut buf);
+        buf
     });
 
-    // Poll: try wait in a loop with small sleeps, checking for timeout.
-    let output = loop {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
         match child.try_wait() {
-            Ok(Some(_status)) => {
-                // Process has exited -- collect output.
-                break child.wait_with_output().ok();
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                if status.success() {
+                    let text = String::from_utf8_lossy(&bytes);
+                    return parse_lsof_all_accessors(&text);
+                }
+                return Vec::new();
             }
             Ok(None) => {
-                // Still running -- check if timeout has elapsed.
-                if rx.try_recv().is_ok() {
-                    // Timeout elapsed -- kill the process.
+                if Instant::now() >= deadline {
                     tracing::debug!("lsof timed out during credential access tracing");
-                    // Best-effort kill; ignore errors (process may have exited between
-                    // try_wait and kill).
                     let _ = child.kill();
                     let _ = child.wait();
-                    return (None, None);
+                    let _ = reader.join();
+                    return Vec::new();
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
                 tracing::debug!(%e, "error waiting for lsof during credential access tracing");
-                // Best-effort kill on error.
                 let _ = child.kill();
                 let _ = child.wait();
-                return (None, None);
+                let _ = reader.join();
+                return Vec::new();
             }
         }
-    };
-
-    // Suppress "unused variable" warning for child_id when the kill-by-PID
-    // approach is not used (we kill via the Child handle instead).
-    let _ = child_id;
-
-    match output {
-        Some(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            parse_lsof_credential_output(&stdout)
-        }
-        _ => (None, None),
     }
 }
 
-/// Parse `lsof` default-format output for a single file to extract the first
-/// accessor's PID and command name.
+/// Parse `lsof` default-format output for a single file to extract ALL
+/// accessor `(pid, command)` pairs (deduplicated by `(pid, command)`).
 ///
-/// The default `lsof <path>` output has a header line followed by one row per
+/// The `lsof +c 0 -- <path>` output has a header line followed by one row per
 /// open file descriptor, with whitespace-separated columns:
 ///
 /// ```text
-/// COMMAND   PID  USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
-/// vim      1234  alice   4r   REG    1,5     8192  ... /path/to/file
+/// COMMAND                   PID  USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
+/// docker-credential-helper 1234  alice   4r   REG    1,5     8192  ... /path/to/file
 /// ```
-///
-/// We extract the COMMAND and PID from the first non-header row. The COMMAND
-/// column is index 0 and PID is index 1 in the whitespace-split fields.
 #[cfg(any(target_os = "macos", test))]
 #[must_use]
-fn parse_lsof_credential_output(output: &str) -> (Option<u32>, Option<String>) {
+fn parse_lsof_all_accessors(output: &str) -> Vec<(u32, String)> {
+    let mut accessors = Vec::new();
     for line in output.lines().skip(1) {
-        // Skip the header line
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 2 {
             continue;
@@ -420,10 +445,22 @@ fn parse_lsof_credential_output(output: &str) -> (Option<u32>, Option<String>) {
             continue;
         };
 
-        return (Some(pid), Some(command.to_owned()));
+        let pair = (pid, command.to_owned());
+        if !accessors.contains(&pair) {
+            accessors.push(pair);
+        }
     }
+    accessors
+}
 
-    (None, None)
+/// Parse `lsof` output and return the first accessor's `(pid, command)`.
+#[cfg(test)]
+#[must_use]
+fn parse_lsof_credential_output(output: &str) -> (Option<u32>, Option<String>) {
+    parse_lsof_all_accessors(output)
+        .into_iter()
+        .next()
+        .map_or((None, None), |(pid, cmd)| (Some(pid), Some(cmd)))
 }
 
 #[cfg(test)]
@@ -696,5 +733,51 @@ cat      5678  alice   3r   REG    1,5     8192 1234 /path
         // Should skip vim (bad PID) and return cat
         assert_eq!(pid, Some(5678));
         assert_eq!(name.as_deref(), Some("cat"));
+    }
+
+    #[test]
+    fn first_row_allowlist_cannot_mask_unauthorized_second_accessor() {
+        let output = "\
+COMMAND                   PID  USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
+ssh-agent                1001  alice   4r   REG    1,5     8192 1234 /Users/alice/.ssh/id_rsa
+docker-credential-helper 1002  alice   5r   REG    1,5     8192 1234 /Users/alice/.ssh/id_rsa
+python3                  9999  alice   3r   REG    1,5     8192 1234 /Users/alice/.ssh/id_rsa
+";
+        let accessors = parse_lsof_all_accessors(output);
+        assert_eq!(accessors.len(), 3);
+        // Untruncated long command name (> 9 chars) is preserved
+        assert_eq!(accessors[1].1, "docker-credential-helper");
+
+        let (pid, name, allowed) = evaluate_accessors(&accessors, &[]);
+        assert!(
+            !allowed,
+            "unallowlisted second/third accessor must NOT be masked"
+        );
+        assert_eq!(pid, Some(9999));
+        assert_eq!(name.as_deref(), Some("python3"));
+    }
+
+    #[test]
+    fn all_allowlisted_accessors_permitted() {
+        let accessors = vec![
+            (1001, "ssh-agent".to_string()),
+            (1002, "docker-credential-helper".to_string()),
+            (1003, "git-remote-https".to_string()),
+        ];
+        let (pid, name, allowed) = evaluate_accessors(&accessors, &[]);
+        assert!(allowed);
+        assert_eq!(pid, Some(1001));
+        assert_eq!(name.as_deref(), Some("ssh-agent"));
+    }
+
+    #[test]
+    fn nested_credential_directory_matches_is_credential_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gcloud = dir.path().join("gcloud");
+        let nested = gcloud.join("configurations").join("config_default");
+        std::fs::create_dir_all(nested.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&nested, "secret").expect("write");
+
+        assert!(is_credential_path(&nested, &[gcloud]));
     }
 }

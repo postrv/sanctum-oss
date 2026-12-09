@@ -1,22 +1,41 @@
-//! Server-Sent Events (SSE) parser for LLM streaming responses.
+//! Server-Sent Events (SSE) parser, usage extractor, and overlap redactor
+//! for LLM streaming responses.
 //!
-//! LLM providers return streaming responses as SSE event streams. This module
-//! parses the event stream format and extracts token usage data from the
-//! provider-specific event payloads.
+//! # Provider usage formats
 //!
-//! # Provider formats
+//! - **`OpenAI` Chat Completions**: Usage in the final data chunk (before `[DONE]`)
+//!   when `stream_options: {"include_usage": true}` is set (`prompt_tokens`,
+//!   `completion_tokens`, `prompt_tokens_details.cached_tokens`,
+//!   `completion_tokens_details.reasoning_tokens`).
+//! - **`OpenAI` Responses API**: Usage in `response.completed` / `response.incomplete`
+//!   event (`response.usage.input_tokens`, `output_tokens`, `input_tokens_details.cached_tokens`,
+//!   `output_tokens_details.reasoning_tokens`).
+//! - **Anthropic**: Usage split across `message_start` (`input_tokens`,
+//!   `cache_creation_input_tokens`, `cache_read_input_tokens`) and `message_delta`
+//!   (`output_tokens`). Truncated streams that never receive `message_delta` still
+//!   preserve `input_tokens` and cache counts.
+//! - **Google Gemini**: `usageMetadata` in streaming chunks (`promptTokenCount`,
+//!   `candidatesTokenCount`, `thoughtsTokenCount`, `cachedContentTokenCount`).
 //!
-//! **`OpenAI`**: Usage in the final data chunk (before `[DONE]`) when
-//! `stream_options: {"include_usage": true}` is set. The chunk has a `usage`
-//! object with `prompt_tokens` and `completion_tokens`.
+//! # Sliding-Window Overlap Redaction
 //!
-//! **Anthropic**: Usage split across events — `input_tokens` in
-//! `message_start`, `output_tokens` in `message_delta` (with `usage` field).
-//!
-//! **Google**: `usageMetadata` present in each chunk; the last chunk has
-//! the final cumulative counts.
+//! [`redact_sse_stream`] reassembles streamed text deltas across chunks (and
+//! supports incremental sliding-window inspection via [`SseStreamingProcessor`])
+//! so credentials split across chunk boundaries (e.g. `sk-pr` + `oj-...`) are
+//! caught and redacted without corrupting JSON or SSE framing.
 
+#[cfg(test)]
 use sanctum_budget::UsageData;
+use sanctum_budget::{Provider as BudgetProvider, TokenUsage};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use sanctum_firewall::redaction::{
+    detect_credentials_with_config, redact_credentials, CredentialDetection,
+    DEFAULT_ENTROPY_MIN_LENGTH, DEFAULT_ENTROPY_THRESHOLD,
+};
+use serde_json::Value;
+
+use crate::ProxyError;
 
 /// A parsed SSE event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,21 +48,14 @@ pub struct SseEvent {
 }
 
 /// Parse an SSE event stream body into individual events.
-///
-/// Per the SSE specification:
-/// - Lines starting with `data:` contain event data
-/// - Lines starting with `event:` set the event type
-/// - Blank lines terminate an event
-/// - Lines starting with `:` are comments (ignored)
-/// - The special payload `[DONE]` signals end-of-stream (`OpenAI` convention)
 pub fn parse_sse_events(body: &str) -> Vec<SseEvent> {
     let mut events = Vec::new();
     let mut current_event_type: Option<String> = None;
     let mut current_data_lines: Vec<&str> = Vec::new();
 
     for line in body.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
-            // Blank line = event boundary
             if !current_data_lines.is_empty() {
                 let data = current_data_lines.join("\n");
                 events.push(SseEvent {
@@ -56,7 +68,6 @@ pub fn parse_sse_events(body: &str) -> Vec<SseEvent> {
             continue;
         }
 
-        // Comment lines — ignore
         if line.starts_with(':') {
             continue;
         }
@@ -64,13 +75,10 @@ pub fn parse_sse_events(body: &str) -> Vec<SseEvent> {
         if let Some(rest) = line.strip_prefix("event:") {
             current_event_type = Some(rest.trim().to_owned());
         } else if let Some(rest) = line.strip_prefix("data:") {
-            // SSE spec: strip exactly one leading space after the colon
             current_data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
         }
-        // Other fields (id:, retry:) are ignored for our purposes
     }
 
-    // Flush any trailing event without a final blank line
     if !current_data_lines.is_empty() {
         let data = current_data_lines.join("\n");
         events.push(SseEvent {
@@ -82,59 +90,135 @@ pub fn parse_sse_events(body: &str) -> Vec<SseEvent> {
     events
 }
 
-/// Extract token usage data from a sequence of SSE events.
+/// Extract detailed [`TokenUsage`] (including cache and thinking tokens) from SSE events.
 ///
-/// Tries provider-specific extraction in order:
-/// 1. Anthropic — accumulates `input_tokens` from `message_start` and
-///    `output_tokens` from `message_delta`.
-/// 2. Google — takes the last chunk's `usageMetadata`.
-/// 3. `OpenAI` — takes the last chunk's `usage` object (non-null).
-///
-/// Returns `None` if no usage data can be extracted.
-pub fn extract_usage_from_events(events: &[SseEvent]) -> Option<UsageData> {
-    // Try Anthropic first (has distinctive event types)
+/// Detection order:
+/// 1. `OpenAI` Responses API (`response.completed` / `response.incomplete`)
+/// 2. Anthropic (`message_start` / `message_delta`)
+/// 3. Google Gemini (`usageMetadata`)
+/// 4. `OpenAI` Chat Completions (`usage` with `prompt_tokens` / `completion_tokens`)
+#[must_use]
+pub fn extract_token_usage_from_events(events: &[SseEvent]) -> Option<TokenUsage> {
+    extract_token_usage_with_dialect(events, None)
+}
+
+pub fn extract_token_usage_with_dialect(
+    events: &[SseEvent],
+    dialect: Option<&str>,
+) -> Option<TokenUsage> {
+    match dialect {
+        Some("anthropic") => return try_anthropic_sse(events),
+        Some("google") => return try_google_sse(events),
+        Some("openai_responses") => return try_openai_responses_sse(events),
+        Some("openai") => {
+            return try_openai_chat_sse(events).or_else(|| try_openai_responses_sse(events))
+        }
+        _ => {}
+    }
+    if let Some(usage) = try_openai_responses_sse(events) {
+        return Some(usage);
+    }
     if let Some(usage) = try_anthropic_sse(events) {
         return Some(usage);
     }
-
-    // Try Google (has usageMetadata)
     if let Some(usage) = try_google_sse(events) {
         return Some(usage);
     }
-
-    // Try OpenAI (usage in final chunk)
-    try_openai_sse(events)
+    try_openai_chat_sse(events)
 }
 
-/// Extract usage from OpenAI-format SSE events.
-///
-/// `OpenAI` includes usage in the final data chunk before `[DONE]` when
-/// `stream_options.include_usage` is set. The chunk looks like:
-/// ```json
-/// {"model":"gpt-4o","usage":{"prompt_tokens":100,"completion_tokens":50}}
-/// ```
-fn try_openai_sse(events: &[SseEvent]) -> Option<UsageData> {
-    // Walk events in reverse to find the last chunk with non-null usage.
-    // Use match/continue (not `?`) to avoid returning None from the function
-    // when a single chunk fails to parse — we want to keep searching.
+/// Extract backward-compatible [`UsageData`] from SSE events.
+#[cfg(test)]
+#[must_use]
+pub fn extract_usage_from_events(events: &[SseEvent]) -> Option<UsageData> {
+    extract_token_usage_from_events(events).map(UsageData::from)
+}
+
+/// Extract usage from `OpenAI` Responses API SSE events (`response.completed`, `response.incomplete`).
+fn try_openai_responses_sse(events: &[SseEvent]) -> Option<TokenUsage> {
+    for event in events.iter().rev() {
+        if event.data == "[DONE]" {
+            continue;
+        }
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&event.data) else {
+            continue;
+        };
+
+        let event_type = json
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .or(event.event_type.as_deref());
+
+        let is_responses_event = event_type.is_some_and(|t| t.starts_with("response."));
+        if !is_responses_event {
+            continue;
+        }
+
+        let response = json.get("response").unwrap_or(&json);
+        let Some(usage) = response.get("usage").filter(|u| !u.is_null()) else {
+            continue;
+        };
+
+        let Some(input_tokens) = usage
+            .get("input_tokens")
+            .and_then(serde_json::Value::as_u64)
+        else {
+            continue;
+        };
+
+        let output_tokens = usage
+            .get("output_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let cache_read_tokens = usage
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let thinking_tokens = usage
+            .get("output_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+
+        let model = response
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+
+        return Some(TokenUsage {
+            provider: BudgetProvider::OpenAI,
+            model,
+            input_tokens,
+            output_tokens,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            cache_read_tokens,
+            thinking_tokens,
+        });
+    }
+
+    None
+}
+
+/// Extract usage from `OpenAI` Chat Completions SSE events.
+fn try_openai_chat_sse(events: &[SseEvent]) -> Option<TokenUsage> {
     for event in events.iter().rev() {
         if event.data == "[DONE]" {
             continue;
         }
 
-        let json: serde_json::Value = match serde_json::from_str(&event.data) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&event.data) else {
+            continue;
         };
 
         let Some(obj) = json.as_object() else {
             continue;
         };
 
-        // Must have a `usage` field that is non-null
-        let usage = match obj.get("usage") {
-            Some(u) if !u.is_null() => u,
-            _ => continue,
+        let Some(usage) = obj.get("usage").filter(|u| !u.is_null()) else {
+            continue;
         };
 
         let model = obj
@@ -156,11 +240,26 @@ fn try_openai_sse(events: &[SseEvent]) -> Option<UsageData> {
             continue;
         };
 
-        return Some(UsageData {
-            provider: sanctum_budget::Provider::OpenAI,
+        let cache_read_tokens = usage
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let thinking_tokens = usage
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+
+        return Some(TokenUsage {
+            provider: BudgetProvider::OpenAI,
             model,
             input_tokens,
             output_tokens,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            cache_read_tokens,
+            thinking_tokens,
         });
     }
 
@@ -169,18 +268,21 @@ fn try_openai_sse(events: &[SseEvent]) -> Option<UsageData> {
 
 /// Extract usage from Anthropic-format SSE events.
 ///
-/// Anthropic splits usage across two events:
-/// - `message_start`: contains `message.usage.input_tokens`
-/// - `message_delta`: contains `usage.output_tokens`
-fn try_anthropic_sse(events: &[SseEvent]) -> Option<UsageData> {
+/// Preserves `input_tokens`, `cache_creation_input_tokens`, and
+/// `cache_read_input_tokens` from `message_start` even if the stream is
+/// truncated before `message_delta` arrives.
+#[allow(clippy::too_many_lines)]
+fn try_anthropic_sse(events: &[SseEvent]) -> Option<TokenUsage> {
     let mut input_tokens: Option<u64> = None;
     let mut output_tokens: Option<u64> = None;
+    let mut cache_creation_tokens: u64 = 0;
+    let mut cache_creation_1h_tokens: u64 = 0;
+    let mut cache_read_tokens: u64 = 0;
     let mut model: Option<String> = None;
 
     for event in events {
-        let json: serde_json::Value = match serde_json::from_str(&event.data) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&event.data) else {
+            continue;
         };
 
         let event_type = json
@@ -198,46 +300,131 @@ fn try_anthropic_sse(events: &[SseEvent]) -> Option<UsageData> {
                             .map(String::from);
                     }
                     if let Some(usage) = msg.get("usage") {
-                        input_tokens = usage
+                        if let Some(inp) = usage
                             .get("input_tokens")
-                            .and_then(serde_json::Value::as_u64);
+                            .and_then(serde_json::Value::as_u64)
+                        {
+                            input_tokens = Some(inp);
+                        }
+                        if let Some(out) = usage
+                            .get("output_tokens")
+                            .and_then(serde_json::Value::as_u64)
+                        {
+                            output_tokens = Some(output_tokens.map_or(out, |cur| cur.max(out)));
+                        }
+                        if let Some(c1h) = usage
+                            .get("cache_creation")
+                            .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+                            .and_then(serde_json::Value::as_u64)
+                        {
+                            cache_creation_1h_tokens = c1h;
+                        }
+                        if let Some(c5m) = usage
+                            .get("cache_creation")
+                            .and_then(|c| c.get("ephemeral_5m_input_tokens"))
+                            .and_then(serde_json::Value::as_u64)
+                        {
+                            cache_creation_tokens = c5m;
+                        } else if let Some(cc) = usage
+                            .get("cache_creation_input_tokens")
+                            .and_then(serde_json::Value::as_u64)
+                        {
+                            cache_creation_tokens = cc.saturating_sub(cache_creation_1h_tokens);
+                        }
+                        if let Some(cr) = usage
+                            .get("cache_read_input_tokens")
+                            .and_then(serde_json::Value::as_u64)
+                        {
+                            cache_read_tokens = cr;
+                        }
                     }
                 }
             }
             Some("message_delta") => {
                 if let Some(usage) = json.get("usage") {
-                    output_tokens = usage
+                    if let Some(out) = usage
                         .get("output_tokens")
-                        .and_then(serde_json::Value::as_u64);
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        output_tokens = Some(out);
+                    }
+                    if let Some(inp) = usage
+                        .get("input_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        input_tokens = Some(inp);
+                    }
+                    if let Some(c1h) = usage
+                        .get("cache_creation")
+                        .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        cache_creation_1h_tokens = c1h;
+                    }
+                    if let Some(c5m) = usage
+                        .get("cache_creation")
+                        .and_then(|c| c.get("ephemeral_5m_input_tokens"))
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        cache_creation_tokens = c5m;
+                    } else if let Some(cc) = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        cache_creation_tokens = cc.saturating_sub(cache_creation_1h_tokens);
+                    }
+                    if let Some(cr) = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        cache_read_tokens = cr;
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    let input = input_tokens?;
-    let output = output_tokens?;
+    // Return usage even on truncated streams as long as `message_start` gave us input/cache tokens.
+    let has_usage = input_tokens.is_some()
+        || output_tokens.is_some()
+        || cache_creation_tokens > 0
+        || cache_creation_1h_tokens > 0
+        || cache_read_tokens > 0;
+    if !has_usage {
+        return None;
+    }
 
-    Some(UsageData {
-        provider: sanctum_budget::Provider::Anthropic,
+    Some(TokenUsage {
+        provider: BudgetProvider::Anthropic,
         model: model.unwrap_or_else(|| "unknown".to_string()),
-        input_tokens: input,
-        output_tokens: output,
+        input_tokens: input_tokens.unwrap_or(0),
+        output_tokens: output_tokens.unwrap_or(0),
+        cache_creation_tokens,
+        cache_creation_1h_tokens,
+        cache_read_tokens,
+        thinking_tokens: 0,
     })
 }
 
 /// Extract usage from Google Gemini-format SSE events.
-///
-/// Google includes `usageMetadata` in each streaming chunk. The last chunk
-/// contains the cumulative final counts.
-fn try_google_sse(events: &[SseEvent]) -> Option<UsageData> {
-    // Walk events in reverse to find the last chunk with usageMetadata.
-    // Use match/continue (not `?`) to avoid returning None from the function
-    // when a single chunk fails to parse — we want to keep searching.
+fn try_google_sse(events: &[SseEvent]) -> Option<TokenUsage> {
+    let fallback_model = events
+        .iter()
+        .find_map(|ev| {
+            serde_json::from_str::<serde_json::Value>(&ev.data)
+                .ok()
+                .and_then(|v| {
+                    v.get("modelVersion")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+
     for event in events.iter().rev() {
-        let json: serde_json::Value = match serde_json::from_str(&event.data) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&event.data) else {
+            continue;
         };
 
         let Some(obj) = json.as_object() else {
@@ -251,8 +438,7 @@ fn try_google_sse(events: &[SseEvent]) -> Option<UsageData> {
         let model = obj
             .get("modelVersion")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown")
-            .to_string();
+            .map_or_else(|| fallback_model.clone(), str::to_owned);
 
         let Some(input_tokens) = usage_metadata
             .get("promptTokenCount")
@@ -260,22 +446,706 @@ fn try_google_sse(events: &[SseEvent]) -> Option<UsageData> {
         else {
             continue;
         };
-        let Some(output_tokens) = usage_metadata
+
+        let output_tokens = usage_metadata
             .get("candidatesTokenCount")
             .and_then(serde_json::Value::as_u64)
-        else {
-            continue;
-        };
+            .unwrap_or(0);
+        let thinking_tokens = usage_metadata
+            .get("thoughtsTokenCount")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let cache_read_tokens = usage_metadata
+            .get("cachedContentTokenCount")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
 
-        return Some(UsageData {
-            provider: sanctum_budget::Provider::Google,
+        return Some(TokenUsage {
+            provider: BudgetProvider::Google,
             model,
             input_tokens,
             output_tokens,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            cache_read_tokens,
+            thinking_tokens,
         });
     }
 
     None
+}
+
+// ============================================================================
+// Sliding-Window Overlap Redaction for Streaming SSE Responses
+// ============================================================================
+
+// Bound both the undecoded frame and the ordered queue waiting for complete tokens.
+// Reaching either limit aborts the response before uninspected bytes are delivered.
+const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PENDING_FRAMES: usize = 1024;
+
+#[derive(Default)]
+struct DeltaChannel {
+    text: String,
+    fragments: Vec<Fragment>,
+}
+
+struct Fragment {
+    frame: usize,
+    pointer: String,
+    start: usize,
+    end: usize,
+}
+
+struct PendingFrame {
+    wire_len: usize,
+    fields: Vec<String>,
+    data: Option<String>,
+    json: Option<Value>,
+}
+
+// A choice index is stable across events even when only that choice is present.
+// The JSON pointer locates its actual position in this particular event.
+fn visit_deltas(json: &Value, mut visit: impl FnMut(String, String, &str)) {
+    if let Some(choices) = json["choices"].as_array() {
+        for (i, choice) in choices.iter().enumerate() {
+            let choice_id = choice["index"].as_u64().unwrap_or(i as u64);
+            let delta = &choice["delta"];
+            for field in ["content", "reasoning_content", "refusal"] {
+                if let Some(text) = delta[field].as_str() {
+                    visit(
+                        format!("choice/{choice_id}/{field}"),
+                        format!("/choices/{i}/delta/{field}"),
+                        text,
+                    );
+                }
+            }
+            if let Some(calls) = delta["tool_calls"].as_array() {
+                for (j, call) in calls.iter().enumerate() {
+                    if let Some(text) = call["function"]["arguments"].as_str() {
+                        let call_id = call["index"].as_u64().unwrap_or(j as u64);
+                        visit(
+                            format!("choice/{choice_id}/tool/{call_id}"),
+                            format!("/choices/{i}/delta/tool_calls/{j}/function/arguments"),
+                            text,
+                        );
+                    }
+                }
+            }
+            if let Some(text) = delta["function_call"]["arguments"].as_str() {
+                visit(
+                    format!("choice/{choice_id}/function"),
+                    format!("/choices/{i}/delta/function_call/arguments"),
+                    text,
+                );
+            }
+        }
+    }
+    if let Some(text) = json["delta"].as_str() {
+        let event = json["type"].as_str().unwrap_or("");
+        let output = json["output_index"].as_u64().unwrap_or(0);
+        let part = json["content_index"].as_u64().unwrap_or(0);
+        visit(
+            format!("response/{event}/{output}/{part}/"),
+            "/delta".to_owned(),
+            text,
+        );
+    } else {
+        let block = json["index"].as_u64().unwrap_or(0);
+        for field in ["text", "thinking", "partial_json"] {
+            if let Some(text) = json["delta"][field].as_str() {
+                visit(
+                    format!("block/{block}/{field}"),
+                    format!("/delta/{field}"),
+                    text,
+                );
+            }
+        }
+    }
+    if let Some(candidates) = json["candidates"].as_array() {
+        for (i, candidate) in candidates.iter().enumerate() {
+            let candidate_id = candidate["index"].as_u64().unwrap_or(i as u64);
+            if let Some(parts) = candidate["content"]["parts"].as_array() {
+                for (j, part) in parts.iter().enumerate() {
+                    if let Some(text) = part["text"].as_str() {
+                        visit(
+                            format!("candidate/{candidate_id}/{j}"),
+                            format!("/candidates/{i}/content/parts/{j}/text"),
+                            text,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Redact a buffered SSE response using the same framing and limits as the live transport.
+pub fn redact_sse_stream(body: &str) -> Result<(String, usize), ProxyError> {
+    let mut processor = SseStreamingProcessor::new();
+    let mut output = processor.push_bytes(body.as_bytes())?;
+    output.extend(processor.finish());
+    if processor.total_redactions() == 0 && processor.frame.is_empty() {
+        Ok((body.to_owned(), 0))
+    } else {
+        Ok((
+            String::from_utf8(output)
+                .map_err(|_| ProxyError::Upstream("invalid SSE output encoding".into()))?,
+            processor.total_redactions(),
+        ))
+    }
+}
+
+/// Incremental usage accumulator for streaming SSE responses.
+///
+/// Tracks usage across `OpenAI` Chat Completions, `OpenAI` Responses API, Anthropic
+/// Messages API (including 5m and 1h cache writes and partial/cancelled streams),
+/// and Google Gemini streams without needing to retain the entire response body.
+#[derive(Debug, Default)]
+struct StreamingUsageAccumulator {
+    openai_responses: Option<TokenUsage>,
+    openai_chat: Option<TokenUsage>,
+    google: Option<TokenUsage>,
+    google_model: Option<String>,
+    anthropic_model: Option<String>,
+    anthropic_input: Option<u64>,
+    anthropic_output: Option<u64>,
+    anthropic_cache_5m: u64,
+    anthropic_cache_1h: u64,
+    anthropic_cache_read: u64,
+}
+
+impl StreamingUsageAccumulator {
+    fn observe(&mut self, event: &SseEvent, json: &Value) {
+        // 1. OpenAI Responses API
+        let event_type = json
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .or(event.event_type.as_deref());
+        if event_type.is_some_and(|t| t.starts_with("response.")) {
+            if let Some(usage) = try_openai_responses_sse(std::slice::from_ref(event)) {
+                self.openai_responses = Some(usage);
+                return;
+            }
+        }
+
+        // 2. Anthropic `message_start` / `message_delta`
+        match event_type {
+            Some("message_start") => {
+                if let Some(msg) = json.get("message") {
+                    if self.anthropic_model.is_none() {
+                        self.anthropic_model = msg
+                            .get("model")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                    }
+                    if let Some(usage) = msg.get("usage") {
+                        self.observe_anthropic_usage(usage, true);
+                    }
+                }
+                return;
+            }
+            Some("message_delta") => {
+                if let Some(usage) = json.get("usage") {
+                    self.observe_anthropic_usage(usage, false);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        // 3. Google Gemini `usageMetadata`
+        if let Some(model) = json.get("modelVersion").and_then(serde_json::Value::as_str) {
+            self.google_model = Some(model.to_owned());
+        }
+        if let Some(mut usage) = json
+            .get("usageMetadata")
+            .and_then(|_| try_google_sse(std::slice::from_ref(event)))
+        {
+            if usage.model == "unknown" {
+                if let Some(ref model) = self.google_model {
+                    usage.model.clone_from(model);
+                }
+            }
+            self.google = Some(usage);
+            return;
+        }
+
+        // 4. OpenAI Chat Completions `usage`
+        if let Some(usage) = json
+            .get("usage")
+            .filter(|u| !u.is_null())
+            .and_then(|_| try_openai_chat_sse(std::slice::from_ref(event)))
+        {
+            self.openai_chat = Some(usage);
+        }
+    }
+
+    fn observe_anthropic_usage(&mut self, usage: &serde_json::Value, take_max_output: bool) {
+        if let Some(inp) = usage
+            .get("input_tokens")
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.anthropic_input = Some(inp);
+        }
+        if let Some(out) = usage
+            .get("output_tokens")
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.anthropic_output = Some(if take_max_output {
+                self.anthropic_output.map_or(out, |cur| cur.max(out))
+            } else {
+                out
+            });
+        }
+        if let Some(c1h) = usage
+            .get("cache_creation")
+            .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.anthropic_cache_1h = c1h;
+        }
+        if let Some(c5m) = usage
+            .get("cache_creation")
+            .and_then(|c| c.get("ephemeral_5m_input_tokens"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.anthropic_cache_5m = c5m;
+        } else if let Some(cc) = usage
+            .get("cache_creation_input_tokens")
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.anthropic_cache_5m = cc.saturating_sub(self.anthropic_cache_1h);
+        }
+        if let Some(cr) = usage
+            .get("cache_read_input_tokens")
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.anthropic_cache_read = cr;
+        }
+    }
+
+    fn current_usage(
+        &self,
+        provider_override: Option<BudgetProvider>,
+        dialect: Option<&str>,
+    ) -> Option<TokenUsage> {
+        let anthropic = || {
+            let has_usage = self.anthropic_input.is_some()
+                || self.anthropic_output.is_some()
+                || self.anthropic_cache_5m > 0
+                || self.anthropic_cache_1h > 0
+                || self.anthropic_cache_read > 0;
+            has_usage.then(|| TokenUsage {
+                provider: BudgetProvider::Anthropic,
+                model: self
+                    .anthropic_model
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_owned()),
+                input_tokens: self.anthropic_input.unwrap_or(0),
+                output_tokens: self.anthropic_output.unwrap_or(0),
+                cache_creation_tokens: self.anthropic_cache_5m,
+                cache_creation_1h_tokens: self.anthropic_cache_1h,
+                cache_read_tokens: self.anthropic_cache_read,
+                thinking_tokens: 0,
+            })
+        };
+        let usage = match dialect {
+            Some("anthropic") => anthropic(),
+            Some("google") => self.google.clone(),
+            Some("openai_responses") => self.openai_responses.clone(),
+            Some("openai") => self
+                .openai_chat
+                .clone()
+                .or_else(|| self.openai_responses.clone()),
+            _ => self
+                .openai_responses
+                .clone()
+                .or_else(anthropic)
+                .or_else(|| self.google.clone())
+                .or_else(|| self.openai_chat.clone()),
+        }?;
+        Some(if let Some(p) = provider_override {
+            usage.for_provider(p)
+        } else {
+            usage
+        })
+    }
+}
+
+/// Incrementally inspect independent provider delta channels while preserving SSE frame order.
+#[derive(Default)]
+pub struct SseStreamingProcessor {
+    frame: Vec<u8>,
+    after_cr: bool,
+    pending_bytes: usize,
+    first_frame: usize,
+    pending: VecDeque<PendingFrame>,
+    channels: HashMap<String, DeltaChannel>,
+    usage: StreamingUsageAccumulator,
+    total_redactions: usize,
+}
+
+impl SseStreamingProcessor {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub const fn total_redactions(&self) -> usize {
+        self.total_redactions
+    }
+
+    pub fn current_usage(
+        &self,
+        provider_override: Option<BudgetProvider>,
+        dialect: Option<&str>,
+    ) -> Option<TokenUsage> {
+        self.usage.current_usage(provider_override, dialect)
+    }
+
+    /// Accept LF, CRLF and CR, including a CRLF split across network reads. Each byte
+    /// is inspected once and an oversized frame is never converted to a partial event.
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<u8>, ProxyError> {
+        let mut out = Vec::new();
+        for &byte in chunk {
+            if std::mem::take(&mut self.after_cr) && byte == b'\n' {
+                continue;
+            }
+            self.after_cr = byte == b'\r';
+            self.frame.push(if self.after_cr { b'\n' } else { byte });
+            if self.frame.len() > MAX_PENDING_BYTES {
+                return Err(inspection_limit());
+            }
+            if self.frame.ends_with(b"\n\n") {
+                let bytes = std::mem::take(&mut self.frame);
+                let frame = std::str::from_utf8(&bytes[..bytes.len() - 2]).map_err(|_| {
+                    ProxyError::Upstream("invalid UTF-8 in upstream SSE frame".to_owned())
+                })?;
+                self.process_frame(frame, &mut out)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// SSE discards a trailing frame without a dispatching blank line at EOF.
+    pub fn finish(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.close_channels(|_| true);
+        self.emit_ready(&mut out);
+        out
+    }
+
+    fn process_frame(&mut self, frame: &str, out: &mut Vec<u8>) -> Result<(), ProxyError> {
+        self.pending_bytes += frame.len() + 2;
+        if self.pending_bytes > MAX_PENDING_BYTES || self.pending.len() >= MAX_PENDING_FRAMES {
+            return Err(inspection_limit());
+        }
+        let mut fields = Vec::new();
+        let mut event_type = None;
+        let mut data_lines = Vec::new();
+        for line in frame.lines() {
+            let (name, value) = line.split_once(':').unwrap_or((line, ""));
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            if name == "data" {
+                data_lines.push(value);
+            } else if !line.is_empty() {
+                if name == "event" {
+                    event_type = Some(value.to_owned());
+                }
+                let (safe, hits) = redact_credentials(value);
+                self.total_redactions += hits.len();
+                fields.push(if hits.is_empty() {
+                    line.to_owned()
+                } else {
+                    format!("{name}: {safe}")
+                });
+            }
+        }
+        let data = (!data_lines.is_empty()).then(|| data_lines.join("\n"));
+        let json = data
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<Value>(value).ok());
+        let frame_index = self.first_frame + self.pending.len();
+        let mut complete = Vec::new();
+        if let Some(ref json) = json {
+            let event = SseEvent {
+                event_type,
+                data: data.as_deref().unwrap_or_default().to_owned(),
+            };
+            self.usage.observe(&event, json);
+            visit_deltas(json, |channel, pointer, text| {
+                if text.is_empty() {
+                    return;
+                }
+                if text.starts_with(char::is_whitespace)
+                    && self.channels.get(&channel).is_some_and(|lane| {
+                        lane.fragments
+                            .last()
+                            .is_some_and(|last| last.frame < frame_index)
+                            && safe_at_space(&lane.text)
+                    })
+                {
+                    self.close_channel(&channel);
+                }
+                let lane = self.channels.entry(channel.clone()).or_default();
+                let start = lane.text.len();
+                lane.text.push_str(text);
+                lane.fragments.push(Fragment {
+                    frame: frame_index,
+                    pointer,
+                    start,
+                    end: lane.text.len(),
+                });
+                if text.ends_with(char::is_whitespace) && safe_at_space(&lane.text) {
+                    complete.push(channel);
+                }
+            });
+        }
+        let closed_prefixes = json
+            .as_ref()
+            .map(closed_channel_prefixes)
+            .unwrap_or_default();
+        let done = data.as_deref() == Some("[DONE]");
+        self.pending.push_back(PendingFrame {
+            wire_len: frame.len() + 2,
+            fields,
+            data,
+            json,
+        });
+        for channel in complete {
+            if self.channels.get(&channel).is_some_and(|lane| {
+                lane.text.ends_with(char::is_whitespace) && safe_at_space(&lane.text)
+            }) {
+                self.close_channel(&channel);
+            }
+        }
+        if done || !closed_prefixes.is_empty() {
+            self.close_channels(|name| {
+                done || closed_prefixes
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+            });
+        }
+        self.emit_ready(out);
+        Ok(())
+    }
+
+    fn close_channels(&mut self, matching: impl Fn(&str) -> bool) {
+        let names: Vec<_> = self
+            .channels
+            .keys()
+            .filter(|name| matching(name))
+            .cloned()
+            .collect();
+        for name in names {
+            self.close_channel(&name);
+        }
+    }
+
+    fn close_channel(&mut self, name: &str) {
+        if let Some(channel) = self.channels.remove(name) {
+            let matches = credential_ranges(&channel.text);
+            self.total_redactions += matches.len();
+            let mut matches = matches.as_slice();
+            for fragment in channel.fragments {
+                while matches.first().is_some_and(|hit| hit.end <= fragment.start) {
+                    matches = &matches[1..];
+                }
+                if matches.first().is_none_or(|hit| hit.start >= fragment.end) {
+                    continue;
+                }
+                let mut replacement = String::new();
+                let mut cursor = fragment.start;
+                for hit in matches.iter().take_while(|hit| hit.start < fragment.end) {
+                    if cursor < hit.start {
+                        replacement.push_str(&channel.text[cursor..hit.start]);
+                    }
+                    if hit.start >= fragment.start {
+                        replacement.push_str(&hit.replacement);
+                    }
+                    cursor = hit.end.min(fragment.end);
+                }
+                replacement.push_str(&channel.text[cursor..fragment.end]);
+                if let Some(value) = self.pending[fragment.frame - self.first_frame]
+                    .json
+                    .as_mut()
+                    .and_then(|v| v.pointer_mut(&fragment.pointer))
+                {
+                    *value = Value::String(replacement);
+                }
+            }
+        }
+    }
+
+    fn emit_ready(&mut self, out: &mut Vec<u8>) {
+        let first_held = self
+            .channels
+            .values()
+            .filter_map(|lane| lane.fragments.first())
+            .map(|f| f.frame)
+            .min()
+            .unwrap_or(self.first_frame + self.pending.len());
+        let ready = first_held - self.first_frame;
+        self.first_frame = first_held;
+        for frame in self.pending.drain(..ready) {
+            self.pending_bytes -= frame.wire_len;
+            for field in frame.fields {
+                out.extend_from_slice(field.as_bytes());
+                out.push(b'\n');
+            }
+            let data = if let Some(mut json) = frame.json {
+                scrub_json(&mut json, &mut self.total_redactions);
+                Some(json.to_string())
+            } else {
+                frame
+                    .data
+                    .map(|s| scrub_string(&s, &mut self.total_redactions))
+            };
+            if let Some(data) = data {
+                for line in data.split('\n') {
+                    out.extend_from_slice(b"data: ");
+                    out.extend_from_slice(line.as_bytes());
+                    out.push(b'\n');
+                }
+            }
+            out.push(b'\n');
+        }
+    }
+}
+
+fn closed_channel_prefixes(json: &Value) -> Vec<String> {
+    let mut closed_prefixes = Vec::new();
+    if json["type"] == "content_block_stop" {
+        closed_prefixes.push(format!("block/{}/", json["index"].as_u64().unwrap_or(0)));
+    }
+    for (field, prefix, finish) in [
+        ("choices", "choice", "finish_reason"),
+        ("candidates", "candidate", "finishReason"),
+    ] {
+        if let Some(items) = json[field].as_array() {
+            for (i, item) in items.iter().enumerate() {
+                if item[finish].is_string() {
+                    let index = item["index"].as_u64().unwrap_or(i as u64);
+                    closed_prefixes.push(format!("{prefix}/{index}/"));
+                }
+            }
+        }
+    }
+    if let Some(event) = json["type"]
+        .as_str()
+        .and_then(|kind| kind.strip_suffix(".done"))
+    {
+        let output = json["output_index"].as_u64().unwrap_or(0);
+        let part = json["content_index"].as_u64().unwrap_or(0);
+        closed_prefixes.push(format!("response/{event}.delta/{output}/{part}/"));
+    }
+    closed_prefixes
+}
+
+fn inspection_limit() -> ProxyError {
+    ProxyError::PayloadTooLarge {
+        reason: "SSE event or pending credential inspection exceeded the proxy limit".to_owned(),
+    }
+}
+
+struct CredentialRange {
+    start: usize,
+    end: usize,
+    replacement: String,
+}
+
+fn credential_ranges(text: &str) -> Vec<CredentialRange> {
+    // Streamed text can carry only the auth scheme and token, without a header name.
+    static BEARER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\b(?i:Bearer) [A-Za-z0-9_\-.+/=]{20,}")
+            .unwrap_or_else(|_| std::process::abort())
+    });
+    let mut hits = detect_credentials_with_config(
+        text,
+        DEFAULT_ENTROPY_THRESHOLD,
+        DEFAULT_ENTROPY_MIN_LENGTH,
+        &HashSet::new(),
+    );
+    hits.extend(BEARER.find_iter(text).map(|found| CredentialDetection {
+        credential_type: "Bearer Token".to_owned(),
+        matched_text: found.as_str().to_owned(),
+        start: found.start(),
+        end: found.end(),
+    }));
+    hits.sort_by_key(|hit| hit.start);
+    let mut end = 0;
+    let mut ranges = Vec::new();
+    for hit in hits {
+        if hit.start < end {
+            continue;
+        }
+        end = hit.end;
+        if hit.matched_text.starts_with("-----BEGIN ") {
+            let footer = hit.matched_text.replacen("-----BEGIN ", "-----END ", 1);
+            end = text[end..]
+                .find(&footer)
+                .map_or(text.len(), |i| end + i + footer.len());
+        }
+        let hash = sanctum_firewall::allowlist::hash_value(&text[hit.start..end]);
+        ranges.push(CredentialRange {
+            start: hit.start,
+            end,
+            replacement: format!("[REDACTED:{}:{}]", hit.credential_type, &hash[..4]),
+        });
+    }
+    ranges
+}
+
+fn scrub_string(text: &str, count: &mut usize) -> String {
+    let mut value = text.to_owned();
+    let hits = credential_ranges(text);
+    *count += hits.len();
+    for hit in hits.iter().rev() {
+        value.replace_range(hit.start..hit.end, &hit.replacement);
+    }
+    value
+}
+
+// Redact decoded string values, never raw serialized JSON punctuation.
+fn scrub_json(json: &mut Value, count: &mut usize) {
+    match json {
+        Value::String(s) => *s = scrub_string(s, count),
+        Value::Object(map) => {
+            for value in map.values_mut() {
+                scrub_json(value, count);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_json(item, count);
+            }
+        }
+        _ => {}
+    }
+}
+
+// Whitespace terminates single-token patterns. Retain multi-word header contexts until
+// their value is complete, and hold a PEM block through its matching full footer.
+fn safe_at_space(text: &str) -> bool {
+    if let Some((_, tail)) = text.rsplit_once("-----BEGIN") {
+        let Some((label, rest)) = tail.split_once("-----") else {
+            return false;
+        };
+        if !rest.contains(&format!("-----END{label}-----")) {
+            return false;
+        }
+    }
+    let trimmed =
+        text.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\''));
+    !["authorization", "aws_secret_access_key", "bearer"]
+        .iter()
+        .any(|suffix| {
+            trimmed
+                .get(trimmed.len().saturating_sub(suffix.len())..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(suffix))
+        })
 }
 
 #[cfg(test)]
@@ -288,14 +1158,12 @@ mod tests {
 
     #[test]
     fn parse_empty_body() {
-        let events = parse_sse_events("");
-        assert!(events.is_empty());
+        assert!(parse_sse_events("").is_empty());
     }
 
     #[test]
     fn parse_single_data_event() {
-        let body = "data: hello world\n\n";
-        let events = parse_sse_events(body);
+        let events = parse_sse_events("data: hello world\n\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "hello world");
         assert_eq!(events[0].event_type, None);
@@ -312,8 +1180,7 @@ mod tests {
 
     #[test]
     fn parse_multiple_events() {
-        let body = "data: first\n\ndata: second\n\ndata: third\n\n";
-        let events = parse_sse_events(body);
+        let events = parse_sse_events("data: first\n\ndata: second\n\ndata: third\n\n");
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].data, "first");
         assert_eq!(events[1].data, "second");
@@ -322,68 +1189,71 @@ mod tests {
 
     #[test]
     fn parse_multi_line_data() {
-        let body = "data: line1\ndata: line2\n\n";
-        let events = parse_sse_events(body);
+        let events = parse_sse_events("data: line1\ndata: line2\n\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "line1\nline2");
     }
 
     #[test]
     fn parse_comments_ignored() {
-        let body = ": this is a comment\ndata: hello\n\n";
-        let events = parse_sse_events(body);
+        let events = parse_sse_events(": this is a comment\ndata: hello\n\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "hello");
     }
 
     #[test]
-    fn parse_done_event() {
-        let body = "data: {\"content\":\"hi\"}\n\ndata: [DONE]\n\n";
-        let events = parse_sse_events(body);
+    fn parse_done_and_trailing_events() {
+        let events = parse_sse_events("data: {\"content\":\"hi\"}\n\ndata: [DONE]\n\n");
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].data, "[DONE]");
+
+        let trailing = parse_sse_events("data: trailing");
+        assert_eq!(trailing.len(), 1);
+        assert_eq!(trailing[0].data, "trailing");
     }
 
     #[test]
-    fn parse_trailing_event_without_blank_line() {
-        let body = "data: trailing";
-        let events = parse_sse_events(body);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data, "trailing");
+    fn parse_data_preserves_extra_leading_spaces() {
+        let events = parse_sse_events("data:   three spaces\n\n");
+        assert_eq!(events[0].data, "  three spaces");
+        let no_space = parse_sse_events("data:no-space\n\n");
+        assert_eq!(no_space[0].data, "no-space");
     }
 
-    #[test]
-    fn parse_data_with_leading_space() {
-        // SSE spec: single leading space after colon is stripped
-        let body = "data: hello\n\n";
-        let events = parse_sse_events(body);
-        assert_eq!(events[0].data, "hello");
-    }
-
-    #[test]
-    fn parse_data_without_space_after_colon() {
-        let body = "data:no-space\n\n";
-        let events = parse_sse_events(body);
-        assert_eq!(events[0].data, "no-space");
-    }
-
-    // ---- OpenAI SSE usage extraction ----
+    // ---- OpenAI Chat & Responses API SSE usage extraction ----
 
     #[test]
     fn openai_sse_with_usage_in_final_chunk() {
         let body = concat!(
             "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}],\"usage\":null}\n\n",
-            "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150}}\n\n",
+            "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n",
             "data: [DONE]\n\n"
         );
         let events = parse_sse_events(body);
-        let usage = extract_usage_from_events(&events);
-        assert!(usage.is_some());
-        let usage = usage.unwrap();
+        let usage = extract_token_usage_from_events(&events).unwrap();
         assert_eq!(usage.provider, Provider::OpenAI);
         assert_eq!(usage.model, "gpt-4o");
         assert_eq!(usage.input_tokens, 100);
         assert_eq!(usage.output_tokens, 50);
+        assert_eq!(usage.cache_read_tokens, 40);
+    }
+
+    #[test]
+    fn openai_responses_api_sse_usage_extracted() {
+        let body = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":500,\"output_tokens\":200,\"input_tokens_details\":{\"cached_tokens\":100},\"output_tokens_details\":{\"reasoning_tokens\":75}}}}\n\n"
+        );
+        let events = parse_sse_events(body);
+        let usage = extract_token_usage_from_events(&events).unwrap();
+        assert_eq!(usage.provider, Provider::OpenAI);
+        assert_eq!(usage.model, "gpt-5.4");
+        assert_eq!(usage.input_tokens, 500);
+        assert_eq!(usage.output_tokens, 200);
+        assert_eq!(usage.cache_read_tokens, 100);
+        assert_eq!(usage.thinking_tokens, 75);
     }
 
     #[test]
@@ -393,34 +1263,29 @@ mod tests {
             "data: [DONE]\n\n"
         );
         let events = parse_sse_events(body);
-        let usage = extract_usage_from_events(&events);
-        assert!(usage.is_none());
+        assert!(extract_usage_from_events(&events).is_none());
     }
 
     #[test]
-    fn openai_sse_usage_in_middle_chunk_still_found() {
-        // Edge case: usage appears in a non-final chunk (unusual but should still work)
+    fn openai_malformed_json_after_usage_still_extracts() {
         let body = concat!(
-            "data: {\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":100,\"total_tokens\":300}}\n\n",
-            "data: {\"model\":\"gpt-4o\",\"choices\":[],\"usage\":null}\n\n",
+            "data: {\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":17,\"total_tokens\":59}}\n\n",
+            "data: {truncated response\n\n",
             "data: [DONE]\n\n"
         );
         let events = parse_sse_events(body);
-        let usage = extract_usage_from_events(&events);
-        // Should still find it by walking backwards past null-usage chunks
-        assert!(usage.is_some());
-        let usage = usage.unwrap();
-        assert_eq!(usage.input_tokens, 200);
-        assert_eq!(usage.output_tokens, 100);
+        let usage = extract_usage_from_events(&events).unwrap();
+        assert_eq!(usage.input_tokens, 42);
+        assert_eq!(usage.output_tokens, 17);
     }
 
     // ---- Anthropic SSE usage extraction ----
 
     #[test]
-    fn anthropic_sse_extracts_split_usage() {
+    fn anthropic_sse_extracts_split_usage_and_cache_tokens() {
         let body = concat!(
             "event: message_start\n",
-            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6-20260320\",\"usage\":{\"input_tokens\":200,\"output_tokens\":0}}}\n\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6-20260320\",\"usage\":{\"input_tokens\":200,\"output_tokens\":0,\"cache_creation_input_tokens\":1500,\"cache_read_input_tokens\":3000}}}\n\n",
             "event: content_block_delta\n",
             "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
             "event: message_delta\n",
@@ -429,151 +1294,47 @@ mod tests {
             "data: {\"type\":\"message_stop\"}\n\n"
         );
         let events = parse_sse_events(body);
-        let usage = extract_usage_from_events(&events);
-        assert!(usage.is_some());
-        let usage = usage.unwrap();
+        let usage = extract_token_usage_from_events(&events).unwrap();
         assert_eq!(usage.provider, Provider::Anthropic);
         assert_eq!(usage.model, "claude-sonnet-4-6-20260320");
         assert_eq!(usage.input_tokens, 200);
         assert_eq!(usage.output_tokens, 100);
+        assert_eq!(usage.cache_creation_tokens, 1500);
+        assert_eq!(usage.cache_read_tokens, 3000);
     }
 
     #[test]
-    fn anthropic_sse_missing_message_delta_returns_none() {
-        // Only message_start, no message_delta with output_tokens
+    fn anthropic_sse_truncated_stream_preserves_input_tokens() {
+        // Stream cut off after message_start (no message_delta) MUST still account for input tokens!
         let body = concat!(
             "event: message_start\n",
-            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6-20260320\",\"usage\":{\"input_tokens\":200,\"output_tokens\":0}}}\n\n",
-            "event: message_stop\n",
-            "data: {\"type\":\"message_stop\"}\n\n"
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6-20260320\",\"usage\":{\"input_tokens\":50000,\"output_tokens\":1}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n"
         );
         let events = parse_sse_events(body);
-        let usage = extract_usage_from_events(&events);
-        assert!(usage.is_none());
+        let usage = extract_token_usage_from_events(&events).unwrap();
+        assert_eq!(usage.provider, Provider::Anthropic);
+        assert_eq!(usage.input_tokens, 50_000);
+        assert_eq!(usage.output_tokens, 1);
     }
 
-    // ---- Google SSE usage extraction ----
+    // ---- Google Gemini SSE usage extraction ----
 
     #[test]
-    fn google_sse_extracts_from_last_chunk() {
+    fn google_sse_extracts_thoughts_and_cache_tokens() {
         let body = concat!(
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}],\"modelVersion\":\"gemini-2.5-pro\",\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":50}}\n\n",
-            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" there\"}]}}],\"modelVersion\":\"gemini-2.5-pro\",\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":150}}\n\n"
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" there\"}]}}],\"modelVersion\":\"gemini-2.5-pro\",\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":150,\"thoughtsTokenCount\":400,\"cachedContentTokenCount\":120}}\n\n"
         );
         let events = parse_sse_events(body);
-        let usage = extract_usage_from_events(&events);
-        assert!(usage.is_some());
-        let usage = usage.unwrap();
+        let usage = extract_token_usage_from_events(&events).unwrap();
         assert_eq!(usage.provider, Provider::Google);
         assert_eq!(usage.model, "gemini-2.5-pro");
         assert_eq!(usage.input_tokens, 300);
         assert_eq!(usage.output_tokens, 150);
-    }
-
-    #[test]
-    fn google_sse_single_chunk() {
-        let body = "data: {\"modelVersion\":\"gemini-2.5-flash\",\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":25}}\n\n";
-        let events = parse_sse_events(body);
-        let usage = extract_usage_from_events(&events);
-        assert!(usage.is_some());
-        let usage = usage.unwrap();
-        assert_eq!(usage.provider, Provider::Google);
-        assert_eq!(usage.input_tokens, 50);
-        assert_eq!(usage.output_tokens, 25);
-    }
-
-    // ---- Edge cases ----
-
-    #[test]
-    fn empty_events_returns_none() {
-        let usage = extract_usage_from_events(&[]);
-        assert!(usage.is_none());
-    }
-
-    #[test]
-    fn non_json_events_returns_none() {
-        let events = vec![SseEvent {
-            event_type: None,
-            data: "not json at all".to_string(),
-        }];
-        let usage = extract_usage_from_events(&events);
-        assert!(usage.is_none());
-    }
-
-    #[test]
-    fn done_only_returns_none() {
-        let events = vec![SseEvent {
-            event_type: None,
-            data: "[DONE]".to_string(),
-        }];
-        let usage = extract_usage_from_events(&events);
-        assert!(usage.is_none());
-    }
-
-    #[test]
-    fn malformed_json_in_stream_skipped_gracefully() {
-        let body = concat!(
-            "data: {bad json}\n\n",
-            "data: {\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
-            "data: [DONE]\n\n"
-        );
-        let events = parse_sse_events(body);
-        let usage = extract_usage_from_events(&events);
-        assert!(usage.is_some());
-        let usage = usage.unwrap();
-        assert_eq!(usage.input_tokens, 10);
-        assert_eq!(usage.output_tokens, 5);
-    }
-
-    // ---- Regression: malformed JSON AFTER valid usage must not abort extraction ----
-
-    #[test]
-    fn openai_malformed_json_after_usage_still_extracts() {
-        // The valid usage chunk appears BEFORE the malformed chunk in stream order.
-        // Reverse iteration hits the malformed chunk first — must continue, not abort.
-        let body = concat!(
-            "data: {\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":17,\"total_tokens\":59}}\n\n",
-            "data: {truncated response\n\n",
-            "data: [DONE]\n\n"
-        );
-        let events = parse_sse_events(body);
-        let usage = try_openai_sse(&events);
-        assert!(
-            usage.is_some(),
-            "must find usage despite later malformed chunk"
-        );
-        let usage = usage.unwrap();
-        assert_eq!(usage.input_tokens, 42);
-        assert_eq!(usage.output_tokens, 17);
-    }
-
-    #[test]
-    fn openai_chunks_without_usage_key_skipped() {
-        // When stream_options.include_usage is not set, chunks lack the usage key entirely.
-        // The extractor must continue past these, not abort.
-        let body = concat!(
-            "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
-            "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\" there\"}}]}\n\n",
-            "data: [DONE]\n\n"
-        );
-        let events = parse_sse_events(body);
-        let usage = try_openai_sse(&events);
-        assert!(usage.is_none(), "no usage data should be found");
-    }
-
-    #[test]
-    fn openai_empty_usage_object_skipped() {
-        // usage: {} with no prompt_tokens/completion_tokens
-        let body = concat!(
-            "data: {\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{}}\n\n",
-            "data: [DONE]\n\n"
-        );
-        let events = parse_sse_events(body);
-        let usage = try_openai_sse(&events);
-        assert!(
-            usage.is_none(),
-            "empty usage object should not produce data"
-        );
+        assert_eq!(usage.thinking_tokens, 400);
+        assert_eq!(usage.cache_read_tokens, 120);
     }
 
     #[test]
@@ -583,43 +1344,251 @@ mod tests {
             "data: {truncated\n\n"
         );
         let events = parse_sse_events(body);
-        let usage = try_google_sse(&events);
-        assert!(
-            usage.is_some(),
-            "must find usage despite later malformed chunk"
-        );
-        let usage = usage.unwrap();
+        let usage = extract_usage_from_events(&events).unwrap();
         assert_eq!(usage.input_tokens, 100);
         assert_eq!(usage.output_tokens, 50);
     }
 
+    // ---- Sliding-window / split-chunk SSE redaction tests ----
+
     #[test]
-    fn google_chunk_without_usage_metadata_skipped() {
-        // A chunk that is valid JSON but lacks usageMetadata
+    fn redact_sse_catches_credential_split_across_openai_chunks() {
         let body = concat!(
-            "data: {\"modelVersion\":\"gemini-2.5-pro\",\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":50}}\n\n",
-            "data: {\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[]}\n\n"
+            "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"Use key sk-pr\"}}]}\n\n",
+            "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"oj-abcdef1234567890\"}}]}\n\n",
+            "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"abcdef1234567890ab now\"}}]}\n\n",
+            "data: [DONE]\n\n"
         );
-        let events = parse_sse_events(body);
-        let usage = try_google_sse(&events);
+
+        let (redacted, count) = redact_sse_stream(body).unwrap();
+        assert!(count >= 1, "must catch split credential across chunks");
         assert!(
-            usage.is_some(),
-            "must skip chunk without usageMetadata and find earlier one"
+            !redacted.contains("abcdef1234567890"),
+            "secret fragment must not survive in redacted SSE stream: {redacted}"
         );
-        let usage = usage.unwrap();
-        assert_eq!(usage.input_tokens, 100);
+        assert!(
+            redacted.contains("[REDACTED:"),
+            "redacted SSE stream must include placeholder: {redacted}"
+        );
+        // Every non-[DONE] event must remain valid JSON!
+        let parsed = parse_sse_events(&redacted);
+        assert_eq!(parsed.len(), 4);
+        for ev in &parsed[..3] {
+            let v: serde_json::Value =
+                serde_json::from_str(&ev.data).expect("redacted SSE chunk must be valid JSON");
+            assert!(v.get("choices").is_some());
+        }
+        assert_eq!(parsed[3].data, "[DONE]");
     }
 
-    // ---- SSE spec: single leading space stripped ----
+    #[test]
+    fn redact_sse_catches_credential_split_across_anthropic_chunks() {
+        let body = concat!(
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Token: ghp_1234567890\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"abcdefghij1234567890abcdef done\"}}\n\n"
+        );
+
+        let (redacted, count) = redact_sse_stream(body).unwrap();
+        assert!(
+            count >= 1,
+            "must catch split GitHub token across Anthropic chunks"
+        );
+        assert!(!redacted.contains("ghp_1234567890"));
+        assert!(!redacted.contains("abcdefghij1234567890"));
+        assert!(redacted.contains("[REDACTED:"));
+        assert!(redacted.contains("done"));
+    }
 
     #[test]
-    fn parse_data_preserves_extra_leading_spaces() {
-        // SSE spec: only ONE leading space after colon is stripped
-        let body = "data:   three spaces\n\n";
-        let events = parse_sse_events(body);
-        assert_eq!(
-            events[0].data, "  three spaces",
-            "must preserve extra spaces"
+    fn redact_sse_leaves_clean_stream_unchanged() {
+        let body = concat!(
+            "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"world!\"}}]}\n\n",
+            "data: [DONE]\n\n"
         );
+        let (redacted, count) = redact_sse_stream(body).unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(redacted, body);
+    }
+
+    #[test]
+    fn empty_and_non_json_events_return_none() {
+        assert!(extract_usage_from_events(&[]).is_none());
+        let events = vec![SseEvent {
+            event_type: None,
+            data: "not json at all".to_string(),
+        }];
+        assert!(extract_usage_from_events(&events).is_none());
+    }
+
+    #[test]
+    fn streaming_processor_flushes_safe_tokens_immediately_and_redacts_split_secrets() {
+        let mut proc = SseStreamingProcessor::new();
+
+        // Chunk 1 ends on whitespace -> flushed immediately (near-zero TTFT!)
+        let c1 = b"data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n";
+        let out1 = proc.push_bytes(c1).unwrap();
+        assert!(
+            String::from_utf8_lossy(&out1).contains("Hello "),
+            "safe token ending in whitespace must flush immediately"
+        );
+
+        // Chunk 2 starts a secret without a terminating delimiter -> HELD (zero bytes leaked!)
+        let c2 =
+            b"data: {\"id\":\"2\",\"choices\":[{\"delta\":{\"content\":\"sk-proj-123456\"}}]}\n\n";
+        let out2 = proc.push_bytes(c2).unwrap();
+        assert!(
+            out2.is_empty(),
+            "mid-token secret prefix must be held until delimiter arrives"
+        );
+
+        // Chunk 3 completes the secret and ends on space -> redacted & flushed immediately!
+        let c3 = b"data: {\"id\":\"3\",\"choices\":[{\"delta\":{\"content\":\"7890abcdefghij1234567890 \"}}]}\n\n";
+        let out3 = proc.push_bytes(c3).unwrap();
+        let out3_str = String::from_utf8_lossy(&out3);
+        assert!(
+            out3_str.contains("[REDACTED:"),
+            "split secret must be redacted: {out3_str}"
+        );
+        assert!(!out3_str.contains("sk-proj-123456"));
+        assert!(proc.total_redactions() >= 1);
+
+        // Chunk 4 delivers usage + [DONE]
+        let c4 = b"data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25}}\n\ndata: [DONE]\n\n";
+        let out4 = proc.push_bytes(c4).unwrap();
+        assert!(String::from_utf8_lossy(&out4).contains("[DONE]"));
+
+        let _tail = proc.finish();
+        let usage = proc.current_usage(Some(Provider::OpenAI), None);
+        let usage = usage.expect("usage must be captured incrementally");
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 25);
+    }
+
+    fn choice(index: u64, text: &str) -> String {
+        format!(
+            "data: {}\n\n",
+            serde_json::json!({"choices":[{"index":index,"delta":{"content":text}}]})
+        )
+    }
+
+    #[test]
+    fn leading_space_word_tokens_flush_the_preceding_word() {
+        let mut stream = SseStreamingProcessor::new();
+        assert!(stream
+            .push_bytes(choice(0, "Hello").as_bytes())
+            .unwrap()
+            .is_empty());
+        let output = stream.push_bytes(choice(0, " world").as_bytes()).unwrap();
+        assert!(String::from_utf8(output).unwrap().contains("Hello"));
+    }
+
+    #[test]
+    fn parallel_choices_keep_independent_redaction_and_ordered_metadata() {
+        let mut stream = SseStreamingProcessor::new();
+        for frame in [
+            choice(1, "Bearer "),
+            choice(0, "hello "),
+            "id: 7\r\nretry: 500\r\n: ping\r\n\r\n".to_owned(),
+            choice(1, "exampleexample"),
+        ] {
+            assert!(stream.push_bytes(frame.as_bytes()).unwrap().is_empty());
+        }
+        let bytes = stream
+            .push_bytes(choice(1, "exampleexample ").as_bytes())
+            .unwrap();
+        let output = String::from_utf8(bytes).unwrap();
+        assert!(output.contains("[REDACTED:Bearer Token:"));
+        assert!(!output.contains("exampleexample"));
+        assert!(output.find("hello ").unwrap() < output.find("id: 7\nretry: 500\n: ping").unwrap());
+    }
+
+    #[test]
+    fn pem_redaction_covers_contents_through_complete_footer_and_keeps_following_text() {
+        let mut stream = SseStreamingProcessor::new();
+        for segment in [
+            "-----BEGIN ",
+            "PRIVATE KEY-----\n",
+            "example key body\n",
+            "-----END ",
+        ] {
+            assert!(stream
+                .push_bytes(choice(0, segment).as_bytes())
+                .unwrap()
+                .is_empty());
+        }
+        let bytes = stream
+            .push_bytes(choice(0, "PRIVATE KEY----- safe ").as_bytes())
+            .unwrap();
+        let output = String::from_utf8(bytes).unwrap();
+        assert!(output.contains("[REDACTED:Private Key:"));
+        assert!(!output.contains("example key body"));
+        assert!(!output.contains("PRIVATE KEY-----"));
+        assert!(output.contains(" safe "));
+    }
+
+    #[test]
+    fn split_tool_arguments_and_secondary_gemini_parts_are_scanned() {
+        let mut stream = SseStreamingProcessor::new();
+        let mut output = Vec::new();
+        for part in ["sk-proj-abcdefghij", "0123456789abcdef "] {
+            let json = serde_json::json!({
+                "choices":[{"index":1,"delta":{"tool_calls":[{"index":2,"function":{"arguments":part}}]}}],
+                "candidates":[{"index":1,"content":{"parts":[{"text":"safe "},{"text":part}]}}]
+            });
+            output.extend(
+                stream
+                    .push_bytes(format!("data: {json}\r\r").as_bytes())
+                    .unwrap(),
+            );
+        }
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches("[REDACTED:OpenAI API Key:").count(), 2);
+        assert!(!output.contains("abcdefghij"));
+        for event in parse_sse_events(&output) {
+            serde_json::from_str::<Value>(&event.data).unwrap();
+        }
+    }
+
+    #[test]
+    fn undecodable_oversized_and_unfinished_frames_are_never_forwarded() {
+        let mut stream = SseStreamingProcessor::new();
+        assert!(stream.push_bytes(b"data: \xff\n\n").is_err());
+        assert!(SseStreamingProcessor::new()
+            .push_bytes(&vec![b'x'; MAX_PENDING_BYTES + 1])
+            .is_err());
+        let mut partial = SseStreamingProcessor::new();
+        assert!(partial.push_bytes(b"data: unfinished").unwrap().is_empty());
+        assert!(partial.finish().is_empty());
+        let mut stream = SseStreamingProcessor::new();
+        assert!(stream
+            .push_bytes(choice(0, "unfinished").as_bytes())
+            .unwrap()
+            .is_empty());
+        for _ in 1..MAX_PENDING_FRAMES {
+            assert!(stream.push_bytes(b": heartbeat\n\n").unwrap().is_empty());
+        }
+        assert!(stream.push_bytes(b": heartbeat\n\n").is_err());
+    }
+
+    #[test]
+    fn streaming_processor_tracks_anthropic_1h_cache_and_partial_stream_usage() {
+        let mut proc = SseStreamingProcessor::new();
+        let start_chunk = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":500,\"cache_creation_input_tokens\":3000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":1000,\"ephemeral_1h_input_tokens\":2000},\"cache_read_input_tokens\":400}}}\n\n"
+        );
+        let _ = proc.push_bytes(start_chunk.as_bytes()).unwrap();
+
+        // Even if the client cancels before `message_delta` arrives, usage is already captured!
+        let partial = proc
+            .current_usage(Some(Provider::Anthropic), None)
+            .expect("partial stream usage must be available immediately after message_start");
+        assert_eq!(partial.input_tokens, 500);
+        assert_eq!(partial.cache_creation_tokens, 1000);
+        assert_eq!(partial.cache_creation_1h_tokens, 2000);
+        assert_eq!(partial.cache_read_tokens, 400);
     }
 }

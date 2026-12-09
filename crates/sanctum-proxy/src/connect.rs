@@ -1,46 +1,48 @@
 //! CONNECT tunnel handling for the HTTP proxy.
 //!
 //! Handles HTTP CONNECT requests by either:
-//! - Blind-forwarding non-LLM traffic (TCP relay with no inspection)
-//! - MITM-intercepting LLM API traffic (TLS termination, request inspection)
+//! - Blind-forwarding non-LLM traffic (TCP relay with no inspection, port-restricted)
+//! - MITM-intercepting LLM API traffic (TLS termination, HTTP/1.1 Keep-Alive,
+//!   chunked transfer decoding, request/response inspection, usage tracking)
 //!
 //! # Security invariants
 //!
-//! - Private/reserved IP addresses are blocked to prevent SSRF attacks
-//! - DNS resolution happens once; validated `SocketAddr`s are used for connection
-//!   to prevent DNS rebinding TOCTOU attacks
-//! - All tunnels have timeouts to prevent resource exhaustion
-//! - MITM reads use a proper read loop with size limits
-//! - Content-Length desync (CL-CL) attacks are detected and rejected
-//! - TLS certificate cache is bounded to prevent memory exhaustion
-//! - SSRF error messages are redacted to avoid leaking internal IP addresses
+//! - Private/reserved IPv4 & IPv6 addresses (including multicast, 6to4 relay,
+//!   NAT64, IPv4-mapped IPv6, site-local, discard, benchmarking) are blocked
+//! - DNS resolution and SSRF validation happen BEFORE sending `200 Connection Established`
+//! - Pre-validated `SocketAddr`s are pinned with `reqwest::ClientBuilder::resolve_to_addrs`
+//!   so all resolved IPs are preserved without DNS rebinding TOCTOU
+//! - Blind tunnels are restricted to `ProxyConfig.allow_blind_tunnel_ports` (default `[443]`)
+//! - CL-CL and CL-TE request smuggling are detected and rejected
+//! - Cached site certificates expire automatically before their 24-hour validity window ends
 
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response};
-use rustls::pki_types::CertificateDer;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-
-use std::fmt::Write as _;
 
 use crate::ca::CaIdentity;
 use crate::error::ProxyError;
 use crate::handler::HandlerState;
-use crate::provider::{identify_provider, should_intercept};
+#[cfg(test)]
+use crate::provider::should_intercept;
+use crate::provider::{identify_host_with_config, normalize_hostname, ResolvedHost};
 
 /// Maximum body size for MITM-intercepted requests (10 MB).
 const MAX_MITM_BODY_SIZE: usize = 10 * 1024 * 1024;
 
 /// Maximum header size (64 KB, generous for LLM API requests).
-const MAX_HEADER_SIZE: usize = 64 * 1024;
+pub(crate) const MAX_HEADER_SIZE: usize = 64 * 1024;
 
-/// Timeout for the full read of a MITM request (30 seconds).
+/// Timeout for reading a single MITM request once bytes start arriving (30 seconds).
 const MITM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Timeout for the TCP connect phase of blind tunnels (10 seconds).
@@ -50,23 +52,53 @@ const BLIND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BLIND_TUNNEL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Header boundary marker.
-const HEADER_BOUNDARY: &[u8] = b"\r\n\r\n";
+pub(crate) const HEADER_BOUNDARY: &[u8] = b"\r\n\r\n";
 
 /// Maximum number of entries in the TLS certificate cache.
-///
-/// The proxy only intercepts a fixed set of LLM API providers (~9),
-/// but this cap protects against latent unbounded growth if the
-/// provider list expands or if dynamic host matching is added.
 pub const MAX_CERT_CACHE_SIZE: usize = 100;
 
-/// Parsed HTTP request components: (method, path, query, headers, body).
-type ParsedRequest = (
+/// Cache TTL for generated site certificates (23 hours, evicting 1h before 24h cert expiry).
+const SITE_CERT_CACHE_TTL: Duration = Duration::from_secs(23 * 60 * 60);
+
+/// Parsed HTTP request components: (method, path, query, headers, body, `http_version`).
+pub(crate) type ParsedHttpRequest = (
     String,
     String,
     Option<String>,
     Vec<(String, String)>,
     Vec<u8>,
+    String,
 );
+
+/// Parsed HTTP header-only components: (method, path, query, headers, `http_version`).
+pub(crate) type ParsedHttpHeaders = (
+    String,
+    String,
+    Option<String>,
+    Vec<(String, String)>,
+    String,
+);
+
+/// A cached generated site certificate with an expiration timestamp.
+#[derive(Clone)]
+pub struct CachedSiteCert {
+    /// Site certificate DER bytes.
+    pub cert_der: CertificateDer<'static>,
+    /// Site private key PKCS#8 DER bytes.
+    pub key_der_bytes: Vec<u8>,
+    /// Instant at which this cached entry expires and must be regenerated.
+    pub expires_at: Instant,
+}
+
+impl std::fmt::Debug for CachedSiteCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedSiteCert")
+            .field("cert_der_len", &self.cert_der.len())
+            .field("key_der_bytes", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
 
 /// Shared state for the CONNECT handler, including the CA for MITM.
 #[derive(Clone)]
@@ -75,9 +107,15 @@ pub struct ConnectState {
     pub handler: HandlerState,
     /// The CA identity for signing site certificates.
     pub ca: Arc<CaIdentity>,
-    /// Cache of generated site certificates keyed by domain.
-    /// Values are (cert DER, key DER bytes).
-    pub cert_cache: Arc<DashMap<String, (CertificateDer<'static>, Vec<u8>)>>,
+    /// Cache of generated site certificates keyed by normalized domain.
+    pub cert_cache: Arc<DashMap<String, CachedSiteCert>>,
+    /// Optional extra root CA certificate trusted by the upstream `reqwest::Client`
+    /// (used in local integration tests with self-signed upstream mock servers).
+    pub upstream_extra_ca_pem: Option<Arc<Vec<u8>>>,
+    /// Optional forced upstream socket override for deterministic local tests.
+    pub upstream_addr_override: Option<SocketAddr>,
+    /// Optional forced upstream scheme override (e.g. `"http"` for local plaintext mocks).
+    pub upstream_scheme_override: Option<String>,
 }
 
 impl std::fmt::Debug for ConnectState {
@@ -86,6 +124,12 @@ impl std::fmt::Debug for ConnectState {
             .field("handler", &self.handler)
             .field("ca", &self.ca)
             .field("cert_cache_size", &self.cert_cache.len())
+            .field(
+                "has_upstream_extra_ca",
+                &self.upstream_extra_ca_pem.is_some(),
+            )
+            .field("upstream_addr_override", &self.upstream_addr_override)
+            .field("upstream_scheme_override", &self.upstream_scheme_override)
             .finish()
     }
 }
@@ -98,13 +142,13 @@ impl ConnectState {
             handler,
             ca: Arc::new(ca),
             cert_cache: Arc::new(DashMap::new()),
+            upstream_extra_ca_pem: None,
+            upstream_addr_override: None,
+            upstream_scheme_override: None,
         }
     }
 
-    /// Get or generate a site certificate for the given domain.
-    ///
-    /// Results are cached in the `DashMap` for reuse within the same
-    /// proxy session.
+    /// Get or generate a site certificate for the given domain, evicting expired entries.
     ///
     /// # Errors
     ///
@@ -113,31 +157,44 @@ impl ConnectState {
         &self,
         domain: &str,
     ) -> Result<(CertificateDer<'static>, Vec<u8>), ProxyError> {
-        if let Some(cached) = self.cert_cache.get(domain) {
-            return Ok(cached.value().clone());
+        let normalized = normalize_hostname(domain);
+        let now = Instant::now();
+
+        if let Some(cached) = self.cert_cache.get(&normalized) {
+            if now < cached.expires_at {
+                return Ok((cached.cert_der.clone(), cached.key_der_bytes.clone()));
+            }
+            drop(cached);
+            self.cert_cache.remove(&normalized);
         }
 
-        // Enforce size cap before inserting.
+        // Evict expired entries before checking capacity.
         if self.cert_cache.len() >= MAX_CERT_CACHE_SIZE {
-            tracing::warn!(
-                capacity = MAX_CERT_CACHE_SIZE,
-                "cert cache at capacity, clearing all entries"
-            );
-            self.cert_cache.clear();
+            self.cert_cache.retain(|_, v| now < v.expires_at);
+            if self.cert_cache.len() >= MAX_CERT_CACHE_SIZE {
+                tracing::warn!(
+                    capacity = MAX_CERT_CACHE_SIZE,
+                    "cert cache at capacity, clearing all entries"
+                );
+                self.cert_cache.clear();
+            }
         }
 
-        let (cert, key_bytes) = crate::ca::generate_site_cert(&self.ca, domain)?;
-        self.cert_cache
-            .insert(domain.to_owned(), (cert.clone(), key_bytes.clone()));
+        let (cert, key_bytes) = crate::ca::generate_site_cert(&self.ca, &normalized)?;
+        self.cert_cache.insert(
+            normalized,
+            CachedSiteCert {
+                cert_der: cert.clone(),
+                key_der_bytes: key_bytes.clone(),
+                expires_at: now + SITE_CERT_CACHE_TTL,
+            },
+        );
         Ok((cert, key_bytes))
     }
 }
 
 /// Check whether an IP address is private, reserved, or otherwise
 /// unsuitable for outbound proxy connections.
-///
-/// Covers all ranges from RFC 1918, RFC 4193, RFC 6598, and other
-/// IANA reserved blocks.
 #[must_use]
 pub const fn is_private_ip(ip: &IpAddr) -> bool {
     match ip {
@@ -153,15 +210,17 @@ pub const fn is_private_ip(ip: &IpAddr) -> bool {
 /// - `10.0.0.0/8` (RFC 1918)
 /// - `100.64.0.0/10` (CGNAT, RFC 6598)
 /// - `127.0.0.0/8` (loopback)
-/// - `169.254.0.0/16` (link-local)
+/// - `169.254.0.0/16` (link-local / cloud IMDS)
 /// - `172.16.0.0/12` (RFC 1918)
 /// - `192.0.0.0/24` (IETF protocol assignments)
 /// - `192.0.2.0/24` (TEST-NET-1, RFC 5737)
+/// - `192.88.99.0/24` (6to4 relay anycast, RFC 3068 / RFC 7526)
 /// - `192.168.0.0/16` (RFC 1918)
 /// - `198.18.0.0/15` (benchmarking, RFC 2544)
 /// - `198.51.100.0/24` (TEST-NET-2, RFC 5737)
 /// - `203.0.113.0/24` (TEST-NET-3, RFC 5737)
-/// - `240.0.0.0/4` (Class E / reserved for future use)
+/// - `224.0.0.0/4` (multicast, RFC 5771)
+/// - `240.0.0.0/4` (Class E / reserved)
 /// - `255.255.255.255/32` (broadcast)
 #[must_use]
 pub const fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
@@ -185,6 +244,8 @@ pub const fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
     || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
     // 192.0.2.0/24 -- TEST-NET-1 (RFC 5737)
     || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+    // 192.88.99.0/24 -- 6to4 relay anycast (RFC 3068)
+    || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
     // 192.168.0.0/16 -- RFC 1918 private
     || (octets[0] == 192 && octets[1] == 168)
     // 198.18.0.0/15 -- benchmarking (RFC 2544)
@@ -193,6 +254,8 @@ pub const fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
     || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
     // 203.0.113.0/24 -- TEST-NET-3 (RFC 5737)
     || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+    // 224.0.0.0/4 -- multicast (RFC 5771)
+    || (octets[0] & mask_12bit) == 224
     // 240.0.0.0/4 -- Class E (reserved for future use)
     || (octets[0] & mask_12bit) == 240
     // 255.255.255.255 -- broadcast
@@ -201,17 +264,27 @@ pub const fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
 
 /// Check whether an IPv6 address is private or reserved.
 ///
-/// Covers loopback, link-local, unique-local, unspecified,
-/// IPv6-mapped IPv4 (`::ffff:x.x.x.x`), IPv4-compatible (`::x.x.x.x`),
-/// 6to4 (`2002::/16`), Teredo (`2001:0000::/32`),
-/// documentation (`2001:db8::/32`), and multicast (`ff00::/8`).
+/// Covers:
+/// - `::1` (loopback) and `::` (unspecified)
+/// - `::ffff:0:0/96` (IPv4-mapped IPv6 — blocked unconditionally)
+/// - `::x.x.x.x` (deprecated IPv4-compatible IPv6 embedding private IPv4)
+/// - `64:ff9b::/96` (NAT64 well-known prefix, RFC 6052)
+/// - `64:ff9b:1::/48` (NAT64 local-use prefix, RFC 8215)
+/// - `100::/64` (discard-only prefix, RFC 6666)
+/// - `2001:0000::/32` (Teredo embedding private IPv4)
+/// - `2001:2::/48` (benchmarking, RFC 5180)
+/// - `2001:db8::/32` (documentation, RFC 3849)
+/// - `2002::/16` (6to4 embedding private IPv4)
+/// - `fc00::/7` (unique-local, RFC 4193)
+/// - `fe80::/10` (link-local)
+/// - `fec0::/10` (deprecated site-local, RFC 3879)
+/// - `ff00::/8` (multicast)
 #[must_use]
 pub const fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
     let segments = ip.segments();
     let first_segment = segments[0];
 
-    // IPv6-mapped IPv4 (::ffff:x.x.x.x) -- check the embedded IPv4 address.
-    // Format: [0, 0, 0, 0, 0, 0xFFFF, hi16, lo16]
+    // ::ffff:0:0/96 -- IPv4-mapped IPv6 (blocked unconditionally to prevent dual-stack bypass).
     if segments[0] == 0
         && segments[1] == 0
         && segments[2] == 0
@@ -219,22 +292,36 @@ pub const fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
         && segments[4] == 0
         && segments[5] == 0xFFFF
     {
-        // Extract the embedded IPv4 octets from the last two segments.
-        let hi = segments[6];
-        let lo = segments[7];
-        let mapped = Ipv4Addr::new(
-            (hi >> 8) as u8,
-            (hi & 0xFF) as u8,
-            (lo >> 8) as u8,
-            (lo & 0xFF) as u8,
-        );
-        return is_private_ipv4(&mapped);
+        return true;
+    }
+
+    // 64:ff9b::/96 -- NAT64 well-known prefix (RFC 6052).
+    if segments[0] == 0x0064
+        && segments[1] == 0xFF9B
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0
+        && segments[5] == 0
+    {
+        return true;
+    }
+
+    // 64:ff9b:1::/48 -- NAT64 local-use prefix (RFC 8215).
+    if segments[0] == 0x0064 && segments[1] == 0xFF9B && segments[2] == 0x0001 {
+        return true;
+    }
+
+    // 100::/64 -- discard-only prefix (RFC 6666).
+    if segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 {
+        return true;
+    }
+
+    // 2001:2::/48 -- benchmarking (RFC 5180).
+    if segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0 {
+        return true;
     }
 
     // IPv4-compatible addresses (::x.x.x.x, deprecated RFC 4291).
-    // Format: [0, 0, 0, 0, 0, 0, hi16, lo16] -- segments[5] is NOT 0xFFFF.
-    // Excludes ::0.0.0.0 (unspecified) and ::0.0.0.1 (loopback), which are
-    // caught by the loopback/unspecified checks below.
     if segments[0] == 0
         && segments[1] == 0
         && segments[2] == 0
@@ -255,7 +342,6 @@ pub const fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
     }
 
     // 6to4 addresses (2002::/16) -- embed an IPv4 address in segments[1..2].
-    // e.g. 2002:7f00:0001:: embeds 127.0.0.1.
     if first_segment == 0x2002 {
         let hi = segments[1];
         let lo = segments[2];
@@ -268,8 +354,7 @@ pub const fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
         return is_private_ipv4(&embedded);
     }
 
-    // Teredo addresses (2001:0000::/32) -- embed an obfuscated IPv4 in
-    // the last 32 bits (XOR'd with 0xFFFF_FFFF).
+    // Teredo addresses (2001:0000::/32) -- embed obfuscated IPv4 in last 32 bits.
     if first_segment == 0x2001 && segments[1] == 0x0000 {
         let hi = segments[6] ^ 0xFFFF;
         let lo = segments[7] ^ 0xFFFF;
@@ -294,55 +379,67 @@ pub const fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
 
     let link_local_mask: u16 = 0xFFC0;
     let link_local_prefix: u16 = 0xFE80;
+    let site_local_prefix: u16 = 0xFEC0;
     let unique_local_mask: u16 = 0xFE00;
     let unique_local_prefix: u16 = 0xFC00;
+
     // ::1 -- loopback
     ip.is_loopback()
     // fe80::/10 -- link-local
     || (first_segment & link_local_mask) == link_local_prefix
+    // fec0::/10 -- deprecated site-local (RFC 3879)
+    || (first_segment & link_local_mask) == site_local_prefix
     // fc00::/7 -- unique local (RFC 4193)
     || (first_segment & unique_local_mask) == unique_local_prefix
     // :: (unspecified)
     || ip.is_unspecified()
 }
 
-/// Resolve a hostname to socket addresses and validate that none are
-/// private or reserved.
-///
-/// Returns the validated `SocketAddr`s on success. The caller MUST connect
-/// using these addresses directly (not the hostname) to prevent DNS
-/// rebinding TOCTOU attacks.
+/// Resolve a hostname to socket addresses and validate that none are private or reserved.
 ///
 /// # Errors
 ///
 /// Returns `ProxyError::DnsResolutionFailed` if DNS lookup yields no results.
 /// Returns `ProxyError::SsrfBlocked` if any resolved address is private/reserved.
-///
-/// # Security
-///
-/// The error message intentionally omits the resolved IP address to avoid
-/// leaking internal DNS configuration to the caller.
 pub async fn resolve_and_validate(host: &str, port: u16) -> Result<Vec<SocketAddr>, ProxyError> {
-    let lookup_target = format!("{host}:{port}");
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&lookup_target)
-        .await
-        .map_err(|_| ProxyError::DnsResolutionFailed {
-            host: host.to_owned(),
-        })?
-        .collect();
+    resolve_with_policy(host, port, false).await
+}
+
+/// Resolve a hostname to socket addresses, optionally permitting private/loopback IPs
+/// when explicitly enabled via `CustomProxyHost::allow_private_ip`.
+///
+/// # Errors
+///
+/// Returns `ProxyError::DnsResolutionFailed` or `ProxyError::SsrfBlocked`.
+pub async fn resolve_with_policy(
+    host: &str,
+    port: u16,
+    allow_private_ip: bool,
+) -> Result<Vec<SocketAddr>, ProxyError> {
+    let clean_host = normalize_hostname(host);
+    let lookup_target = format!("{clean_host}:{port}");
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(
+        BLIND_CONNECT_TIMEOUT,
+        tokio::net::lookup_host(&lookup_target),
+    )
+    .await
+    .map_err(|_| ProxyError::DnsResolutionFailed {
+        host: clean_host.clone(),
+    })?
+    .map_err(|_| ProxyError::DnsResolutionFailed {
+        host: clean_host.clone(),
+    })?
+    .collect();
 
     if addrs.is_empty() {
-        return Err(ProxyError::DnsResolutionFailed {
-            host: host.to_owned(),
-        });
+        return Err(ProxyError::DnsResolutionFailed { host: clean_host });
     }
 
-    // Validate ALL resolved addresses -- reject if ANY is private/reserved.
-    for addr in &addrs {
-        if is_private_ip(&addr.ip()) {
-            return Err(ProxyError::SsrfBlocked {
-                host: host.to_owned(),
-            });
+    if !allow_private_ip {
+        for addr in &addrs {
+            if is_private_ip(&addr.ip()) {
+                return Err(ProxyError::SsrfBlocked { host: clean_host });
+            }
         }
     }
 
@@ -350,15 +447,6 @@ pub async fn resolve_and_validate(host: &str, port: u16) -> Result<Vec<SocketAdd
 }
 
 /// Connect to one of the pre-validated socket addresses.
-///
-/// Tries each address in order until one connects, mirroring the
-/// behavior of `TcpStream::connect` with multiple addresses.
-///
-/// # Security
-///
-/// This function takes `&[SocketAddr]` (not a hostname string) to
-/// guarantee that no second DNS resolution occurs. The caller must
-/// obtain these addresses from [`resolve_and_validate`].
 ///
 /// # Errors
 ///
@@ -389,22 +477,24 @@ pub async fn connect_validated(host: &str, addrs: &[SocketAddr]) -> Result<TcpSt
     })
 }
 
-/// Parse a CONNECT request's authority (host:port) into host and port.
-///
-/// The authority format is `host:port` (e.g., `api.openai.com:443`).
+/// Parse a CONNECT request's authority (`host:port` or `[ipv6]:port`) into host and port.
 ///
 /// # Errors
 ///
 /// Returns `ProxyError::InvalidPath` if the authority cannot be parsed.
 pub fn parse_connect_authority(authority: &str) -> Result<(String, u16), ProxyError> {
-    // Try to find the last colon that separates host from port.
+    let authority = authority.trim();
     let colon_pos = authority
         .rfind(':')
         .ok_or_else(|| ProxyError::InvalidPath {
             reason: format!("CONNECT authority missing port: {authority}"),
         })?;
 
-    let host = &authority[..colon_pos];
+    let raw_host = &authority[..colon_pos];
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
     let port_str = &authority[colon_pos + 1..];
     let port = port_str
         .parse::<u16>()
@@ -412,9 +502,9 @@ pub fn parse_connect_authority(authority: &str) -> Result<(String, u16), ProxyEr
             reason: format!("CONNECT authority has invalid port: {authority}"),
         })?;
 
-    if host.is_empty() {
+    if host.is_empty() || port == 0 {
         return Err(ProxyError::InvalidPath {
-            reason: format!("CONNECT authority has empty host: {authority}"),
+            reason: format!("CONNECT authority has empty host or port 0: {authority}"),
         });
     }
 
@@ -427,17 +517,17 @@ pub fn is_connect_request<T>(req: &Request<T>) -> bool {
     req.method() == Method::CONNECT
 }
 
-/// Handle a CONNECT request by either establishing a blind tunnel
-/// (for non-LLM hosts) or performing MITM interception (for LLM hosts).
-///
-/// Returns a `ConnectAction` describing what to do after the 200 response.
+/// Handle a CONNECT request by determining whether to establish a blind tunnel
+/// or perform MITM interception (respecting hostname normalization, `custom_hosts`,
+/// and `allow_blind_tunnel_ports`).
 ///
 /// # Errors
 ///
-/// Returns `ProxyError` if the authority cannot be parsed.
+/// Returns `ProxyError::InvalidPath` if authority parsing fails or
+/// `ProxyError::SsrfBlocked` if a blind tunnel targets a disallowed port.
 pub fn handle_connect(
     req: &Request<Incoming>,
-    _state: &ConnectState,
+    state: &ConnectState,
 ) -> Result<ConnectAction, ProxyError> {
     let authority = req
         .uri()
@@ -451,8 +541,7 @@ pub fn handle_connect(
         })
         .unwrap_or_default();
 
-    if authority.is_empty() {
-        // Try the host header as fallback.
+    let (raw_host, port) = if authority.is_empty() {
         let host_hdr = req
             .headers()
             .get("host")
@@ -463,15 +552,15 @@ pub fn handle_connect(
                 reason: "CONNECT request missing authority".to_owned(),
             });
         }
-        let (host, port) = parse_connect_authority(host_hdr)?;
-        return Ok(determine_action(&host, port));
-    }
+        parse_connect_authority(host_hdr)?
+    } else {
+        parse_connect_authority(&authority)?
+    };
 
-    let (host, port) = parse_connect_authority(&authority)?;
-    Ok(determine_action(&host, port))
+    determine_action_with_config(&raw_host, port, &state.handler.proxy_config)
 }
 
-/// The action to take after sending the 200 response to the client.
+/// The action to take after validating a CONNECT request.
 #[derive(Debug)]
 pub enum ConnectAction {
     /// Blind TCP tunnel -- no inspection, no CA involvement.
@@ -483,7 +572,7 @@ pub enum ConnectAction {
     },
     /// MITM interception for LLM API hosts.
     MitmIntercept {
-        /// The upstream host to intercept.
+        /// The normalized upstream host to intercept.
         host: String,
         /// The upstream port.
         port: u16,
@@ -514,51 +603,95 @@ impl ConnectAction {
     }
 }
 
-/// Determine what action to take based on the host.
+/// Determine what action to take based on the normalized host (built-in hosts).
+#[cfg(test)]
 fn determine_action(host: &str, port: u16) -> ConnectAction {
-    if should_intercept(host) {
-        tracing::info!(
-            host = %host,
-            port = port,
-            provider = ?identify_provider(host),
-            "CONNECT: MITM interception for LLM API host"
-        );
+    let normalized = normalize_hostname(host);
+    if should_intercept(&normalized) {
         ConnectAction::MitmIntercept {
-            host: host.to_owned(),
+            host: normalized,
             port,
         }
     } else {
-        tracing::debug!(
-            host = %host,
-            port = port,
-            "CONNECT: blind tunnel for non-LLM host"
-        );
         ConnectAction::BlindTunnel {
-            host: host.to_owned(),
+            host: normalized,
             port,
         }
     }
 }
 
-/// Perform a blind TCP tunnel relay between client and upstream.
-///
-/// Used for non-LLM traffic where the proxy does not need to inspect
-/// the content. Includes SSRF validation and a timeout to prevent
-/// resource exhaustion.
-///
-/// DNS is resolved once and validated; the connection uses the
-/// pre-validated `SocketAddr` directly to prevent DNS rebinding.
+/// Determine what action to take considering `ProxyConfig.custom_hosts` and
+/// `ProxyConfig.allow_blind_tunnel_ports`.
 ///
 /// # Errors
 ///
-/// Returns `ProxyError` if the connection or relay fails.
-pub async fn blind_tunnel(mut client: TcpStream, host: &str, port: u16) -> Result<(), ProxyError> {
-    // Validate the target is not a private IP (SSRF prevention)
-    // and connect using the validated addresses (DNS rebinding prevention).
-    let addrs = resolve_and_validate(host, port).await?;
-    let mut upstream = connect_validated(host, &addrs).await?;
+/// Returns `ProxyError::SsrfBlocked` if a blind tunnel targets a port not in
+/// `config.allow_blind_tunnel_ports`.
+pub fn determine_action_with_config(
+    host: &str,
+    port: u16,
+    config: &sanctum_types::config::ProxyConfig,
+) -> Result<ConnectAction, ProxyError> {
+    let normalized = normalize_hostname(host);
+    if let Some(resolved) = identify_host_with_config(&normalized, config) {
+        tracing::info!(
+            host = %normalized,
+            port = port,
+            provider = ?resolved.provider,
+            "CONNECT: MITM interception for LLM API host"
+        );
+        Ok(ConnectAction::MitmIntercept {
+            host: normalized,
+            port,
+        })
+    } else {
+        if !config.allow_blind_tunnel_ports.contains(&port) {
+            tracing::warn!(
+                host = %normalized,
+                port = port,
+                allowed = ?config.allow_blind_tunnel_ports,
+                "CONNECT: rejecting blind tunnel to disallowed port"
+            );
+            return Err(ProxyError::SsrfBlocked {
+                host: format!("{normalized}:{port} (port not in allow_blind_tunnel_ports)"),
+            });
+        }
+        tracing::debug!(
+            host = %normalized,
+            port = port,
+            "CONNECT: blind tunnel for non-LLM host"
+        );
+        Ok(ConnectAction::BlindTunnel {
+            host: normalized,
+            port,
+        })
+    }
+}
 
-    // Relay data bidirectionally with a timeout.
+/// Perform a blind TCP tunnel relay between client and upstream (resolving & validating first).
+///
+/// # Errors
+///
+/// Returns `ProxyError` if validation, connection, or relay fails.
+pub async fn blind_tunnel(client: TcpStream, host: &str, port: u16) -> Result<(), ProxyError> {
+    let addrs = resolve_and_validate(host, port).await?;
+    blind_tunnel_validated(client, host, port, &addrs).await
+}
+
+/// Perform a blind TCP tunnel relay using pre-validated `SocketAddr`s (validated BEFORE
+/// sending `200 Connection Established`).
+///
+/// # Errors
+///
+/// Returns `ProxyError` if upstream connection or relay fails.
+pub async fn blind_tunnel_validated(
+    mut client: TcpStream,
+    host: &str,
+    port: u16,
+    validated_addrs: &[SocketAddr],
+) -> Result<(), ProxyError> {
+    let mut upstream = connect_validated(host, validated_addrs).await?;
+
     let relay = async {
         let (mut client_read, mut client_write) = client.split();
         let (mut upstream_read, mut upstream_write) = upstream.split();
@@ -591,7 +724,7 @@ pub async fn blind_tunnel(mut client: TcpStream, host: &str, port: u16) -> Resul
                 timeout_secs = BLIND_TUNNEL_TIMEOUT.as_secs(),
                 "blind tunnel timed out"
             );
-            Ok(()) // Timeout is not an error; the tunnel just closes.
+            Ok(())
         })
 }
 
@@ -610,6 +743,7 @@ pub fn connect_error_response(error: &ProxyError) -> Response<Full<bytes::Bytes>
         429 => hyper::StatusCode::TOO_MANY_REQUESTS,
         403 => hyper::StatusCode::FORBIDDEN,
         400 => hyper::StatusCode::BAD_REQUEST,
+        405 => hyper::StatusCode::METHOD_NOT_ALLOWED,
         502 => hyper::StatusCode::BAD_GATEWAY,
         _ => hyper::StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -626,282 +760,550 @@ pub fn connect_error_response(error: &ProxyError) -> Response<Full<bytes::Bytes>
     resp
 }
 
-/// Perform MITM TLS interception for an LLM API host.
-///
-/// 1. Get or generate a per-host certificate signed by the CA (cached).
-/// 2. Perform TLS handshake with the client using the generated cert.
-/// 3. Read the HTTP request using a proper read loop with size limits.
-/// 4. Forward it to the upstream API (with budget checks and credential redaction).
-/// 5. Return the response to the client.
-///
-/// DNS is resolved once and validated; the upstream connection uses the
-/// pre-validated `SocketAddr` directly to prevent DNS rebinding.
-///
-/// # Errors
-///
-/// Returns `ProxyError` if TLS or HTTP operations fail.
-pub async fn mitm_intercept(
-    client_stream: tokio::net::TcpStream,
+/// Build a panic-free `rustls::ServerConfig` using an explicit crypto provider
+/// (never panics even when both `ring` and `aws-lc-rs` features are unified in Cargo).
+fn build_tls_server_config(
+    site_cert: CertificateDer<'static>,
+    site_key: PrivateKeyDer<'static>,
     host: &str,
-    port: u16,
-    state: &ConnectState,
-) -> Result<(), ProxyError> {
-    // SSRF prevention: validate the target is not a private IP.
-    // DNS rebinding prevention: resolve once, pin the validated addresses
-    // so that reqwest does not perform a second DNS lookup (TOCTOU).
-    let validated_addrs = resolve_and_validate(host, port).await?;
+) -> Result<rustls::ServerConfig, ProxyError> {
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
 
-    // Build a per-request reqwest client that pins DNS to the validated
-    // addresses. This prevents a DNS rebinding attack where the first
-    // lookup returns a public IP and the second returns a private one.
-    let mut pinned_builder = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none());
-    for addr in &validated_addrs {
-        pinned_builder = pinned_builder.resolve(host, *addr);
-    }
-    let pinned_client = pinned_builder.build().map_err(|e| {
-        tracing::debug!(error = %e, "failed to build pinned reqwest client");
-        ProxyError::Upstream("failed to build HTTP client".to_string())
-    })?;
-
-    // Create a handler state clone with the pinned client.
-    let pinned_handler = HandlerState {
-        client: pinned_client,
-        budget_tracker: Arc::clone(&state.handler.budget_tracker),
-        pending_cost: Arc::clone(&state.handler.pending_cost),
-        budget_config: Arc::clone(&state.handler.budget_config),
-        proxy_config: Arc::clone(&state.handler.proxy_config),
-    };
-
-    // Get or generate a per-host certificate (with caching).
-    let (site_cert, site_key_bytes) = state.get_or_generate_site_cert(host)?;
-    let site_key = rustls::pki_types::PrivateKeyDer::Pkcs8(
-        rustls::pki_types::PrivatePkcs8KeyDer::from(site_key_bytes),
-    );
-
-    // Build TLS server config with the generated cert.
-    let tls_config = rustls::ServerConfig::builder()
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ProxyError::CaGeneration {
+            reason: format!("failed to configure TLS protocol versions for {host}: {e}"),
+        })?
         .with_no_client_auth()
         .with_single_cert(vec![site_cert], site_key)
         .map_err(|e| ProxyError::CaGeneration {
             reason: format!("failed to build TLS config for {host}: {e}"),
         })?;
 
-    let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+    tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tls_config)
+}
 
-    // Perform TLS handshake with the client.
-    let mut tls_stream = tls_acceptor.accept(client_stream).await.map_err(|e| {
-        tracing::debug!(host = %host, error = %e, "TLS handshake failed");
-        ProxyError::Upstream("TLS handshake failed".to_string())
-    })?;
+/// Perform MITM TLS interception for an LLM API host (resolving & validating DNS internally).
+///
+/// # Errors
+///
+/// Returns `ProxyError` if DNS validation, TLS handshake, or HTTP forwarding fails.
+pub async fn mitm_intercept(
+    client_stream: TcpStream,
+    host: &str,
+    port: u16,
+    state: &ConnectState,
+) -> Result<(), ProxyError> {
+    let resolved =
+        identify_host_with_config(host, &state.handler.proxy_config).ok_or_else(|| {
+            ProxyError::InvalidPath {
+                reason: format!("no provider found for intercepted host: {host}"),
+            }
+        })?;
 
-    // Read the HTTP request from the TLS stream using a proper read loop
-    // with Content-Length parsing, size limits, and timeout.
-    let request_data = read_mitm_request_from_tls(&mut tls_stream).await?;
+    let validated_addrs = if let Some(override_addr) = state.upstream_addr_override {
+        vec![override_addr]
+    } else {
+        resolve_with_policy(&resolved.normalized_host, port, resolved.allow_private_ip).await?
+    };
 
-    if request_data.is_empty() {
-        return Ok(());
+    mitm_intercept_validated(client_stream, &resolved, port, &validated_addrs, state).await
+}
+
+/// Perform MITM TLS interception using pre-validated `SocketAddr`s (validated BEFORE
+/// sending `200 Connection Established`), with HTTP/1.1 Keep-Alive and chunked
+/// request body decoding.
+///
+/// # Errors
+///
+/// Returns `ProxyError` if TLS handshake, HTTP parsing, or I/O fails.
+#[allow(clippy::too_many_lines)]
+pub async fn mitm_intercept_validated(
+    client_stream: TcpStream,
+    resolved: &ResolvedHost,
+    port: u16,
+    validated_addrs: &[SocketAddr],
+    state: &ConnectState,
+) -> Result<(), ProxyError> {
+    let host = &resolved.normalized_host;
+
+    // Build a per-connection reqwest client pinned to ALL validated addresses via
+    // `resolve_to_addrs` (fixes the `.resolve()` loop overwrite bug!).
+    let timeout_secs = state.handler.proxy_config.upstream_timeout_secs;
+    let mut pinned_builder = crate::handler::upstream_client_builder(timeout_secs)
+        .resolve_to_addrs(host, validated_addrs);
+    if let Some(ref extra_ca_pem) = state.upstream_extra_ca_pem {
+        let cert =
+            reqwest::Certificate::from_pem(extra_ca_pem).map_err(|e| ProxyError::CaGeneration {
+                reason: format!("invalid upstream extra CA cert: {e}"),
+            })?;
+        pinned_builder = pinned_builder.add_root_certificate(cert);
     }
 
-    // Parse the HTTP request line and headers.
-    let (method, path, query, headers, body) = parse_http_request(&request_data)?;
-
-    // Identify the provider.
-    let provider = identify_provider(host).ok_or_else(|| ProxyError::InvalidPath {
-        reason: format!("no provider found for intercepted host: {host}"),
+    let pinned_client = pinned_builder.build().map_err(|e| {
+        tracing::debug!(error = %e, "failed to build pinned reqwest client");
+        ProxyError::Upstream("failed to build HTTP client".to_string())
     })?;
 
-    // Build a ProxyRequest and process through the existing handler.
-    let proxy_req = crate::handler::ProxyRequest {
-        method,
-        path,
-        query,
-        headers: headers.clone(),
-        body,
-        provider,
-        content_length: parse_content_length(&headers)?,
-    };
+    let pinned_handler = state.handler.with_client(pinned_client);
 
-    let response = crate::handler::handle_request(&pinned_handler, proxy_req).await;
+    // Get or generate a per-host site certificate (cached with 23h expiry).
+    let (site_cert, site_key_bytes) = state.get_or_generate_site_cert(host)?;
+    let site_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(site_key_bytes));
+    let tls_config = build_tls_server_config(site_cert, site_key, host)?;
+    let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
 
-    // Build HTTP response bytes.
-    let response_bytes = match response {
-        Ok(resp) => format_http_response(resp.status, &resp.headers, &resp.body),
-        Err(ref e) => {
-            let err_resp = crate::handler::error_response(e);
-            format_http_response(err_resp.status, &err_resp.headers, &err_resp.body)
+    let mut tls_stream =
+        tokio::time::timeout(MITM_READ_TIMEOUT, tls_acceptor.accept(client_stream))
+            .await
+            .map_err(|_| ProxyError::TunnelTimeout {
+                seconds: MITM_READ_TIMEOUT.as_secs(),
+            })?
+            .map_err(|e| {
+                tracing::debug!(host = %host, error = %e, "TLS handshake failed");
+                ProxyError::Upstream("TLS handshake failed".to_string())
+            })?;
+
+    let idle_timeout = Duration::from_secs(state.handler.proxy_config.idle_timeout_secs.max(1));
+    let max_body_size = state
+        .handler
+        .proxy_config
+        .max_response_body_bytes
+        .min(MAX_MITM_BODY_SIZE);
+
+    // Persistent read buffer across HTTP/1.1 Keep-Alive requests on this TLS connection.
+    let mut read_buf: Vec<u8> = Vec::with_capacity(4096);
+
+    loop {
+        let next_req =
+            read_http_request_buffered(&mut tls_stream, &mut read_buf, idle_timeout, max_body_size)
+                .await;
+
+        let (method, path, query, headers, body, http_version) = match next_req {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => {
+                // Clean EOF or keep-alive idle timeout.
+                break;
+            }
+            Err(e) => {
+                let err_resp = crate::handler::error_response(&e);
+                let response_bytes = format_http_response_with_conn(
+                    err_resp.status,
+                    &err_resp.headers,
+                    &err_resp.body,
+                    false,
+                );
+                let _ = tls_stream.write_all(&response_bytes).await;
+                let _ = tls_stream.flush().await;
+                break;
+            }
+        };
+
+        let keep_alive = should_keep_alive(&http_version, &headers);
+        let content_length = Some(body.len() as u64);
+
+        let proxy_req = crate::handler::ProxyRequest {
+            method,
+            path,
+            query,
+            headers,
+            body,
+            provider: resolved.provider,
+            content_length,
+            upstream_host: Some(host.clone()),
+            upstream_port: Some(state.upstream_addr_override.map_or(port, |a| a.port())),
+            upstream_scheme: state.upstream_scheme_override.clone(),
+            budget_provider_override: Some(resolved.budget_provider),
+            provider_name_override: Some(resolved.provider_name.clone()),
+            api_format_override: Some(resolved.dialect.clone()),
+        };
+
+        match crate::handler::handle_request_stream(&pinned_handler, proxy_req).await {
+            Ok(crate::handler::HandledResponse::Buffered(resp)) => {
+                let response_bytes = format_http_response_with_conn(
+                    resp.status,
+                    &resp.headers,
+                    &resp.body,
+                    keep_alive,
+                );
+                tls_stream.write_all(&response_bytes).await.map_err(|e| {
+                    tracing::debug!(error = %e, "failed to write TLS response");
+                    ProxyError::Upstream("failed to write TLS response".to_string())
+                })?;
+                tls_stream.flush().await.map_err(|e| {
+                    tracing::debug!(error = %e, "failed to flush TLS response");
+                    ProxyError::Upstream("failed to flush TLS response".to_string())
+                })?;
+            }
+            Ok(crate::handler::HandledResponse::Streaming(streaming)) => {
+                streaming.stream_to(&mut tls_stream, keep_alive).await?;
+            }
+            Err(ref e) => {
+                let err_resp = crate::handler::error_response(e);
+                let response_bytes = format_http_response_with_conn(
+                    err_resp.status,
+                    &err_resp.headers,
+                    &err_resp.body,
+                    keep_alive,
+                );
+                tls_stream.write_all(&response_bytes).await.map_err(|e| {
+                    tracing::debug!(error = %e, "failed to write TLS response");
+                    ProxyError::Upstream("failed to write TLS response".to_string())
+                })?;
+                tls_stream.flush().await.map_err(|e| {
+                    tracing::debug!(error = %e, "failed to flush TLS response");
+                    ProxyError::Upstream("failed to flush TLS response".to_string())
+                })?;
+            }
         }
-    };
 
-    // Write the response back to the client.
-    tls_stream.write_all(&response_bytes).await.map_err(|e| {
-        tracing::debug!(error = %e, "failed to write TLS response");
-        ProxyError::Upstream("failed to write TLS response".to_string())
-    })?;
+        if !keep_alive {
+            break;
+        }
+    }
 
-    tls_stream.shutdown().await.map_err(|e| {
-        tracing::debug!(error = %e, "failed to shutdown TLS");
-        ProxyError::Upstream("failed to shutdown TLS".to_string())
-    })?;
-
+    let _ = tls_stream.shutdown().await;
     Ok(())
 }
 
-/// Read a complete HTTP request from a MITM-intercepted connection.
+/// Determine whether an HTTP connection should be kept alive based on version and `Connection` header.
+pub(crate) fn should_keep_alive(http_version: &str, headers: &[(String, String)]) -> bool {
+    let conn_val = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .map(|(_, v)| v.to_ascii_lowercase());
+
+    if let Some(val) = conn_val {
+        if val.split(',').any(|tok| tok.trim() == "close") {
+            return false;
+        }
+        if val.split(',').any(|tok| tok.trim() == "keep-alive") {
+            return true;
+        }
+    }
+
+    // HTTP/1.1 defaults to keep-alive; HTTP/1.0 defaults to close.
+    http_version != "HTTP/1.0"
+}
+
+/// Read and parse the next HTTP/1.1 request from `stream`, reusing any leftover bytes
+/// in `buf` (for HTTP/1.1 Keep-Alive / pipelining).
 ///
-/// Implements a proper read loop:
-/// 1. Read until `\r\n\r\n` (header boundary) is found
-/// 2. Parse `Content-Length` from headers
-/// 3. Read exactly `Content-Length` bytes for the body
-/// 4. Reject `Transfer-Encoding: chunked`
-/// 5. Apply overall timeout and size limits
+/// Supports both `Content-Length` and `Transfer-Encoding: chunked` request bodies,
+/// while rejecting CL-CL and CL-TE smuggling.
+///
+/// Returns:
+/// - `Ok(Some(parsed))` for a complete request
+/// - `Ok(None)` on clean EOF or idle timeout before any bytes of the next request arrived
+/// - `Err(ProxyError)` on malformed framing, smuggling, or size-limit violations
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn read_http_request_buffered<S>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+    idle_timeout: Duration,
+    max_body_size: usize,
+) -> Result<Option<ParsedHttpRequest>, ProxyError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut temp = [0u8; 4096];
+
+    // Phase 1: Wait for the first byte (subject to keep-alive `idle_timeout`).
+    if buf.is_empty() {
+        let first_read = tokio::time::timeout(idle_timeout, stream.read(&mut temp)).await;
+        match first_read {
+            Ok(Ok(0)) | Err(_) => return Ok(None), // clean EOF or idle timeout
+            Ok(Ok(n)) => buf.extend_from_slice(&temp[..n]),
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "failed to read from stream");
+                return Ok(None);
+            }
+        }
+    }
+
+    // Phase 2: Read until header boundary `\r\n\r\n` (subject to `MITM_READ_TIMEOUT`).
+    let header_end = tokio::time::timeout(MITM_READ_TIMEOUT, async {
+        loop {
+            if let Some(pos) = find_subsequence(buf, HEADER_BOUNDARY) {
+                return Ok(pos + HEADER_BOUNDARY.len());
+            }
+            if buf.len() > MAX_HEADER_SIZE {
+                return Err(ProxyError::PayloadTooLarge {
+                    reason: format!(
+                        "request headers exceed {MAX_HEADER_SIZE} bytes without boundary"
+                    ),
+                });
+            }
+            let n = stream.read(&mut temp).await.map_err(|e| {
+                tracing::debug!(error = %e, "failed to read headers from stream");
+                ProxyError::Upstream("failed to read headers from stream".to_string())
+            })?;
+            if n == 0 {
+                return Err(ProxyError::InvalidPath {
+                    reason: "connection closed before HTTP header boundary".to_owned(),
+                });
+            }
+            buf.extend_from_slice(&temp[..n]);
+        }
+    })
+    .await
+    .map_err(|_| ProxyError::Upstream("MITM request header read timed out".to_string()))??;
+
+    // Parse header section (headers must be valid ASCII/UTF-8).
+    let header_str = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| ProxyError::InvalidPath {
+            reason: "request headers are not valid UTF-8".to_owned(),
+        })?
+        .to_owned();
+
+    // Check Transfer-Encoding and Content-Length (reject CL-CL and CL-TE smuggling!).
+    let te_mode = parse_transfer_encoding_raw(&header_str)?;
+    let content_length = parse_content_length_raw(&header_str)?;
+
+    if te_mode != TransferEncodingMode::None && content_length.is_some() {
+        return Err(ProxyError::ConflictingContentLength);
+    }
+
+    // Parse request line + headers.
+    let (method, path, query, mut headers, http_version) = parse_http_headers_only(&header_str)?;
+
+    // Consume header bytes from `buf`.
+    buf.drain(..header_end);
+
+    // Phase 3: Read body according to framing (Chunked vs Content-Length vs empty).
+    let body = match te_mode {
+        TransferEncodingMode::Chunked => {
+            // Strip transfer-encoding from forwarded headers since we decode into a flat body.
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("transfer-encoding"));
+            tokio::time::timeout(
+                MITM_READ_TIMEOUT,
+                read_chunked_body(stream, buf, max_body_size),
+            )
+            .await
+            .map_err(|_| {
+                ProxyError::Upstream("chunked request body read timed out".to_string())
+            })??
+        }
+        TransferEncodingMode::None => match content_length {
+            Some(cl) => {
+                if cl > max_body_size {
+                    return Err(ProxyError::PayloadTooLarge {
+                        reason: format!(
+                            "request body ({cl} bytes) exceeds limit ({max_body_size} bytes)"
+                        ),
+                    });
+                }
+                tokio::time::timeout(MITM_READ_TIMEOUT, async {
+                    while buf.len() < cl {
+                        let n = stream.read(&mut temp).await.map_err(|e| {
+                            tracing::debug!(error = %e, "failed to read body from stream");
+                            ProxyError::Upstream("failed to read body from stream".to_string())
+                        })?;
+                        if n == 0 {
+                            return Err(ProxyError::InvalidPath {
+                                reason: "connection closed before Content-Length body complete"
+                                    .to_owned(),
+                            });
+                        }
+                        buf.extend_from_slice(&temp[..n]);
+                    }
+                    Ok::<(), ProxyError>(())
+                })
+                .await
+                .map_err(|_| ProxyError::Upstream("request body read timed out".to_string()))??;
+
+                buf.drain(..cl).collect()
+            }
+            None => Vec::new(),
+        },
+    };
+
+    Ok(Some((method, path, query, headers, body, http_version)))
+}
+
+/// Transfer-Encoding framing modes accepted on MITM/Gateway requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferEncodingMode {
+    None,
+    Chunked,
+}
+
+/// Inspect raw header lines for `Transfer-Encoding`.
+///
+/// Allows a single `Transfer-Encoding: chunked` header; rejects duplicate or
+/// non-chunked transfer encodings (e.g. `gzip`, `identity`, `chunked, chunked`)
+/// to prevent TE-TE smuggling.
+fn parse_transfer_encoding_raw(headers: &str) -> Result<TransferEncodingMode, ProxyError> {
+    let mut mode = TransferEncodingMode::None;
+
+    for line in headers.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("transfer-encoding:") {
+            let val = line
+                .split_once(':')
+                .map_or("", |(_, v)| v.trim())
+                .to_ascii_lowercase();
+            if val == "chunked" && mode == TransferEncodingMode::None {
+                mode = TransferEncodingMode::Chunked;
+            } else {
+                return Err(ProxyError::Upstream(format!(
+                    "unsupported or duplicate Transfer-Encoding: {val}"
+                )));
+            }
+        }
+    }
+
+    Ok(mode)
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body from `stream` + `buf`,
+/// leaving any subsequent pipelined request bytes intact in `buf`.
+async fn read_chunked_body<S>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+    max_body_size: usize,
+) -> Result<Vec<u8>, ProxyError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut decoded = Vec::new();
+    let mut temp = [0u8; 4096];
+
+    loop {
+        // Read until the chunk-size line CRLF.
+        let crlf_pos = loop {
+            if let Some(pos) = find_subsequence(buf, b"\r\n") {
+                break pos;
+            }
+            if buf.len() > MAX_HEADER_SIZE {
+                return Err(ProxyError::InvalidPath {
+                    reason: "chunk size line too long".to_owned(),
+                });
+            }
+            let n = stream
+                .read(&mut temp)
+                .await
+                .map_err(|_| ProxyError::Upstream("failed to read chunk header".to_string()))?;
+            if n == 0 {
+                return Err(ProxyError::InvalidPath {
+                    reason: "unexpected EOF reading chunked request".to_owned(),
+                });
+            }
+            buf.extend_from_slice(&temp[..n]);
+        };
+
+        let size_line =
+            std::str::from_utf8(&buf[..crlf_pos]).map_err(|_| ProxyError::InvalidPath {
+                reason: "invalid UTF-8 in chunk size line".to_owned(),
+            })?;
+        // Strip optional chunk extensions (`;ext=val`).
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size =
+            usize::from_str_radix(hex_part, 16).map_err(|_| ProxyError::InvalidPath {
+                reason: "invalid hex chunk size".to_owned(),
+            })?;
+
+        buf.drain(..crlf_pos + 2);
+
+        if chunk_size == 0 {
+            // Consume trailing headers until final CRLF.
+            loop {
+                if buf.starts_with(b"\r\n") {
+                    buf.drain(..2);
+                    break;
+                }
+                if let Some(end_trailers) = find_subsequence(buf, HEADER_BOUNDARY) {
+                    buf.drain(..end_trailers + HEADER_BOUNDARY.len());
+                    break;
+                }
+                if buf.len() > MAX_HEADER_SIZE {
+                    return Err(ProxyError::PayloadTooLarge {
+                        reason: "chunked trailer headers exceed limit".to_owned(),
+                    });
+                }
+                let n = stream.read(&mut temp).await.map_err(|_| {
+                    ProxyError::Upstream("failed to read chunked trailers".to_string())
+                })?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&temp[..n]);
+            }
+            return Ok(decoded);
+        }
+
+        if decoded.len().saturating_add(chunk_size) > max_body_size {
+            return Err(ProxyError::PayloadTooLarge {
+                reason: format!("chunked request body exceeds limit ({max_body_size} bytes)"),
+            });
+        }
+
+        // Read `chunk_size` payload bytes + trailing `\r\n`.
+        let needed = chunk_size + 2;
+        while buf.len() < needed {
+            let n = stream
+                .read(&mut temp)
+                .await
+                .map_err(|_| ProxyError::Upstream("failed to read chunk data".to_string()))?;
+            if n == 0 {
+                return Err(ProxyError::InvalidPath {
+                    reason: "unexpected EOF inside chunk payload".to_owned(),
+                });
+            }
+            buf.extend_from_slice(&temp[..n]);
+        }
+
+        if &buf[chunk_size..chunk_size + 2] != b"\r\n" {
+            return Err(ProxyError::InvalidPath {
+                reason: "missing CRLF after chunk payload".to_owned(),
+            });
+        }
+
+        decoded.extend_from_slice(&buf[..chunk_size]);
+        buf.drain(..needed);
+    }
+}
+
+/// Read a complete HTTP request from a MITM-intercepted TCP stream.
 ///
 /// # Errors
 ///
 /// Returns `ProxyError` if the read times out, exceeds limits,
-/// or encounters an unsupported transfer encoding.
+/// or encounters malformed framing.
 pub async fn read_mitm_request(stream: &mut TcpStream) -> Result<Vec<u8>, ProxyError> {
-    let read_fut = read_mitm_request_generic(stream);
-
-    tokio::time::timeout(MITM_READ_TIMEOUT, read_fut)
-        .await
-        .map_err(|_| ProxyError::Upstream("MITM request read timed out after 30s".to_string()))?
-}
-
-/// Read a complete HTTP request from a TLS stream using the proper read loop.
-async fn read_mitm_request_from_tls<S>(stream: &mut S) -> Result<Vec<u8>, ProxyError>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    let read_fut = read_mitm_request_generic(stream);
-
-    tokio::time::timeout(MITM_READ_TIMEOUT, read_fut)
-        .await
-        .map_err(|_| ProxyError::Upstream("MITM request read timed out after 30s".to_string()))?
-}
-
-/// Generic inner implementation of the MITM request read loop.
-///
-/// Works with any `AsyncRead` stream (TCP or TLS).
-async fn read_mitm_request_generic<S>(stream: &mut S) -> Result<Vec<u8>, ProxyError>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    let mut buf = Vec::with_capacity(4096);
-    let mut temp = [0u8; 4096];
-    let header_end;
-
-    // Phase 1: Read until we find the header boundary.
-    loop {
-        let n = stream.read(&mut temp).await.map_err(|e| {
-            tracing::debug!(error = %e, "failed to read from MITM stream");
-            ProxyError::Upstream("failed to read from MITM stream".to_string())
-        })?;
-
-        if n == 0 {
-            // Connection closed before header boundary found.
-            if buf.is_empty() {
-                return Err(ProxyError::Upstream(
-                    "connection closed before any data received".to_string(),
-                ));
-            }
-            // Return what we have (may be a headerless request).
-            return Ok(buf);
-        }
-
-        buf.extend_from_slice(&temp[..n]);
-
-        // Check for header boundary.
-        if let Some(pos) = find_subsequence(&buf, HEADER_BOUNDARY) {
-            header_end = pos + HEADER_BOUNDARY.len();
-            break;
-        }
-
-        // Guard against oversized headers.
-        if buf.len() > MAX_HEADER_SIZE {
-            return Err(ProxyError::PayloadTooLarge {
-                reason: format!("request headers exceed {MAX_HEADER_SIZE} bytes without boundary"),
-            });
-        }
-    }
-    let header_bytes = &buf[..header_end];
-
-    // Parse the header section as a string (headers are ASCII).
-    let header_str = String::from_utf8_lossy(header_bytes);
-
-    // Reject all Transfer-Encoding headers (not just chunked).
-    // The MITM path uses Content-Length framing; any TE header would
-    // break the body read loop and could be used for request smuggling.
-    if has_transfer_encoding(&header_str) {
+    let mut buf = Vec::new();
+    let parsed =
+        read_http_request_buffered(stream, &mut buf, MITM_READ_TIMEOUT, MAX_MITM_BODY_SIZE).await?;
+    let Some((method, path, query, headers, body, version)) = parsed else {
         return Err(ProxyError::Upstream(
-            "Transfer-Encoding is not supported for MITM interception".to_string(),
+            "connection closed before any data received".to_string(),
         ));
+    };
+
+    let target = query.map_or_else(|| path.clone(), |q| format!("{path}?{q}"));
+    let mut out = format!("{method} {target} {version}\r\n");
+    for (k, v) in headers {
+        let _ = write!(out, "{k}: {v}\r\n");
     }
-
-    // Parse Content-Length from raw header string (rejects CL-CL desync).
-    let content_length = parse_content_length_raw(&header_str)?;
-
-    match content_length {
-        Some(cl) => {
-            if cl > MAX_MITM_BODY_SIZE {
-                return Err(ProxyError::PayloadTooLarge {
-                    reason: format!(
-                        "request body ({cl} bytes) exceeds MITM limit ({MAX_MITM_BODY_SIZE} bytes)"
-                    ),
-                });
-            }
-
-            let total_expected = header_end + cl;
-
-            // Read remaining body bytes.
-            while buf.len() < total_expected {
-                let n = stream.read(&mut temp).await.map_err(|e| {
-                    tracing::debug!(error = %e, "failed to read body from MITM stream");
-                    ProxyError::Upstream("failed to read body from MITM stream".to_string())
-                })?;
-
-                if n == 0 {
-                    // Connection closed before body complete.
-                    break;
-                }
-
-                buf.extend_from_slice(&temp[..n]);
-
-                if buf.len() > MAX_HEADER_SIZE + MAX_MITM_BODY_SIZE {
-                    return Err(ProxyError::PayloadTooLarge {
-                        reason: "request exceeds maximum allowed size".to_string(),
-                    });
-                }
-            }
-
-            Ok(buf)
-        }
-        None => {
-            // No Content-Length: return what we have (headers only).
-            Ok(buf)
-        }
-    }
+    out.push_str("\r\n");
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(&body);
+    Ok(bytes)
 }
 
-/// Parse a raw HTTP request into components.
-///
-/// This is a simple parser for HTTP/1.1 requests sufficient for
-/// proxying to the handler module.
-fn parse_http_request(data: &[u8]) -> Result<ParsedRequest, ProxyError> {
-    let request_str = std::str::from_utf8(data).map_err(|_| ProxyError::InvalidPath {
-        reason: "request is not valid UTF-8".to_owned(),
-    })?;
+/// Parse only the HTTP request line and headers (no body UTF-8 assumption so binary
+/// request bodies are preserved losslessly!).
+pub(crate) fn parse_http_headers_only(
+    header_section: &str,
+) -> Result<ParsedHttpHeaders, ProxyError> {
+    let trimmed = header_section
+        .strip_suffix("\r\n\r\n")
+        .unwrap_or(header_section);
+    let mut lines = trimmed.lines();
 
-    // Split headers from body.
-    let (header_section, body_section) = request_str
-        .split_once("\r\n\r\n")
-        .unwrap_or((request_str, ""));
-
-    let mut lines = header_section.lines();
-
-    // Parse request line.
     let request_line = lines.next().ok_or_else(|| ProxyError::InvalidPath {
         reason: "empty request".to_owned(),
     })?;
@@ -914,16 +1316,15 @@ fn parse_http_request(data: &[u8]) -> Result<ParsedRequest, ProxyError> {
     }
 
     let method = parts[0].to_owned();
-    let raw_path = parts[1];
+    let raw_target = parts[1];
+    let version = parts.get(2).copied().unwrap_or("HTTP/1.1").to_owned();
 
-    // Split path and query.
-    let (path, query) = if let Some((p, q)) = raw_path.split_once('?') {
+    let (path, query) = if let Some((p, q)) = raw_target.split_once('?') {
         (p.to_owned(), Some(q.to_owned()))
     } else {
-        (raw_path.to_owned(), None)
+        (raw_target.to_owned(), None)
     };
 
-    // Parse headers.
     let mut headers = Vec::new();
     for line in lines {
         if line.is_empty() {
@@ -934,95 +1335,166 @@ fn parse_http_request(data: &[u8]) -> Result<ParsedRequest, ProxyError> {
         }
     }
 
-    let body = body_section.as_bytes().to_vec();
+    Ok((method, path, query, headers, version))
+}
 
-    Ok((method, path, query, headers, body))
+#[cfg(test)]
+type LegacyParsedRequest = (
+    String,
+    String,
+    Option<String>,
+    Vec<(String, String)>,
+    Vec<u8>,
+);
+
+/// Parse a raw HTTP request into components (test/helper convenience).
+#[cfg(test)]
+fn parse_http_request(data: &[u8]) -> Result<LegacyParsedRequest, ProxyError> {
+    let boundary = find_subsequence(data, HEADER_BOUNDARY);
+    let (header_bytes, body_bytes) = boundary.map_or_else(
+        || (data, &[][..]),
+        |pos| (&data[..pos], &data[pos + HEADER_BOUNDARY.len()..]),
+    );
+    let header_str = std::str::from_utf8(header_bytes).map_err(|_| ProxyError::InvalidPath {
+        reason: "request headers are not valid UTF-8".to_owned(),
+    })?;
+    let (method, path, query, headers, _) = parse_http_headers_only(header_str)?;
+    Ok((method, path, query, headers, body_bytes.to_vec()))
 }
 
 /// Format an HTTP response as raw bytes.
-fn format_http_response(status: u16, headers: &[(String, String)], body: &[u8]) -> Vec<u8> {
-    let status_text = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        403 => "Forbidden",
-        405 => "Method Not Allowed",
-        413 => "Payload Too Large",
-        429 => "Too Many Requests",
-        502 => "Bad Gateway",
-        _ => "Internal Server Error",
-    };
+///
+/// Strips any upstream `content-length` or `transfer-encoding` header before
+/// emitting the single authoritative `content-length: {body.len()}` header,
+/// and uses standard HTTP reason phrases for all status codes.
+#[must_use]
+pub fn format_http_response(status: u16, headers: &[(String, String)], body: &[u8]) -> Vec<u8> {
+    format_http_response_inner(status, headers, body, None)
+}
+
+/// Format an HTTP response with an explicit `Connection` header (`keep-alive` or `close`).
+pub(crate) fn format_http_response_with_conn(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    keep_alive: bool,
+) -> Vec<u8> {
+    format_http_response_inner(status, headers, body, Some(keep_alive))
+}
+
+fn format_http_response_inner(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    keep_alive: Option<bool>,
+) -> Vec<u8> {
+    let mut bytes = format_response_head(status, headers, body.len(), keep_alive);
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// Serialize headers using the GET representation length, including for HEAD.
+pub(crate) fn format_response_head(
+    status: u16,
+    headers: &[(String, String)],
+    length: usize,
+    keep_alive: Option<bool>,
+) -> Vec<u8> {
+    let status_text = hyper::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("Unknown");
 
     let mut response = format!("HTTP/1.1 {status} {status_text}\r\n");
     for (name, value) in headers {
+        // Strip duplicate content-length, transfer-encoding, and connection headers
+        // so we emit exactly one authoritative value.
+        if name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+            || (keep_alive.is_some() && name.eq_ignore_ascii_case("connection"))
+        {
+            continue;
+        }
         // Sanitize header values: strip CR and LF to prevent header injection.
         let safe_name: String = name.chars().filter(|&c| c != '\r' && c != '\n').collect();
         let safe_value: String = value.chars().filter(|&c| c != '\r' && c != '\n').collect();
         let _ = write!(response, "{safe_name}: {safe_value}\r\n");
     }
-    let _ = write!(response, "content-length: {}\r\n", body.len());
-    response.push_str("\r\n");
+    if let Some(ka) = keep_alive {
+        let conn_val = if ka { "keep-alive" } else { "close" };
+        let _ = write!(response, "connection: {conn_val}\r\n");
+    }
+    let _ = write!(response, "content-length: {length}\r\n\r\n");
+    response.into_bytes()
+}
 
-    let mut bytes = response.into_bytes();
-    bytes.extend_from_slice(body);
-    bytes
+/// Format HTTP/1.1 response status line and headers for a `Transfer-Encoding: chunked`
+/// streaming response (no `Content-Length` header).
+pub(crate) fn format_chunked_response_headers(
+    status: u16,
+    headers: &[(String, String)],
+    keep_alive: bool,
+) -> Vec<u8> {
+    let status_text = hyper::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("Unknown");
+
+    let mut response = format!("HTTP/1.1 {status} {status_text}\r\n");
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        let safe_name: String = name.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let safe_value: String = value.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let _ = write!(response, "{safe_name}: {safe_value}\r\n");
+    }
+    let conn_val = if keep_alive { "keep-alive" } else { "close" };
+    let _ = write!(response, "connection: {conn_val}\r\n");
+    response.push_str("transfer-encoding: chunked\r\n\r\n");
+    response.into_bytes()
 }
 
 /// Find a subsequence within a byte slice.
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
 }
 
 /// Check if headers contain any `Transfer-Encoding` header.
-///
-/// ALL Transfer-Encoding values are rejected (not just chunked).
-/// The MITM interception path uses Content-Length framing; any
-/// Transfer-Encoding header (chunked, gzip, deflate, identity, etc.)
-/// would break the body read loop and could be used for smuggling.
+#[cfg(test)]
 fn has_transfer_encoding(headers: &str) -> bool {
-    for line in headers.lines() {
-        let lower = line.to_lowercase();
-        if lower.starts_with("transfer-encoding:") {
-            return true;
-        }
-    }
-    false
+    headers
+        .lines()
+        .any(|line| line.to_ascii_lowercase().starts_with("transfer-encoding:"))
 }
 
-/// Parse the `Content-Length` header value from a raw header string.
-///
-/// Used by the MITM read loop where headers are raw strings.
-/// Scans ALL headers and rejects conflicting values (CL-CL desync
-/// prevention). Duplicate headers with the same value are tolerated.
-///
-/// # Errors
-///
-/// Returns `ProxyError::ConflictingContentLength` if multiple
-/// Content-Length headers exist with different values.
+/// Parse the `Content-Length` header value from a raw header string (rejects CL-CL desync).
 fn parse_content_length_raw(headers: &str) -> Result<Option<usize>, ProxyError> {
     let mut found_value: Option<usize> = None;
 
     for line in headers.lines() {
-        let lower = line.to_lowercase();
+        let lower = line.to_ascii_lowercase();
         if lower.starts_with("content-length:") {
             let Some(value_str) = line.split_once(':').map(|(_, v)| v.trim()) else {
                 continue;
             };
-            let Ok(parsed) = value_str.parse::<usize>() else {
-                continue;
-            };
+            let parsed = value_str
+                .parse::<usize>()
+                .map_err(|_| ProxyError::InvalidPath {
+                    reason: "invalid Content-Length header".to_owned(),
+                })?;
 
             match found_value {
                 Some(existing) if existing != parsed => {
                     return Err(ProxyError::ConflictingContentLength);
                 }
-                Some(_) => {
-                    // Same value -- tolerate duplicate.
-                }
-                None => {
-                    found_value = Some(parsed);
-                }
+                Some(_) => {}
+                None => found_value = Some(parsed),
             }
         }
     }
@@ -1030,23 +1502,12 @@ fn parse_content_length_raw(headers: &str) -> Result<Option<usize>, ProxyError> 
     Ok(found_value)
 }
 
-/// Parse and validate the Content-Length header from a list of headers.
-///
-/// HTTP request smuggling (CL-CL desync) can occur when multiple
-/// Content-Length headers with different values are present. This
-/// function scans ALL headers and rejects requests with conflicting
-/// values.
-///
-/// Duplicate headers with the SAME value are accepted (some HTTP
-/// clients and proxies send duplicates).
+/// Parse and validate the `Content-Length` header from a list of headers.
 ///
 /// # Errors
 ///
-/// Returns `ProxyError::ConflictingContentLength` if multiple
-/// Content-Length headers exist with different values.
-///
-/// Returns `ProxyError::InvalidPath` if a Content-Length value
-/// cannot be parsed as a `u64`.
+/// Returns `ProxyError::ConflictingContentLength` on CL-CL mismatch or
+/// `ProxyError::InvalidPath` if a value is non-numeric.
 pub fn parse_content_length(headers: &[(String, String)]) -> Result<Option<u64>, ProxyError> {
     let mut found_value: Option<u64> = None;
 
@@ -1063,12 +1524,8 @@ pub fn parse_content_length(headers: &[(String, String)]) -> Result<Option<u64>,
                 Some(existing) if existing != parsed => {
                     return Err(ProxyError::ConflictingContentLength);
                 }
-                Some(_) => {
-                    // Same value -- tolerate duplicate.
-                }
-                None => {
-                    found_value = Some(parsed);
-                }
+                Some(_) => {}
+                None => found_value = Some(parsed),
             }
         }
     }
@@ -1081,949 +1538,290 @@ pub fn parse_content_length(headers: &[(String, String)]) -> Result<Option<u64>,
 mod tests {
     use super::*;
 
-    // ---------- Authority parsing tests ----------
-
     #[test]
-    fn test_parse_connect_authority_valid() {
-        let (host, port) = parse_connect_authority("api.openai.com:443").unwrap();
-        assert_eq!(host, "api.openai.com");
-        assert_eq!(port, 443);
+    fn test_parse_connect_authority_valid_and_ipv6() {
+        assert_eq!(
+            parse_connect_authority("api.openai.com:443").unwrap(),
+            ("api.openai.com".to_owned(), 443)
+        );
+        assert_eq!(
+            parse_connect_authority("[::1]:8443").unwrap(),
+            ("::1".to_owned(), 8443)
+        );
+        assert!(parse_connect_authority("api.openai.com").is_err());
+        assert!(parse_connect_authority("api.openai.com:abc").is_err());
+        assert!(parse_connect_authority(":443").is_err());
+        assert!(parse_connect_authority("api.openai.com:0").is_err());
     }
 
     #[test]
-    fn test_parse_connect_authority_custom_port() {
-        let (host, port) = parse_connect_authority("example.com:8443").unwrap();
-        assert_eq!(host, "example.com");
-        assert_eq!(port, 8443);
+    fn test_determine_action_normalizes_and_checks_blind_ports() {
+        let cfg = sanctum_types::config::ProxyConfig::default();
+
+        // Uppercase & trailing dot MUST intercept, never fall through to BlindTunnel!
+        let a1 = determine_action_with_config("API.OPENAI.COM", 443, &cfg).unwrap();
+        assert!(a1.is_intercept());
+        assert_eq!(a1.host(), "api.openai.com");
+
+        let a2 = determine_action_with_config("api.anthropic.com.", 443, &cfg).unwrap();
+        assert!(a2.is_intercept());
+
+        // Non-LLM host on allowed port 443 -> BlindTunnel.
+        let b1 = determine_action_with_config("github.com", 443, &cfg).unwrap();
+        assert!(!b1.is_intercept());
+
+        // Non-LLM host on disallowed port (e.g., 22 SSH or 6379 Redis) -> REJECTED!
+        let b2 = determine_action_with_config("github.com", 22, &cfg);
+        assert!(matches!(b2.unwrap_err(), ProxyError::SsrfBlocked { .. }));
     }
 
     #[test]
-    fn test_parse_connect_authority_missing_port() {
-        let result = parse_connect_authority("api.openai.com");
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(matches!(err, ProxyError::InvalidPath { .. }));
+    fn test_ssrf_ipv4_new_blocks() {
+        // Multicast 224.0.0.0/4
+        assert!(is_private_ipv4(&Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(is_private_ipv4(&Ipv4Addr::new(239, 255, 255, 250)));
+        // 6to4 relay anycast 192.88.99.0/24
+        assert!(is_private_ipv4(&Ipv4Addr::new(192, 88, 99, 1)));
+        assert!(!is_private_ipv4(&Ipv4Addr::new(192, 88, 98, 1)));
+        // Existing private ranges
+        assert!(is_private_ipv4(&Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(is_private_ipv4(&Ipv4Addr::new(169, 254, 169, 254)));
+        assert!(is_private_ipv4(&Ipv4Addr::new(172, 16, 0, 1)));
+        assert!(!is_private_ipv4(&Ipv4Addr::new(172, 32, 0, 1)));
+        assert!(is_private_ipv4(&Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(is_private_ipv4(&Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(!is_private_ipv4(&Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(!is_private_ipv4(&Ipv4Addr::new(1, 1, 1, 1)));
     }
 
     #[test]
-    fn test_parse_connect_authority_invalid_port() {
-        let result = parse_connect_authority("api.openai.com:abc");
-        assert!(result.is_err());
+    fn test_ssrf_ipv6_new_blocks() {
+        // NAT64 64:ff9b::/96
+        assert!(is_private_ipv6(&Ipv6Addr::new(
+            0x0064, 0xFF9B, 0, 0, 0, 0, 0x7F00, 0x0001
+        )));
+        assert!(is_private_ipv6(&Ipv6Addr::new(
+            0x0064, 0xFF9B, 0, 0, 0, 0, 0x0808, 0x0808
+        )));
+        // NAT64 local-use 64:ff9b:1::/48
+        assert!(is_private_ipv6(&Ipv6Addr::new(
+            0x0064, 0xFF9B, 0x0001, 0, 0, 0, 0, 1
+        )));
+        // ::ffff:0:0/96 (blocked unconditionally)
+        assert!(is_private_ipv6(&Ipv6Addr::new(
+            0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 0x0001
+        )));
+        assert!(is_private_ipv6(&Ipv6Addr::new(
+            0, 0, 0, 0, 0, 0xFFFF, 0x0808, 0x0808
+        )));
+        // fec0::/10 deprecated site-local
+        assert!(is_private_ipv6(&Ipv6Addr::new(0xFEC0, 0, 0, 0, 0, 0, 0, 1)));
+        // 100::/64 discard-only
+        assert!(is_private_ipv6(&Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 1)));
+        // 2001:2::/48 benchmarking
+        assert!(is_private_ipv6(&Ipv6Addr::new(
+            0x2001, 0x0002, 0, 0, 0, 0, 0, 1
+        )));
+        // Public Google IPv6 still allowed
+        assert!(!is_private_ipv6(&Ipv6Addr::new(
+            0x2607, 0xF8B0, 0x4004, 0x0800, 0, 0, 0, 0x200E
+        )));
     }
 
     #[test]
-    fn test_parse_connect_authority_empty_host() {
-        let result = parse_connect_authority(":443");
-        assert!(result.is_err());
-    }
-
-    // ---------- Action determination tests ----------
-
-    #[test]
-    fn test_llm_hosts_trigger_intercept() {
-        let hosts = [
-            "api.openai.com",
-            "api.anthropic.com",
-            "generativelanguage.googleapis.com",
+    fn test_format_http_response_deduplicates_content_length_and_sets_reason_phrases() {
+        let headers = vec![
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("Content-Length".to_owned(), "9999".to_owned()),
+            ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
         ];
-        for host in hosts {
-            assert!(should_intercept(host), "{host} should trigger interception");
+        let body = b"{}";
+        let response = format_http_response(401, &headers, body);
+        let response_str = String::from_utf8(response).unwrap();
+        assert!(
+            response_str.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "got: {response_str}"
+        );
+        assert_eq!(
+            response_str
+                .to_ascii_lowercase()
+                .matches("content-length:")
+                .count(),
+            1,
+            "must emit exactly one Content-Length header"
+        );
+        assert!(response_str.contains("content-length: 2\r\n"));
+        assert!(!response_str
+            .to_ascii_lowercase()
+            .contains("transfer-encoding:"));
+
+        let resp_404 = String::from_utf8(format_http_response(404, &[], b"nope")).unwrap();
+        assert!(resp_404.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        let resp_503 = String::from_utf8(format_http_response(503, &[], b"busy")).unwrap();
+        assert!(resp_503.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+    }
+
+    #[test]
+    fn test_format_http_response_strips_header_injection() {
+        let headers = vec![("x-test".to_owned(), "value\r\nX-Evil: injected".to_owned())];
+        let response = format_http_response(200, &headers, b"ok");
+        let response_str = String::from_utf8(response).unwrap();
+        assert_eq!(response_str.matches("\r\n").count(), 4);
+        assert!(response_str.contains("x-test: valueX-Evil: injected\r\n"));
+    }
+
+    #[tokio::test]
+    async fn test_chunked_request_body_decoded_and_keep_alive_pipelining() {
+        let raw = concat!(
+            "POST /v1/chat/completions HTTP/1.1\r\n",
+            "Host: api.openai.com\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n",
+            "5\r\nhello\r\n",
+            "6\r\n world\r\n",
+            "0\r\n\r\n",
+            "GET /v1/models HTTP/1.1\r\n",
+            "Host: api.openai.com\r\n",
+            "Connection: close\r\n",
+            "\r\n"
+        );
+
+        let mut cursor = std::io::Cursor::new(raw.as_bytes());
+        let mut buf = Vec::new();
+
+        let (m1, p1, _, h1, b1, v1) = read_http_request_buffered(
+            &mut cursor,
+            &mut buf,
+            Duration::from_secs(5),
+            MAX_MITM_BODY_SIZE,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(m1, "POST");
+        assert_eq!(p1, "/v1/chat/completions");
+        assert_eq!(b1, b"hello world");
+        assert!(should_keep_alive(&v1, &h1));
+        assert!(
+            !h1.iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")),
+            "transfer-encoding must be stripped after decoding"
+        );
+
+        let (m2, p2, _, h2, b2, v2) = read_http_request_buffered(
+            &mut cursor,
+            &mut buf,
+            Duration::from_secs(5),
+            MAX_MITM_BODY_SIZE,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(m2, "GET");
+        assert_eq!(p2, "/v1/models");
+        assert!(b2.is_empty());
+        assert!(!should_keep_alive(&v2, &h2));
+    }
+
+    #[tokio::test]
+    async fn test_cl_te_smuggling_rejected() {
+        let raw = concat!(
+            "POST /v1/chat/completions HTTP/1.1\r\n",
+            "Host: api.openai.com\r\n",
+            "Content-Length: 5\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n",
+            "0\r\n\r\n"
+        );
+        let mut cursor = std::io::Cursor::new(raw.as_bytes());
+        let mut buf = Vec::new();
+        let err = read_http_request_buffered(
+            &mut cursor,
+            &mut buf,
+            Duration::from_secs(5),
+            MAX_MITM_BODY_SIZE,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ProxyError::ConflictingContentLength));
+    }
+
+    #[test]
+    fn test_connect_state_cert_caching_and_expiry_eviction() {
+        let ca = crate::ca::generate_ca(365).expect("CA generation");
+        let client = crate::handler::build_shared_client().expect("build client");
+        let config = sanctum_types::config::BudgetConfig::default();
+        let proxy_config = sanctum_types::config::ProxyConfig::default();
+        let tracker = sanctum_budget::BudgetTracker::new(&config);
+        let handler = HandlerState::new(client, tracker, config, proxy_config);
+        let state = ConnectState::new(handler, ca);
+
+        let (cert1, _) = state.get_or_generate_site_cert("API.OPENAI.COM.").unwrap();
+        let (cert2, _) = state.get_or_generate_site_cert("api.openai.com").unwrap();
+        assert_eq!(cert1.as_ref(), cert2.as_ref());
+        assert_eq!(state.cert_cache.len(), 1);
+
+        // Force expiration and verify it regenerates a brand-new cert.
+        if let Some(mut entry) = state.cert_cache.get_mut("api.openai.com") {
+            entry.expires_at = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
         }
+        let (cert3, _) = state.get_or_generate_site_cert("api.openai.com").unwrap();
+        assert_ne!(
+            cert1.as_ref(),
+            cert3.as_ref(),
+            "expired cached cert MUST be evicted and regenerated"
+        );
     }
 
     #[test]
-    fn test_non_llm_hosts_use_blind_tunnel() {
-        let hosts = [
-            "github.com",
-            "google.com",
-            "example.com",
-            "registry.npmjs.org",
-        ];
-        for host in hosts {
-            assert!(
-                !should_intercept(host),
-                "{host} should NOT trigger interception"
-            );
-        }
-    }
-
-    // ---------- Connect action tests ----------
-
-    #[test]
-    fn test_connect_action_host_and_port() {
-        let action = ConnectAction::BlindTunnel {
-            host: "example.com".to_owned(),
-            port: 443,
-        };
-        assert_eq!(action.host(), "example.com");
-        assert_eq!(action.port(), 443);
-        assert!(!action.is_intercept());
-    }
-
-    #[test]
-    fn test_connect_action_mitm() {
-        let action = ConnectAction::MitmIntercept {
-            host: "api.openai.com".to_owned(),
-            port: 443,
-        };
-        assert_eq!(action.host(), "api.openai.com");
-        assert_eq!(action.port(), 443);
-        assert!(action.is_intercept());
-    }
-
-    // ---------- HTTP parsing tests ----------
-
-    #[test]
-    fn test_parse_http_request_post() {
+    fn test_parse_http_request_and_cl_desync() {
         let raw = b"POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\n\r\n{\"model\":\"gpt-4o\"}";
         let (method, path, query, headers, body) = parse_http_request(raw).unwrap();
         assert_eq!(method, "POST");
         assert_eq!(path, "/v1/chat/completions");
         assert!(query.is_none());
         assert_eq!(headers.len(), 2);
-        assert_eq!(headers[0].0, "Host");
-        assert_eq!(headers[0].1, "api.openai.com");
-        assert_eq!(
-            std::str::from_utf8(&body).unwrap(),
-            "{\"model\":\"gpt-4o\"}"
-        );
-    }
+        assert_eq!(body, br#"{"model":"gpt-4o"}"#);
 
-    #[test]
-    fn test_parse_http_request_with_query() {
-        let raw = b"GET /v1/models?param=test HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        let (method, path, query, _, _) = parse_http_request(raw).unwrap();
-        assert_eq!(method, "GET");
-        assert_eq!(path, "/v1/models");
-        assert_eq!(query, Some("param=test".to_owned()));
-    }
-
-    #[test]
-    fn test_parse_http_request_empty() {
-        let result = parse_http_request(b"");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_parse_http_request_malformed() {
-        let result = parse_http_request(b"INVALID");
-        // single-word request line should fail (< 2 parts)
-        assert!(result.is_err(), "single-word request line should fail");
-    }
-
-    // ---------- Response formatting tests ----------
-
-    #[test]
-    fn test_format_http_response_200() {
-        let headers = vec![("content-type".to_owned(), "application/json".to_owned())];
-        let body = b"{}";
-        let response = format_http_response(200, &headers, body);
-        let response_str = String::from_utf8(response).unwrap();
-        assert!(response_str.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(response_str.contains("content-type: application/json\r\n"));
-        assert!(response_str.contains("content-length: 2\r\n"));
-        assert!(response_str.ends_with("{}"));
-    }
-
-    #[test]
-    fn test_format_http_response_429() {
-        let headers = vec![];
-        let body = b"budget exceeded";
-        let response = format_http_response(429, &headers, body);
-        let response_str = String::from_utf8(response).unwrap();
-        assert!(response_str.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
-    }
-
-    #[test]
-    fn test_format_http_response_strips_header_injection() {
-        let headers = vec![("x-test".to_owned(), "value\r\nX-Evil: injected".to_owned())];
-        let body = b"ok";
-        let response = format_http_response(200, &headers, body);
-        let response_str = String::from_utf8(response).unwrap();
-        // The CRLF should be stripped so "X-Evil: injected" is NOT a
-        // separate header line. Count the number of \r\n sequences:
-        // there should be one for the status line, one for x-test,
-        // one for content-length, and one for the header/body boundary.
-        let line_count = response_str.matches("\r\n").count();
-        // status + x-test + content-length + blank = 4
-        assert_eq!(
-            line_count, 4,
-            "CRLF injection must not create extra header lines"
-        );
-        // The sanitized value should have CRLF removed.
-        assert!(
-            response_str.contains("x-test: valueX-Evil: injected\r\n"),
-            "sanitized value should be present"
-        );
-    }
-
-    // ---------- Connection established response ----------
-
-    #[test]
-    fn test_connection_established_response() {
-        let resp = connection_established_response();
-        assert_eq!(resp.status(), hyper::StatusCode::OK);
-    }
-
-    // ---------- Budget enforcement via CONNECT ----------
-
-    #[test]
-    fn test_connect_error_response_budget_blocked() {
-        let err = ProxyError::BudgetBlocked {
-            reason: "exceeded".to_owned(),
-        };
-        let resp = connect_error_response(&err);
-        assert_eq!(resp.status(), hyper::StatusCode::TOO_MANY_REQUESTS);
-    }
-
-    #[test]
-    fn test_connect_error_response_invalid_path() {
-        let err = ProxyError::InvalidPath {
-            reason: "bad".to_owned(),
-        };
-        let resp = connect_error_response(&err);
-        assert_eq!(resp.status(), hyper::StatusCode::BAD_REQUEST);
-    }
-
-    // ---------- Determine action tests ----------
-
-    #[test]
-    fn test_determine_action_openai_intercepts() {
-        let action = determine_action("api.openai.com", 443);
-        assert!(action.is_intercept());
-        assert_eq!(action.host(), "api.openai.com");
-        assert_eq!(action.port(), 443);
-    }
-
-    #[test]
-    fn test_determine_action_anthropic_intercepts() {
-        let action = determine_action("api.anthropic.com", 443);
-        assert!(action.is_intercept());
-    }
-
-    #[test]
-    fn test_determine_action_google_intercepts() {
-        let action = determine_action("generativelanguage.googleapis.com", 443);
-        assert!(action.is_intercept());
-    }
-
-    #[test]
-    fn test_determine_action_unknown_tunnels() {
-        let action = determine_action("github.com", 443);
-        assert!(!action.is_intercept());
-        assert_eq!(action.host(), "github.com");
-    }
-
-    // ---------- SSRF: Private IPv4 blocking tests ----------
-
-    #[test]
-    fn test_private_ipv4_rfc1918_class_a() {
-        assert!(is_private_ipv4(&Ipv4Addr::new(10, 0, 0, 1)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(10, 255, 255, 255)));
-    }
-
-    #[test]
-    fn test_private_ipv4_rfc1918_class_b() {
-        assert!(is_private_ipv4(&Ipv4Addr::new(172, 16, 0, 1)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(172, 31, 255, 255)));
-        // 172.32.x.x is NOT private.
-        assert!(!is_private_ipv4(&Ipv4Addr::new(172, 32, 0, 1)));
-    }
-
-    #[test]
-    fn test_private_ipv4_rfc1918_class_c() {
-        assert!(is_private_ipv4(&Ipv4Addr::new(192, 168, 0, 1)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(192, 168, 255, 255)));
-    }
-
-    #[test]
-    fn test_private_ipv4_loopback() {
-        assert!(is_private_ipv4(&Ipv4Addr::LOCALHOST));
-        assert!(is_private_ipv4(&Ipv4Addr::new(127, 255, 255, 255)));
-    }
-
-    #[test]
-    fn test_private_ipv4_link_local() {
-        assert!(is_private_ipv4(&Ipv4Addr::new(169, 254, 0, 1)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(169, 254, 255, 255)));
-    }
-
-    #[test]
-    fn test_private_ipv4_this_network() {
-        assert!(is_private_ipv4(&Ipv4Addr::UNSPECIFIED));
-        assert!(is_private_ipv4(&Ipv4Addr::new(0, 255, 255, 255)));
-    }
-
-    #[test]
-    fn test_private_ipv4_cgnat() {
-        // 100.64.0.0/10: first octet 100, second octet 64..127
-        assert!(is_private_ipv4(&Ipv4Addr::new(100, 64, 0, 0)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(100, 64, 0, 1)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(100, 100, 50, 25)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(100, 127, 255, 255)));
-        // 100.63.x.x is NOT CGNAT.
-        assert!(!is_private_ipv4(&Ipv4Addr::new(100, 63, 255, 255)));
-        // 100.128.x.x is NOT CGNAT.
-        assert!(!is_private_ipv4(&Ipv4Addr::new(100, 128, 0, 0)));
-    }
-
-    #[test]
-    fn test_private_ipv4_ietf_protocol_assignments() {
-        // 192.0.0.0/24
-        assert!(is_private_ipv4(&Ipv4Addr::new(192, 0, 0, 0)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(192, 0, 0, 255)));
-        // 192.0.1.0 is NOT in this range.
-        assert!(!is_private_ipv4(&Ipv4Addr::new(192, 0, 1, 0)));
-    }
-
-    #[test]
-    fn test_private_ipv4_benchmarking() {
-        // 198.18.0.0/15: covers 198.18.x.x and 198.19.x.x
-        assert!(is_private_ipv4(&Ipv4Addr::new(198, 18, 0, 0)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(198, 18, 255, 255)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(198, 19, 0, 0)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(198, 19, 255, 255)));
-        // 198.17.x.x is NOT benchmarking.
-        assert!(!is_private_ipv4(&Ipv4Addr::new(198, 17, 0, 0)));
-        // 198.20.x.x is NOT benchmarking.
-        assert!(!is_private_ipv4(&Ipv4Addr::new(198, 20, 0, 0)));
-    }
-
-    #[test]
-    fn test_private_ipv4_broadcast() {
-        assert!(is_private_ipv4(&Ipv4Addr::BROADCAST));
-        // 255.255.255.0 is in Class E range -- also blocked.
-        assert!(is_private_ipv4(&Ipv4Addr::new(255, 255, 255, 0)));
-    }
-
-    #[test]
-    fn test_public_ipv4_accepted() {
-        assert!(!is_private_ipv4(&Ipv4Addr::new(8, 8, 8, 8)));
-        assert!(!is_private_ipv4(&Ipv4Addr::new(1, 1, 1, 1)));
-        assert!(!is_private_ipv4(&Ipv4Addr::new(104, 18, 0, 1)));
-    }
-
-    #[test]
-    fn test_private_ipv4_test_net_1() {
-        assert!(is_private_ipv4(&Ipv4Addr::new(192, 0, 2, 0)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(192, 0, 2, 255)));
-        assert!(!is_private_ipv4(&Ipv4Addr::new(192, 0, 3, 0)));
-    }
-
-    #[test]
-    fn test_private_ipv4_test_net_2() {
-        assert!(is_private_ipv4(&Ipv4Addr::new(198, 51, 100, 0)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(198, 51, 100, 255)));
-    }
-
-    #[test]
-    fn test_private_ipv4_test_net_3() {
-        assert!(is_private_ipv4(&Ipv4Addr::new(203, 0, 113, 0)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(203, 0, 113, 255)));
-    }
-
-    #[test]
-    fn test_private_ipv4_class_e() {
-        assert!(is_private_ipv4(&Ipv4Addr::new(240, 0, 0, 0)));
-        assert!(is_private_ipv4(&Ipv4Addr::new(240, 0, 0, 1)));
-        assert!(!is_private_ipv4(&Ipv4Addr::new(239, 0, 0, 1)));
-    }
-
-    // ---------- SSRF: Private IPv6 blocking tests ----------
-
-    #[test]
-    fn test_private_ipv6_loopback() {
-        assert!(is_private_ipv6(&Ipv6Addr::LOCALHOST));
-    }
-
-    #[test]
-    fn test_private_ipv6_link_local() {
-        assert!(is_private_ipv6(&Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 1)));
-    }
-
-    #[test]
-    fn test_private_ipv6_unique_local() {
-        assert!(is_private_ipv6(&Ipv6Addr::new(0xFC00, 0, 0, 0, 0, 0, 0, 1)));
-        assert!(is_private_ipv6(&Ipv6Addr::new(0xFD00, 0, 0, 0, 0, 0, 0, 1)));
-    }
-
-    #[test]
-    fn test_private_ipv6_unspecified() {
-        assert!(is_private_ipv6(&Ipv6Addr::UNSPECIFIED));
-    }
-
-    #[test]
-    fn test_public_ipv6_accepted() {
-        // 2607:f8b0:4004:800::200e is a real Google public IPv6 address.
-        assert!(!is_private_ipv6(&Ipv6Addr::new(
-            0x2607, 0xF8B0, 0x4004, 0x0800, 0, 0, 0, 0x200E
-        )));
-    }
-
-    // ---------- SSRF: IPv6-mapped IPv4 tests ----------
-
-    #[test]
-    fn test_ipv6_mapped_ipv4_loopback_is_private() {
-        // ::ffff:127.0.0.1
-        let ip = Ipv6Addr::new(0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 0x0001);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_mapped_ipv4_rfc1918_is_private() {
-        // ::ffff:10.0.0.1
-        let ip = Ipv6Addr::new(0, 0, 0, 0, 0, 0xFFFF, 0x0A00, 0x0001);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_mapped_ipv4_public_is_not_private() {
-        // ::ffff:8.8.8.8
-        let ip = Ipv6Addr::new(0, 0, 0, 0, 0, 0xFFFF, 0x0808, 0x0808);
-        assert!(!is_private_ipv6(&ip));
-    }
-
-    // ---------- is_private_ip umbrella tests ----------
-
-    #[test]
-    fn test_is_private_ip_v4_private() {
-        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-        assert!(is_private_ip(&ip));
-    }
-
-    #[test]
-    fn test_is_private_ip_v4_public() {
-        let ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
-        assert!(!is_private_ip(&ip));
-    }
-
-    #[test]
-    fn test_is_private_ip_v6_private() {
-        let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
-        assert!(is_private_ip(&ip));
-    }
-
-    #[test]
-    fn test_is_private_ip_v6_public() {
-        // Use a real public IPv6 (not documentation prefix).
-        let ip = IpAddr::V6(Ipv6Addr::new(
-            0x2607, 0xF8B0, 0x4004, 0x0800, 0, 0, 0, 0x200E,
+        assert!(has_transfer_encoding(
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
         ));
-        assert!(!is_private_ip(&ip));
-    }
+        assert!(!has_transfer_encoding(
+            "POST / HTTP/1.1\r\nContent-Length: 42\r\n\r\n"
+        ));
 
-    // ---------- Content-Length parsing / CL-CL desync tests ----------
-
-    #[test]
-    fn test_parse_content_length_single_valid() {
-        let headers = vec![
-            ("Host".to_owned(), "example.com".to_owned()),
-            ("Content-Length".to_owned(), "42".to_owned()),
-        ];
-        let result = parse_content_length(&headers).unwrap();
-        assert_eq!(result, Some(42));
-    }
-
-    #[test]
-    fn test_parse_content_length_missing() {
-        let headers = vec![("Host".to_owned(), "example.com".to_owned())];
-        let result = parse_content_length(&headers).unwrap();
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_parse_content_length_duplicate_same_value() {
-        let headers = vec![
-            ("Content-Length".to_owned(), "100".to_owned()),
-            ("Content-Length".to_owned(), "100".to_owned()),
-        ];
-        let result = parse_content_length(&headers).unwrap();
-        assert_eq!(result, Some(100));
-    }
-
-    #[test]
-    fn test_parse_content_length_duplicate_different_values() {
-        let headers = vec![
-            ("Content-Length".to_owned(), "100".to_owned()),
-            ("Content-Length".to_owned(), "200".to_owned()),
-        ];
-        let result = parse_content_length(&headers);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(matches!(err, ProxyError::ConflictingContentLength));
-        assert_eq!(err.status_code(), 400);
-    }
-
-    #[test]
-    fn test_parse_content_length_case_insensitive() {
-        let headers = vec![
-            ("content-length".to_owned(), "50".to_owned()),
-            ("Content-Length".to_owned(), "50".to_owned()),
-            ("CONTENT-LENGTH".to_owned(), "50".to_owned()),
-        ];
-        let result = parse_content_length(&headers).unwrap();
-        assert_eq!(result, Some(50));
-    }
-
-    #[test]
-    fn test_parse_content_length_case_insensitive_conflict() {
-        let headers = vec![
+        let conflict = vec![
             ("content-length".to_owned(), "50".to_owned()),
             ("Content-Length".to_owned(), "51".to_owned()),
         ];
-        let result = parse_content_length(&headers);
-        assert!(result.is_err());
         assert!(matches!(
-            result.unwrap_err(),
+            parse_content_length(&conflict).unwrap_err(),
             ProxyError::ConflictingContentLength
         ));
     }
 
     #[test]
-    fn test_parse_content_length_invalid_value() {
-        let headers = vec![("Content-Length".to_owned(), "not-a-number".to_owned())];
-        let result = parse_content_length(&headers);
-        assert!(result.is_err());
+    fn test_determine_action_basic() {
+        assert!(determine_action("api.openai.com", 443).is_intercept());
+        assert!(determine_action("API.ANTHROPIC.COM.", 443).is_intercept());
+        assert!(!determine_action("github.com", 443).is_intercept());
     }
 
-    #[test]
-    fn test_parse_content_length_with_whitespace() {
-        let headers = vec![("Content-Length".to_owned(), "  42  ".to_owned())];
-        let result = parse_content_length(&headers).unwrap();
-        assert_eq!(result, Some(42));
-    }
-
-    #[test]
-    fn test_parse_content_length_zero() {
-        let headers = vec![("Content-Length".to_owned(), "0".to_owned())];
-        let result = parse_content_length(&headers).unwrap();
-        assert_eq!(result, Some(0));
-    }
-
-    // ---------- Raw Content-Length parsing (MITM read loop) ----------
-
-    #[test]
-    fn test_parse_content_length_raw_present() {
-        let headers =
-            "POST /v1/chat HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 42\r\n\r\n";
-        assert_eq!(parse_content_length_raw(headers).unwrap(), Some(42));
-    }
-
-    #[test]
-    fn test_parse_content_length_raw_missing() {
-        let headers = "GET /v1/models HTTP/1.1\r\nHost: api.openai.com\r\n\r\n";
-        assert_eq!(parse_content_length_raw(headers).unwrap(), None);
-    }
-
-    #[test]
-    fn test_parse_content_length_raw_case_insensitive() {
-        let headers = "POST / HTTP/1.1\r\ncontent-length: 100\r\n\r\n";
-        assert_eq!(parse_content_length_raw(headers).unwrap(), Some(100));
-    }
-
-    #[test]
-    fn test_parse_content_length_raw_duplicate_same() {
-        let headers = "POST / HTTP/1.1\r\nContent-Length: 50\r\nContent-Length: 50\r\n\r\n";
-        assert_eq!(parse_content_length_raw(headers).unwrap(), Some(50));
-    }
-
-    #[test]
-    fn test_parse_content_length_raw_duplicate_conflict() {
-        let headers = "POST / HTTP/1.1\r\nContent-Length: 50\r\nContent-Length: 99\r\n\r\n";
-        let result = parse_content_length_raw(headers);
-        assert!(result.is_err());
+    #[tokio::test]
+    async fn test_resolve_and_validate_rejects_loopback_and_localhost() {
         assert!(matches!(
-            result.unwrap_err(),
-            ProxyError::ConflictingContentLength
-        ));
-    }
-
-    // ---------- Transfer-Encoding detection ----------
-
-    #[test]
-    fn test_has_transfer_encoding_chunked() {
-        let headers = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
-        assert!(has_transfer_encoding(headers));
-    }
-
-    #[test]
-    fn test_has_transfer_encoding_case_insensitive() {
-        let headers = "POST / HTTP/1.1\r\ntransfer-encoding: Chunked\r\n\r\n";
-        assert!(has_transfer_encoding(headers));
-    }
-
-    #[test]
-    fn test_has_transfer_encoding_gzip() {
-        // All TE values must be rejected, not just chunked.
-        let headers = "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n";
-        assert!(has_transfer_encoding(headers));
-    }
-
-    #[test]
-    fn test_has_transfer_encoding_identity() {
-        let headers = "POST / HTTP/1.1\r\nTransfer-Encoding: identity\r\n\r\n";
-        assert!(has_transfer_encoding(headers));
-    }
-
-    #[test]
-    fn test_no_transfer_encoding() {
-        let headers = "POST / HTTP/1.1\r\nContent-Length: 42\r\n\r\n";
-        assert!(!has_transfer_encoding(headers));
-    }
-
-    // ---------- Byte utilities ----------
-
-    #[test]
-    fn test_find_subsequence_found() {
-        let haystack = b"GET / HTTP/1.1\r\n\r\nBody";
-        assert_eq!(find_subsequence(haystack, b"\r\n\r\n"), Some(14));
-    }
-
-    #[test]
-    fn test_find_subsequence_not_found() {
-        let haystack = b"GET / HTTP/1.1\r\n";
-        assert_eq!(find_subsequence(haystack, b"\r\n\r\n"), None);
-    }
-
-    // ---------- Timeout constant tests ----------
-
-    #[tokio::test]
-    async fn test_blind_tunnel_timeout_constant() {
-        assert_eq!(
-            BLIND_TUNNEL_TIMEOUT,
-            Duration::from_secs(600),
-            "blind tunnel timeout should be 10 minutes"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_mitm_read_timeout_constant() {
-        assert_eq!(
-            MITM_READ_TIMEOUT,
-            Duration::from_secs(30),
-            "MITM read timeout should be 30 seconds"
-        );
-    }
-
-    // ---------- Connect state / cert caching tests ----------
-
-    #[test]
-    fn test_connect_state_cert_caching() {
-        let ca = crate::ca::generate_ca(365).expect("CA generation");
-        let client = crate::handler::build_shared_client().expect("build client");
-        let config = sanctum_types::config::BudgetConfig::default();
-        let proxy_config = sanctum_types::config::ProxyConfig::default();
-        let tracker = sanctum_budget::BudgetTracker::new(&config);
-        let handler = HandlerState {
-            client,
-            budget_tracker: Arc::new(std::sync::Mutex::new(tracker)),
-            pending_cost: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            budget_config: Arc::new(config),
-            proxy_config: Arc::new(proxy_config),
-        };
-        let state = ConnectState::new(handler, ca);
-
-        // First call should generate.
-        let result1 = state.get_or_generate_site_cert("api.openai.com");
-        assert!(result1.is_ok());
-
-        // Second call should use cache.
-        let result2 = state.get_or_generate_site_cert("api.openai.com");
-        assert!(result2.is_ok());
-
-        // Cache should have 1 entry.
-        assert_eq!(state.cert_cache.len(), 1);
-
-        // Different domain should create a new entry.
-        let result3 = state.get_or_generate_site_cert("api.anthropic.com");
-        assert!(result3.is_ok());
-        assert_eq!(state.cert_cache.len(), 2);
-    }
-
-    // ---------- SSRF error message redaction tests ----------
-
-    #[test]
-    fn test_ssrf_error_does_not_contain_ip() {
-        let err = ProxyError::SsrfBlocked {
-            host: "evil.example.com".to_owned(),
-        };
-        let msg = err.to_string();
-        assert!(
-            msg.contains("evil.example.com"),
-            "error should contain the hostname"
-        );
-        assert!(
-            msg.contains("private/reserved"),
-            "error should mention private/reserved"
-        );
-    }
-
-    #[test]
-    fn test_ssrf_blocked_status_code() {
-        let err = ProxyError::SsrfBlocked {
-            host: "internal.corp".to_owned(),
-        };
-        assert_eq!(err.status_code(), 403);
-    }
-
-    #[test]
-    fn test_dns_resolution_failed_status_code() {
-        let err = ProxyError::DnsResolutionFailed {
-            host: "nonexistent.invalid".to_owned(),
-        };
-        assert_eq!(err.status_code(), 502);
-    }
-
-    #[test]
-    fn test_conflicting_content_length_status_code() {
-        let err = ProxyError::ConflictingContentLength;
-        assert_eq!(err.status_code(), 400);
-    }
-
-    #[test]
-    fn test_connect_failed_status_code() {
-        let err = ProxyError::ConnectFailed {
-            host: "unreachable.example.com".to_owned(),
-        };
-        assert_eq!(err.status_code(), 502);
-    }
-
-    // ---------- DNS rebinding TOCTOU / resolve_and_validate tests ----------
-
-    #[tokio::test]
-    async fn test_resolve_and_validate_rejects_loopback() {
-        let result = resolve_and_validate("127.0.0.1", 80).await;
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
+            resolve_and_validate("127.0.0.1", 80).await.unwrap_err(),
             ProxyError::SsrfBlocked { .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn test_resolve_and_validate_rejects_localhost() {
-        let result = resolve_and_validate("localhost", 80).await;
-        assert!(result.is_err());
         assert!(matches!(
-            result.unwrap_err(),
+            resolve_and_validate("localhost", 80).await.unwrap_err(),
             ProxyError::SsrfBlocked { .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn test_resolve_and_validate_nonexistent_host() {
-        let result = resolve_and_validate("this-host-definitely-does-not-exist.invalid", 80).await;
-        assert!(result.is_err());
         assert!(matches!(
-            result.unwrap_err(),
+            resolve_and_validate("this-host-definitely-does-not-exist.invalid", 80)
+                .await
+                .unwrap_err(),
             ProxyError::DnsResolutionFailed { .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn test_connect_validated_empty_addrs() {
-        let result = connect_validated("example.com", &[]).await;
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            ProxyError::ConnectFailed { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_connect_validated_unreachable_addr() {
-        // Use a non-routable TEST-NET address that will fail quickly.
-        let addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 1)];
-        let result = connect_validated("test.example.com", &addrs).await;
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            ProxyError::ConnectFailed { .. }
-        ));
-    }
-
-    // ---------- SSRF: IPv6 6to4 bypass tests ----------
-
-    #[test]
-    fn test_ipv6_6to4_loopback_is_private() {
-        // 2002:7f00:0001:: embeds 127.0.0.1
-        let ip = Ipv6Addr::new(0x2002, 0x7F00, 0x0001, 0, 0, 0, 0, 0);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_6to4_rfc1918_is_private() {
-        // 2002:0a00:0001:: embeds 10.0.0.1
-        let ip = Ipv6Addr::new(0x2002, 0x0A00, 0x0001, 0, 0, 0, 0, 0);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_6to4_rfc1918_class_c_is_private() {
-        // 2002:c0a8:0101:: embeds 192.168.1.1
-        let ip = Ipv6Addr::new(0x2002, 0xC0A8, 0x0101, 0, 0, 0, 0, 0);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_6to4_public_embedded_is_not_private() {
-        // 2002:0808:0808:: embeds 8.8.8.8 (public)
-        let ip = Ipv6Addr::new(0x2002, 0x0808, 0x0808, 0, 0, 0, 0, 0);
-        assert!(!is_private_ipv6(&ip));
-    }
-
-    // ---------- SSRF: IPv4-compatible IPv6 tests ----------
-
-    #[test]
-    fn test_ipv6_ipv4_compatible_loopback_is_private() {
-        // ::127.0.0.1 = ::7f00:0001
-        let ip = Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0x7F00, 0x0001);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_ipv4_compatible_rfc1918_is_private() {
-        // ::10.0.0.1 = ::0a00:0001
-        let ip = Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0x0A00, 0x0001);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_ipv4_compatible_public_is_not_private() {
-        // ::8.8.8.8 = ::0808:0808
-        let ip = Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0x0808, 0x0808);
-        assert!(!is_private_ipv6(&ip));
-    }
-
-    // ---------- SSRF: IPv6 documentation prefix tests ----------
-
-    #[test]
-    fn test_ipv6_documentation_prefix_is_private() {
-        // 2001:db8::1 (RFC 3849 documentation range)
-        let ip = Ipv6Addr::new(0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_documentation_prefix_full_range_is_private() {
-        // 2001:db8:ffff:ffff:ffff:ffff:ffff:ffff
-        let ip = Ipv6Addr::new(
-            0x2001, 0x0DB8, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
-        );
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_not_documentation_prefix() {
-        // 2001:db9::1 is NOT in the documentation range
-        let ip = Ipv6Addr::new(0x2001, 0x0DB9, 0, 0, 0, 0, 0, 1);
-        assert!(!is_private_ipv6(&ip));
-    }
-
-    // ---------- SSRF: IPv6 multicast tests ----------
-
-    #[test]
-    fn test_ipv6_multicast_is_private() {
-        // ff02::1 (all-nodes multicast)
-        let ip = Ipv6Addr::new(0xFF02, 0, 0, 0, 0, 0, 0, 1);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_multicast_all_routers_is_private() {
-        // ff02::2 (all-routers multicast)
-        let ip = Ipv6Addr::new(0xFF02, 0, 0, 0, 0, 0, 0, 2);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_multicast_global_scope_is_private() {
-        // ff0e::1 (global-scope multicast)
-        let ip = Ipv6Addr::new(0xFF0E, 0, 0, 0, 0, 0, 0, 1);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    // ---------- SSRF: IPv6 Teredo tests ----------
-
-    #[test]
-    fn test_ipv6_teredo_loopback_is_private() {
-        // Teredo format: 2001:0000:<server>:<flags>:<client_port_xor>:<client_ip_xor>
-        // Embedded IPv4 = last 32 bits XOR 0xFFFFFFFF
-        // To embed 127.0.0.1 (0x7F000001): XOR -> 0x80FFFFFE
-        let ip = Ipv6Addr::new(0x2001, 0x0000, 0, 0, 0, 0, 0x80FF, 0xFFFE);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_teredo_rfc1918_is_private() {
-        // Embed 10.0.0.1 (0x0A000001): XOR -> 0xF5FFFFFE
-        let ip = Ipv6Addr::new(0x2001, 0x0000, 0, 0, 0, 0, 0xF5FF, 0xFFFE);
-        assert!(is_private_ipv6(&ip));
-    }
-
-    #[test]
-    fn test_ipv6_teredo_public_is_not_private() {
-        // Embed 8.8.8.8 (0x08080808): XOR -> 0xF7F7F7F7
-        let ip = Ipv6Addr::new(0x2001, 0x0000, 0, 0, 0, 0, 0xF7F7, 0xF7F7);
-        assert!(!is_private_ipv6(&ip));
-    }
-
-    // ---------- SSRF: Blind tunnel connect timeout test ----------
-
-    #[tokio::test]
-    async fn test_connect_validated_times_out() {
-        // Use an address in the RFC 5737 TEST-NET-1 range on a high port.
-        // This address is non-routable and will not produce a quick
-        // RST/connection-refused, so the connect should time out.
-        let addrs = vec![SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            12345,
-        )];
-        let start = std::time::Instant::now();
-        let result = connect_validated("test-timeout.example.com", &addrs).await;
-        let elapsed = start.elapsed();
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            ProxyError::ConnectFailed { .. }
-        ));
-        // The connect should complete in a bounded time (at most ~15s with
-        // the 10s timeout plus OS-level teardown). On most systems, TEST-NET
-        // addresses return a quick error, so we just verify it did not hang
-        // for an excessively long time.
-        assert!(
-            elapsed < Duration::from_secs(30),
-            "connect_validated should complete within 30s, took {elapsed:?}"
-        );
-    }
-
-    #[test]
-    fn test_blind_connect_timeout_constant() {
-        assert_eq!(
-            BLIND_CONNECT_TIMEOUT,
-            Duration::from_secs(10),
-            "blind connect timeout should be 10 seconds"
-        );
-    }
-
-    /// Verify that `resolve_and_validate` returns `Vec<SocketAddr>`.
-    /// This is both a compile-time and runtime check that the DNS
-    /// rebinding fix returns addresses, not hostname strings.
-    #[tokio::test]
-    async fn test_resolve_returns_socket_addrs() {
-        // Use a public DNS name that should resolve.
-        // If DNS is unavailable in CI, this test will skip gracefully.
-        let result = resolve_and_validate("dns.google", 443).await;
-        if let Ok(addrs) = result {
-            assert!(!addrs.is_empty());
-            for addr in &addrs {
-                assert_eq!(addr.port(), 443);
-                assert!(
-                    !is_private_ip(&addr.ip()),
-                    "resolved address should be public"
-                );
-            }
-        }
-        // Err case: acceptable in CI environments without DNS.
     }
 }

@@ -50,7 +50,11 @@ fn run_list(category: Option<String>, level: Option<String>, json: bool) -> Resu
             if threats.is_empty() {
                 #[allow(clippy::print_stdout)]
                 {
-                    println!("No unresolved threats.");
+                    if json {
+                        println!("{{\"summary\":true,\"count\":0,\"truncated\":false}}");
+                    } else {
+                        println!("No unresolved threats.");
+                    }
                 }
                 return Ok(());
             }
@@ -64,14 +68,19 @@ fn run_list(category: Option<String>, level: Option<String>, json: bool) -> Resu
                         println!("{json_str}");
                     }
                 }
+                if truncated {
+                    #[allow(clippy::print_stdout)]
+                    {
+                        println!("{{\"summary\":true,\"truncated\":true}}");
+                    }
+                }
             } else {
                 print_threat_table(&threats);
-            }
-
-            if truncated {
-                #[allow(clippy::print_stdout)]
-                {
-                    println!("(results truncated — more threats exist than shown)");
+                if truncated {
+                    #[allow(clippy::print_stdout)]
+                    {
+                        println!("(results truncated — more threats exist than shown)");
+                    }
                 }
             }
 
@@ -303,6 +312,12 @@ fn run_all(category: Option<&str>, yes: bool) -> Result<(), CliError> {
             {
                 println!();
                 println!("Done: {resolved} resolved, {failed} failed.");
+            }
+
+            if failed > 0 {
+                return Err(CliError::CommandFailed(format!(
+                    "{failed} threat(s) failed to resolve"
+                )));
             }
 
             Ok(())

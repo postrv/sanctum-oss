@@ -21,12 +21,22 @@ use super::protocol::HookDecision;
 /// The agent harness that invoked this hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Harness {
-    /// Claude Code — `snake_case` payload; exit code and stderr carry the decision.
+    /// Claude Code — `snake_case` payload; exit code 2 / stderr for block, JSON `permissionDecision: "ask"` for ask.
     ClaudeCode,
-    /// Grok CLI — camelCase payload; also honours a JSON decision on stdout.
+    /// Grok CLI — camelCase payload; honours a JSON decision on stdout.
     Grok,
-    /// Cursor — per-event payload shapes; honours a `permission` object on stdout.
+    /// Cursor — per-event payload shapes; honours a `permission` object on stdout (`allow` | `ask` | `deny`).
     Cursor,
+    /// `OpenAI` Codex CLI — `snake_case` / `tool_name` payload with JSON decision support.
+    Codex,
+    /// Google Gemini CLI — `PreToolUse` / `BeforeTool` JSON hook dialect.
+    Gemini,
+    /// Windsurf / Cascade — hook dialect (`agent_action_name` / `tool_info`).
+    Windsurf,
+    /// `OpenCode` / Cline / generic JSON hook harness.
+    OpenCode,
+    /// Cline executable hook adapter.
+    Cline,
 }
 
 /// Cursor hook events that carry a shell command rather than a tool call.
@@ -73,6 +83,38 @@ const GROK_MARKER_KEYS: &[&str] = &[
 ];
 
 impl Harness {
+    /// Parse a client selected by a registered hook command.
+    #[must_use]
+    pub fn from_name(value: &str) -> Option<Self> {
+        [
+            Self::ClaudeCode,
+            Self::Grok,
+            Self::Cursor,
+            Self::Codex,
+            Self::Gemini,
+            Self::Windsurf,
+            Self::OpenCode,
+            Self::Cline,
+        ]
+        .into_iter()
+        .find(|client| client.as_str() == value)
+    }
+
+    /// Canonical lowercase identifier for this harness (exposed to CEL rules & telemetry).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude",
+            Self::Grok => "grok",
+            Self::Cursor => "cursor",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
+            Self::Windsurf => "windsurf",
+            Self::OpenCode => "opencode",
+            Self::Cline => "cline",
+        }
+    }
+
     /// Identify the harness from the shape of the raw hook payload.
     ///
     /// Cursor is checked first because its `preToolUse` payload uses the same
@@ -92,6 +134,28 @@ impl Harness {
         if CURSOR_MARKER_KEYS.iter().any(|k| has(k)) || is_cursor_event(event) {
             return Self::Cursor;
         }
+        if has("agent_action_name") && has("tool_info") {
+            return Self::Windsurf;
+        }
+        if matches!(
+            event,
+            "BeforeTool" | "AfterTool" | "BeforeToolUse" | "AfterToolUse"
+        ) || raw.get("harness").and_then(Value::as_str) == Some("gemini")
+        {
+            return Self::Gemini;
+        }
+        if raw.get("harness").and_then(Value::as_str) == Some("codex")
+            || has("codex_session_id")
+            || has("turn_id")
+            || matches!(event, "PreCommand" | "PostCommand")
+        {
+            return Self::Codex;
+        }
+        if raw.get("harness").and_then(Value::as_str) == Some("opencode")
+            || has("opencode_session_id")
+        {
+            return Self::OpenCode;
+        }
         if GROK_MARKER_KEYS.iter().any(|k| has(k)) {
             return Self::Grok;
         }
@@ -100,20 +164,38 @@ impl Harness {
 
     /// The JSON decision object this harness reads from stdout, if any.
     ///
-    /// Claude Code reads the exit code and stderr, so it gets `None`. Grok
-    /// reads `{"decision": …}`, Cursor reads `{"permission": …}`; both are
-    /// written in addition to the exit code, never instead of it.
+    /// Claude Code reads exit code 2 + stderr for blocks, and structured
+    /// `hookSpecificOutput.permissionDecision: "ask"` on stdout for interactive
+    /// confirmation prompts. Grok reads `{"decision": …}`, Cursor reads
+    /// `{"permission": …}`, and Codex/Gemini/Windsurf/OpenCode accept standard
+    /// decision JSON alongside exit codes.
     #[must_use]
     pub fn decision_json(self, decision: HookDecision, message: Option<&str>) -> Option<String> {
         let reason = message.unwrap_or("blocked by policy");
         match self {
-            Self::ClaudeCode => None,
-            Self::Grok => match decision {
-                HookDecision::Block => Some(json!({"decision": "deny", "reason": reason}).to_string()),
-                // Grok treats exit 0 as allow; an explicit object documents it.
-                HookDecision::Allow | HookDecision::Warn => {
-                    Some(json!({"decision": "allow"}).to_string())
+            Self::ClaudeCode => match decision {
+                HookDecision::Ask => Some(
+                    json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "ask",
+                            "permissionDecisionReason": reason,
+                        }
+                    })
+                    .to_string(),
+                ),
+                HookDecision::Allow | HookDecision::Warn | HookDecision::Block => None,
+            },
+            Self::Codex | Self::Windsurf => None, // Exit code 2 carries a denial.
+            Self::Grok | Self::Gemini | Self::OpenCode | Self::Cline => match decision {
+                HookDecision::Block => {
+                    Some(json!({"decision": "deny", "reason": reason}).to_string())
                 }
+                HookDecision::Ask => Some(json!({"decision": "ask", "reason": reason}).to_string()),
+                HookDecision::Warn => {
+                    Some(json!({"decision": "allow", "reason": reason}).to_string())
+                }
+                HookDecision::Allow => Some(json!({"decision": "allow"}).to_string()),
             },
             Self::Cursor => match decision {
                 HookDecision::Block => Some(
@@ -122,6 +204,16 @@ impl Harness {
                     // extra key is free while a missed one loses the reason.
                     json!({
                         "permission": "deny",
+                        "userMessage": reason,
+                        "agentMessage": reason,
+                        "user_message": reason,
+                        "agent_message": reason,
+                    })
+                    .to_string(),
+                ),
+                HookDecision::Ask => Some(
+                    json!({
+                        "permission": "ask",
                         "userMessage": reason,
                         "agentMessage": reason,
                         "user_message": reason,
@@ -165,12 +257,102 @@ fn is_cursor_event(event: &str) -> bool {
 #[must_use]
 pub fn normalise_payload(harness: Harness, raw: Value) -> Value {
     match harness {
-        Harness::ClaudeCode | Harness::Grok => raw,
+        Harness::ClaudeCode
+        | Harness::Grok
+        | Harness::Codex
+        | Harness::Cline
+        | Harness::OpenCode => normalise_generic_tool_payload(raw),
+        Harness::Gemini => {
+            let mut input = normalise_generic_tool_payload(raw);
+            if let Some(context) = input.get("mcp_context") {
+                if let (Some(server), Some(tool)) = (
+                    context.get("server_name").and_then(Value::as_str),
+                    context.get("tool_name").and_then(Value::as_str),
+                ) {
+                    input["tool_name"] = Value::String(format!("mcp__{server}__{tool}"));
+                }
+            }
+            if let Some(output) = input.pointer("/tool_response/llmContent") {
+                input["tool_response"] = json!({"stdout": output.as_str().map_or_else(|| output.to_string(), str::to_owned)});
+            }
+            input
+        }
         Harness::Cursor => normalise_cursor_payload(&raw),
+        Harness::Windsurf => normalise_windsurf_payload(&raw),
     }
 }
 
-/// Rebuild a Cursor payload into the canonical shape.
+/// Normalise minor field aliases across Claude/Grok/Codex/Gemini/OpenCode without
+/// fabricating missing required fields (so malformed payloads still fail closed).
+fn normalise_generic_tool_payload(mut raw: Value) -> Value {
+    if let Some(obj) = raw.as_object_mut() {
+        // Grok's `use_tool` wrapper nests the real MCP tool name inside `toolInput.tool_name` / `toolInput.name`.
+        let is_use_tool = obj
+            .get("tool_name")
+            .or_else(|| obj.get("toolName"))
+            .and_then(Value::as_str)
+            .is_some_and(|n| matches!(n, "use_tool" | "search_tool"));
+        if is_use_tool {
+            if let Some(inner_name) = obj
+                .get("tool_input")
+                .or_else(|| obj.get("toolInput"))
+                .and_then(|ti| {
+                    ti.get("tool_name")
+                        .or_else(|| ti.get("name"))
+                        .or_else(|| ti.get("tool"))
+                })
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                if obj.contains_key("toolName") {
+                    obj.insert("toolName".to_owned(), Value::String(inner_name));
+                } else {
+                    obj.insert("tool_name".to_owned(), Value::String(inner_name));
+                }
+            }
+        }
+    }
+    raw
+}
+
+/// Rebuild a Windsurf Cascade hook payload into canonical `HookInput` shape.
+fn normalise_windsurf_payload(raw: &Value) -> Value {
+    let action = raw
+        .get("agent_action_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let info = raw.get("tool_info").cloned().unwrap_or(Value::Null);
+    let tool_name = match action {
+        "pre_run_command" | "post_run_command" => "Bash",
+        "pre_read_code" | "post_read_code" => "Read",
+        "pre_write_code" | "post_write_code" => "Write",
+        "pre_mcp_tool_use" | "post_mcp_tool_use" => info
+            .get("mcp_tool_name")
+            .or_else(|| info.get("tool_name"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        _ => "",
+    };
+    if tool_name.is_empty() {
+        // Leave missing `tool_name` so `HookInput` deserialisation fails closed.
+        return json!({ "tool_input": info });
+    }
+    let mut normalised_input = info.clone();
+    if let Some(map) = normalised_input.as_object_mut() {
+        if let Some(cmd) = map.get("command_line").cloned() {
+            map.entry("command").or_insert(cmd);
+        }
+    }
+    json!({
+        "hook_event_name": action,
+        "tool_name": tool_name,
+        "tool_input": normalised_input,
+        "tool_response": raw.get("tool_output").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// Rebuild a Cursor payload into the canonical shape without fabricating
+/// missing required fields (so malformed payloads fail closed).
 fn normalise_cursor_payload(raw: &Value) -> Value {
     let event = raw
         .get("hook_event_name")
@@ -178,61 +360,81 @@ fn normalise_cursor_payload(raw: &Value) -> Value {
         .unwrap_or("")
         .to_owned();
 
-    let get_str = |key: &str| {
-        raw.get(key)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
+    let get_opt_str = |key: &str| raw.get(key).and_then(Value::as_str).map(str::to_owned);
 
     if CURSOR_SHELL_EVENTS.contains(&event.as_str()) {
+        let mut tool_input = serde_json::Map::new();
+        if let Some(cmd) = get_opt_str("command") {
+            tool_input.insert("command".to_owned(), Value::String(cmd));
+        }
+        if let Some(cwd) = get_opt_str("cwd") {
+            tool_input.insert("cwd".to_owned(), Value::String(cwd));
+        }
         return json!({
             "hook_event_name": event,
             "tool_name": "Bash",
-            "tool_input": { "command": get_str("command"), "cwd": get_str("cwd") },
-            "tool_response": { "stdout": get_str("output"), "stderr": "" },
+            "tool_input": Value::Object(tool_input),
+            "tool_response": { "stdout": get_opt_str("output").unwrap_or_default(), "stderr": "" },
         });
     }
 
     if CURSOR_READ_EVENTS.contains(&event.as_str()) {
+        let mut tool_input = serde_json::Map::new();
+        if let Some(fp) = get_opt_str("file_path") {
+            tool_input.insert("file_path".to_owned(), Value::String(fp));
+        }
         return json!({
             "hook_event_name": event,
             "tool_name": "Read",
-            "tool_input": { "file_path": get_str("file_path") },
+            "tool_input": Value::Object(tool_input),
             "tool_response": {},
         });
     }
 
     if CURSOR_EDIT_EVENTS.contains(&event.as_str()) {
+        let mut tool_input = serde_json::Map::new();
+        if let Some(fp) = get_opt_str("file_path") {
+            tool_input.insert("file_path".to_owned(), Value::String(fp));
+        }
+        tool_input.insert(
+            "edits".to_owned(),
+            raw.get("edits").cloned().unwrap_or(Value::Null),
+        );
         return json!({
             "hook_event_name": event,
             "tool_name": "Edit",
-            "tool_input": {
-                "file_path": get_str("file_path"),
-                "edits": raw.get("edits").cloned().unwrap_or(Value::Null),
-            },
+            "tool_input": Value::Object(tool_input),
             "tool_response": {},
         });
     }
 
     if CURSOR_MCP_EVENTS.contains(&event.as_str()) {
-        return json!({
-            "hook_event_name": event,
-            "tool_name": get_str("tool_name"),
-            "tool_input": embedded_json(raw.get("tool_input")),
-            "tool_response": embedded_json(raw.get("result_json")),
-        });
+        let mut obj = serde_json::Map::new();
+        obj.insert("hook_event_name".to_owned(), Value::String(event));
+        if let Some(tn) = get_opt_str("tool_name") {
+            obj.insert("tool_name".to_owned(), Value::String(tn));
+        }
+        obj.insert(
+            "tool_input".to_owned(),
+            embedded_json(raw.get("tool_input")),
+        );
+        obj.insert(
+            "tool_response".to_owned(),
+            embedded_json(raw.get("result_json")),
+        );
+        return Value::Object(obj);
     }
 
-    // preToolUse / postToolUse already carry tool_name and tool_input; only the
-    // tool output needs lifting out of its JSON string.
+    // preToolUse / postToolUse already carry tool_name and tool_input.
+    // Do NOT fabricate missing tool_name or tool_input (let malformed payloads fail closed),
+    // and only lift tool_output when tool_response is not already present.
     let mut normalised = raw.clone();
     if let Some(obj) = normalised.as_object_mut() {
-        obj.entry("tool_name")
-            .or_insert_with(|| Value::String(event.clone()));
-        obj.entry("tool_input").or_insert_with(|| json!({}));
-        let response = embedded_json(raw.get("tool_output"));
-        obj.insert("tool_response".to_owned(), response);
+        if !obj.contains_key("tool_response") {
+            if let Some(tool_output) = raw.get("tool_output") {
+                obj.insert("tool_response".to_owned(), embedded_json(Some(tool_output)));
+            }
+        }
     }
     normalised
 }

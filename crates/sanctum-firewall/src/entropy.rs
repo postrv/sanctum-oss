@@ -45,17 +45,13 @@ pub(crate) fn shannon_entropy(s: &str) -> f64 {
 /// 3. At least 70% of its characters are alphanumeric.
 #[must_use]
 pub fn is_high_entropy_secret(s: &str, threshold: f64, min_length: usize) -> bool {
-    if s.len() < min_length {
+    let total_count = s.chars().count();
+    if total_count < min_length || total_count == 0 {
         return false;
     }
 
     // Check that the string is mostly alphanumeric (at least 70%)
     let alnum_count = s.chars().filter(|c| c.is_alphanumeric()).count();
-    let total_count = s.chars().count();
-
-    if total_count == 0 {
-        return false;
-    }
 
     #[allow(clippy::cast_precision_loss)]
     let alnum_ratio = alnum_count as f64 / total_count as f64;
@@ -195,12 +191,12 @@ mod tests {
             s.len(),
             s.chars().count()
         );
-        // These are alphabetic, so they pass the alphanumeric check.
-        // With min_length = s.len(), the len() check passes (bytes >= min_length).
-        // With min_length = s.len() + 1, it should fail.
+        // Char-count length check ensures short multi-byte UTF-8 strings don't
+        // falsely satisfy min_length via inflated byte count.
         let entropy = shannon_entropy(s);
-        assert!(is_high_entropy_secret(s, entropy - 0.1, s.len()));
-        assert!(!is_high_entropy_secret(s, entropy - 0.1, s.len() + 1));
+        let char_len = s.chars().count();
+        assert!(is_high_entropy_secret(s, entropy - 0.1, char_len));
+        assert!(!is_high_entropy_secret(s, entropy - 0.1, char_len + 1));
     }
 }
 

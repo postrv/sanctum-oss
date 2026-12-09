@@ -23,10 +23,11 @@ pub fn run(action: &DummyAction) -> Result<(), CliError> {
             provider,
             label,
             paths,
-            require_marker,
+            no_require_marker,
         } => {
             let value = generate_dummy_secret(provider)?;
-            let entry = registry.mint(&value, provider, label, paths.clone(), *require_marker)?;
+            let entry =
+                registry.mint(&value, provider, label, paths.clone(), !*no_require_marker)?;
             sanctum_firewall::dummy_registry::save_registry(&path, &registry)?;
             print_minted(&value, &entry);
             Ok(())
@@ -35,10 +36,11 @@ pub fn run(action: &DummyAction) -> Result<(), CliError> {
             provider,
             label,
             paths,
-            require_marker,
+            no_require_marker,
         } => {
             let value = read_secret_from_stdin()?;
-            let entry = registry.mint(&value, provider, label, paths.clone(), *require_marker)?;
+            let entry =
+                registry.mint(&value, provider, label, paths.clone(), !*no_require_marker)?;
             sanctum_firewall::dummy_registry::save_registry(&path, &registry)?;
             print_minted("<redacted stdin value>", &entry);
             Ok(())
@@ -114,7 +116,11 @@ fn generate_dummy_secret(provider: &str) -> Result<String, CliError> {
         "openai" => format!("sk-proj-dummy{token}"),
         "anthropic" => format!("sk-ant-dummy{token}"),
         "stripe" => format!("sk_test_dummy{token}"),
-        "github" => format!("ghp_dummy{token}"),
+        // GitHub PATs are `ghp_` followed by exactly 36 alphanumeric characters.
+        "github" => {
+            let suffix: String = token.chars().take(31).collect();
+            format!("ghp_dummy{suffix}")
+        }
         other if !other.is_empty() => format!("dummy_{other}_{token}"),
         _ => {
             return Err(CliError::InvalidArgs(

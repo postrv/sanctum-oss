@@ -11,6 +11,55 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
+/// Open an ordinary file without following its final symlink or waiting for a
+/// named pipe. Classification uses the opened file descriptor.
+///
+/// # Errors
+///
+/// Returns an I/O error if the path cannot be opened or is not a regular file.
+pub fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::io::{Error, ErrorKind};
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(nix::libc::ELOOP) {
+            return Error::new(ErrorKind::InvalidInput, "file is a symlink");
+        }
+        err
+    })?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "file is a reparse point",
+            ));
+        }
+    }
+    if !metadata.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Open a file for appending with symlink protection and 0o600 permissions.
 ///
 /// On Unix: uses `O_NOFOLLOW` to reject symlinks at open time, and `fchmod`
@@ -29,10 +78,11 @@ pub fn safe_append_open(path: &Path) -> io::Result<File> {
         let file = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
             .open(path)?;
 
-        // fchmod on the fd itself — no TOCTOU race
+        // fchmod on the fd itself — tightens mode on pre-existing files with no TOCTOU race
         nix::sys::stat::fchmod(
             file.as_raw_fd(),
             nix::sys::stat::Mode::from_bits_truncate(0o600),
@@ -42,7 +92,25 @@ pub fn safe_append_open(path: &Path) -> io::Result<File> {
         Ok(file)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            crate::windows_security::reject_reparse_point(path)?;
+        }
+        // LockFileEx needs read or write access in addition to append access.
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        crate::windows_security::restrict_path_to_current_user(
+            path,
+            crate::windows_security::acl_access_for_owner_mode(0o600),
+        )?;
+        Ok(file)
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         OpenOptions::new().create(true).append(true).open(path)
     }
@@ -67,6 +135,7 @@ pub fn safe_create_exclusive(path: &Path) -> io::Result<File> {
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
             .open(path)?;
 
@@ -79,7 +148,18 @@ pub fn safe_create_exclusive(path: &Path) -> io::Result<File> {
         Ok(file)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        crate::windows_security::reject_reparse_point(path)?;
+        crate::windows_security::restrict_path_to_current_user(
+            path,
+            crate::windows_security::acl_access_for_owner_mode(0o600),
+        )?;
+        Ok(file)
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         OpenOptions::new().write(true).create_new(true).open(path)
     }
@@ -221,10 +301,40 @@ pub fn ensure_secure_dir(path: &Path) -> io::Result<()> {
         match builder.create(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                // Verify and fix permissions on the existing directory
-                use std::os::unix::fs::PermissionsExt;
-                let meta = std::fs::metadata(path)?;
-                let mode = meta.permissions().mode() & 0o777;
+                // Verify via symlink_metadata (do NOT follow symlinks), verify it is a
+                // real directory owned by the current effective UID, then tighten mode.
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let sym_meta = std::fs::symlink_metadata(path)?;
+                if sym_meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing symlink at secure directory path: {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                if !sym_meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "expected directory at {}, found non-directory",
+                            path.display()
+                        ),
+                    ));
+                }
+                let expected_uid = nix::unistd::geteuid().as_raw();
+                if sym_meta.uid() != expected_uid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "directory {} is owned by uid {}, expected {expected_uid}",
+                            path.display(),
+                            sym_meta.uid()
+                        ),
+                    ));
+                }
+                let mode = sym_meta.permissions().mode() & 0o777;
                 if mode != 0o700 {
                     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
                 }
@@ -270,6 +380,8 @@ mod tests {
         let path = dir.path().join("test.log");
 
         let mut f = safe_append_open(&path).expect("open");
+        f.try_lock()
+            .expect("append handles support ledger and audit locks");
         writeln!(f, "line 1").expect("write");
         drop(f);
 

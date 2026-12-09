@@ -54,11 +54,11 @@ static_regex!(GOOGLE_AI_RE, r"\bAIza[a-zA-Z0-9_\-]{35}\b");
 static_regex!(AWS_ACCESS_KEY_RE, r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b");
 static_regex!(
     AWS_SECRET_KEY_RE,
-    r"\b(?:aws_secret_access_key|AWS_SECRET_ACCESS_KEY)[=: ]+[A-Za-z0-9/+=]{40}"
+    r#"\b(?:aws_secret_access_key|AWS_SECRET_ACCESS_KEY)["']?[=: ]+["']?[A-Za-z0-9/+=]{40}"#
 );
-static_regex!(GITHUB_PAT_RE, r"\bghp_[a-zA-Z0-9]{36}\b");
+static_regex!(GITHUB_PAT_RE, r"\bgh[pousr]_[a-zA-Z0-9]{36}\b");
 static_regex!(GITHUB_FINE_GRAINED_RE, r"\bgithub_pat_[a-zA-Z0-9_]{82}\b");
-static_regex!(GITLAB_RE, r"\bglpat-[a-zA-Z0-9_\-]{20}\b");
+static_regex!(GITLAB_RE, r"\b(?:glpat|gldt|glrt)-[a-zA-Z0-9_\-]{20,}\b");
 static_regex!(SLACK_BOT_RE, r"\bxoxb-[0-9]{10,13}-[a-zA-Z0-9\-]+");
 static_regex!(
     STRIPE_SECRET_RE,
@@ -74,12 +74,15 @@ static_regex!(
 );
 static_regex!(
     BEARER_TOKEN_RE,
-    r"\b(?i:authorization)[=: ]+(?i:Bearer) [A-Za-z0-9_\-]{20,}"
+    r#"\b(?i:authorization)["']?[=: ]+["']?(?i:Bearer) [A-Za-z0-9_\-.+/=]{20,}"#
 );
-static_regex!(PRIVATE_KEY_RE, r"-----BEGIN[A-Z ]*PRIVATE KEY-----");
+static_regex!(
+    PRIVATE_KEY_RE,
+    r"(?:-----BEGIN[A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\bAGE-SECRET-KEY-1[A-Z0-9]{50,}\b)"
+);
 static_regex!(
     CONNECTION_STRING_RE,
-    r"\b(postgresql|postgres|mongodb|redis|mysql|mariadb|mssql|sqlserver|amqp|amqps|sqlite|clickhouse|cockroachdb|nats)://[^\s@]+@[^\s]+\b"
+    r"\b(postgresql|postgres|postgres\+psycopg2|mongodb|mongodb\+srv|redis|rediss|mysql|mariadb|mssql|sqlserver|amqp|amqps|sqlite|clickhouse|cockroachdb|nats)://[^\s@]+@[^\s]+\b"
 );
 static_regex!(
     SLACK_USER_RE,
@@ -118,6 +121,12 @@ static_regex!(
     NEON_RE,
     r"(?:postgres|postgresql)://[^:]+:[^@]+@[^/]*neon\.tech"
 );
+static_regex!(XAI_API_KEY_RE, r"\bxai-[A-Za-z0-9]{32,}\b");
+static_regex!(GROQ_API_KEY_RE, r"\bgsk_[A-Za-z0-9]{40,}\b");
+static_regex!(PERPLEXITY_API_KEY_RE, r"\bpplx-[A-Za-z0-9]{32,}\b");
+static_regex!(REPLICATE_TOKEN_RE, r"\br8_[A-Za-z0-9]{32,}\b");
+static_regex!(SENTRY_TOKEN_RE, r"\bsntrys_[A-Za-z0-9_+/=]{32,}\b");
+static_regex!(ONEPASSWORD_TOKEN_RE, r"\bops_[A-Za-z0-9_\-+/=]{40,}\b");
 
 /// All registered credential patterns.
 ///
@@ -179,6 +188,10 @@ pub static PATTERNS: &[CredentialPattern] = &[
     CredentialPattern {
         name: "Private Key",
         regex: &PRIVATE_KEY_RE,
+    },
+    CredentialPattern {
+        name: "Neon DB Connection String",
+        regex: &NEON_RE,
     },
     CredentialPattern {
         name: "Connection String",
@@ -269,10 +282,57 @@ pub static PATTERNS: &[CredentialPattern] = &[
         regex: &GRAFANA_SA_RE,
     },
     CredentialPattern {
-        name: "Neon DB Connection String",
-        regex: &NEON_RE,
+        name: "xAI API Key",
+        regex: &XAI_API_KEY_RE,
+    },
+    CredentialPattern {
+        name: "Groq API Key",
+        regex: &GROQ_API_KEY_RE,
+    },
+    CredentialPattern {
+        name: "Perplexity API Key",
+        regex: &PERPLEXITY_API_KEY_RE,
+    },
+    CredentialPattern {
+        name: "Replicate API Token",
+        regex: &REPLICATE_TOKEN_RE,
+    },
+    CredentialPattern {
+        name: "Sentry Auth Token",
+        regex: &SENTRY_TOKEN_RE,
+    },
+    CredentialPattern {
+        name: "1Password Service Account Token",
+        regex: &ONEPASSWORD_TOKEN_RE,
     },
 ];
+
+/// Scan text against user-defined custom secret regexes from Policy Engine v2.
+/// Invalid regexes are skipped with a warning (and caught upfront by `sanctum config validate`).
+#[must_use]
+pub fn match_custom_secret_patterns(
+    text: &str,
+    custom_patterns: &[sanctum_types::config::CustomSecretPattern],
+) -> Vec<(String, String, sanctum_types::config::PolicyAction)> {
+    let mut hits = Vec::new();
+    for pat in custom_patterns {
+        match regex::Regex::new(&pat.regex) {
+            Ok(re) => {
+                if let Some(m) = re.find(text) {
+                    hits.push((pat.name.clone(), m.as_str().to_owned(), pat.action));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    pattern_id = pat.id.as_str(),
+                    error = %e,
+                    "invalid custom secret pattern regex"
+                );
+            }
+        }
+    }
+    hits
+}
 
 #[cfg(test)]
 mod tests {
@@ -753,7 +813,7 @@ mod tests {
 
     #[test]
     fn pattern_count_is_correct() {
-        assert_eq!(PATTERNS.len(), 37, "Expected 37 credential patterns");
+        assert_eq!(PATTERNS.len(), 43, "Expected 43 credential patterns");
     }
 
     // ---- Word-boundary tests: prevent substring false positives ----

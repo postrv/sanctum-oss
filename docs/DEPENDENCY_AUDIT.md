@@ -1,6 +1,8 @@
 # Dependency Audit
 
-Every direct dependency is justified, version-pinned, and audited. No transitive dependency is accepted without review.
+The tables record design notes for selected dependencies. Cargo.lock records the versions resolved for the workspace. The release workflow emits a transitive CycloneDX inventory for each binary.
+
+On 9 December 2026, `cargo deny --locked check` passed advisories, bans, licenses and sources. The previous lockfile included vulnerable versions of the runtime dependencies `quick-xml` and `url`. This revision resolves them to 0.41.0 and 2.5.9 respectively, removes `chrono` and `pin-utils`, and updates a yanked `pin-project-lite` version. Duplicate-version warnings remain in the dependency tree. Run the command again for each release candidate using the current advisory database.
 
 ## Shared types: sanctum-types
 
@@ -10,7 +12,7 @@ Every direct dependency is justified, version-pinned, and audited. No transitive
 | `serde_json` | 1.x | JSON serialisation for IPC messages | RustSec clean. Ubiquitous. |
 | `toml` | 0.8.x | TOML parsing for config files | RustSec clean. Official TOML parser for Rust. |
 | `thiserror` | 2.x | Derive macro for error types | RustSec clean. Zero runtime cost (proc macro only). |
-| `chrono` | 0.4.x | Timestamp handling for events and audit logs | RustSec clean. Well-established. |
+| `time` | 0.3.x | Timestamp handling for events and audit logs | RustSec clean. Well-established. |
 | `tokio` | 1.x | Async I/O utilities and Unix socket types for IPC framing | RustSec clean. Industry standard. |
 | `sha2` | 0.10.x | SHA-256 for content hashing (audit log, quarantine) | RustCrypto project. Multiple independent audits. |
 | `hex` | 0.4.x | Hex encoding for hash display | Trivial crate, no unsafe, no dependencies. |
@@ -28,7 +30,7 @@ Every direct dependency is justified, version-pinned, and audited. No transitive
 | `tracing` | 0.1.x | Structured logging | RustSec clean. Tokio project. |
 | `sha2` | 0.10.x | SHA-256 for content hashing | RustCrypto project. Multiple independent audits. |
 | `hex` | 0.4.x | Hex encoding for hash display | Trivial crate, no unsafe, no dependencies. |
-| `chrono` | 0.4.x | Timestamp handling for audit logs | RustSec clean. Well-established. |
+| `time` | 0.3.x | Timestamp handling for audit logs | RustSec clean. Well-established. |
 | `tokio` | 1.x | Async runtime | RustSec clean. Industry standard. |
 
 ## Daemon: sanctum-daemon
@@ -41,7 +43,7 @@ Every direct dependency is justified, version-pinned, and audited. No transitive
 | `toml` | 0.8.x | TOML config parsing | RustSec clean. Official TOML parser for Rust. |
 | `tracing` | 0.1.x | Structured logging | RustSec clean. Tokio project. |
 | `tracing-subscriber` | 0.3.x | Log formatting and filtering | RustSec clean. Tokio project companion. |
-| `chrono` | 0.4.x | Timestamp handling | RustSec clean. Well-established. |
+| `time` | 0.3.x | Timestamp handling | RustSec clean. Well-established. |
 | `nix` | 0.29.x | Unix process management (signals, PID files) | RustSec clean. Core Rust ecosystem crate. Contains unsafe but well-audited. |
 
 ## CLI: sanctum-cli
@@ -54,7 +56,7 @@ Every direct dependency is justified, version-pinned, and audited. No transitive
 | `serde_json` | 1.x | JSON serialisation | RustSec clean. Ubiquitous. |
 | `toml` | 0.8.x | TOML config parsing | RustSec clean. Official TOML parser for Rust. |
 | `tracing` | 0.1.x | Structured logging | RustSec clean. Tokio project. |
-| `chrono` | 0.4.x | Timestamp handling | RustSec clean. Well-established. |
+| `time` | 0.3.x | Timestamp handling | RustSec clean. Well-established. |
 | `sha2` | 0.10.x | SHA-256 for content hashing | RustCrypto project. Multiple independent audits. |
 | `hex` | 0.4.x | Hex encoding for hash display | Trivial crate, no unsafe, no dependencies. |
 | `nix` | 0.29.x | Unix process/signal handling | RustSec clean. Core Rust ecosystem crate. Contains unsafe but well-audited. |
@@ -78,8 +80,8 @@ Note: `notify-rust` is commented out due to upstream zbus/Rust edition incompati
 | `tracing` | 0.1.x | Structured logging | RustSec clean. Tokio project. |
 | `sha2` | 0.10.x | SHA-256 for content hashing | RustCrypto project. Multiple independent audits. |
 | `hex` | 0.4.x | Hex encoding for hash display | Trivial crate, no unsafe, no dependencies. |
-| `chrono` | 0.4.x | Timestamp handling | RustSec clean. Well-established. |
-| `reqwest` | 0.12.x | HTTP HEAD requests for package slopsquatting detection | Uses rustls-tls (no OpenSSL). Fail-open: network errors allow install with warning. Adds ~50 transitive deps via hyper/rustls. RustSec clean. |
+| `time` | 0.3.x | Timestamp handling | RustSec clean. Well-established. |
+| `reqwest` | 0.12.x | HTTP HEAD requests for package slopsquatting detection | Uses rustls-tls (no OpenSSL). Registry errors and timeouts follow the configured failure policy. Adds ~50 transitive deps via hyper/rustls. RustSec clean. |
 | `cel` | 0.13.x | CEL expression compiler/evaluator for `[[ai_firewall.mcp_cel_rules]]` MCP policy rules | MIT licensed. Contains 1 unsafe block (type cast). Non-Turing-complete language: guaranteed termination, no side effects. Transitive deps include `antlr4rust` (parser generator). |
 | `antlr4rust` | 0.5.x | Parser generator used by cel crate for CEL grammar parsing | BSD-3-Clause licensed. Contains unsafe code for parser state management (9 unsafe blocks). |
 | `nom` | 7.x | Parser combinator, transitive via cel | MIT licensed. Well-established, widely audited. Core Rust parsing ecosystem crate. |
@@ -95,7 +97,7 @@ Note: CEL expressions are evaluated in a sandboxed context with only three varia
 | `serde` | 1.x | Serialisation | RustSec clean. Ubiquitous. |
 | `serde_json` | 1.x | JSON serialisation | RustSec clean. Ubiquitous. |
 | `tracing` | 0.1.x | Structured logging | RustSec clean. Tokio project. |
-| `chrono` | 0.4.x | Timestamp handling | RustSec clean. Well-established. |
+| `time` | 0.3.x | Timestamp handling | RustSec clean. Well-established. |
 | `thiserror` | 2.x | Derive macro for error types | RustSec clean. Zero runtime cost (proc macro only). |
 
 ## HTTP gateway proxy: sanctum-proxy
@@ -139,7 +141,7 @@ Note: CEL expressions are evaluated in a sandboxed context with only three varia
 
 ## Banned crates (enforced by cargo-deny)
 
-- `openssl-sys` -- No C crypto dependencies. We use pure-Rust RustCrypto.
+- `openssl-sys` -- The HTTP client uses rustls. Its cryptographic providers can contain native code.
 - `libz-sys` -- No C compression dependencies.
 
 ## Audit process

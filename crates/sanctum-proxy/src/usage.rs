@@ -1,24 +1,42 @@
 //! Usage extraction and budget recording from upstream responses.
 //!
 //! After forwarding a request to the upstream LLM API, this module parses
-//! the response body to extract token usage data and records it in the
-//! budget tracker. Supports both standard JSON responses and SSE streaming
-//! responses.
+//! the response body to extract detailed token usage data (including prompt
+//! caching and thinking/reasoning tokens) and records it in the budget tracker.
+//! Supports both standard JSON responses and SSE streaming responses.
 
-use sanctum_budget::{parse_usage, BudgetTracker, UsageData};
+use sanctum_budget::{
+    parse_token_usage_with_format, BudgetTracker, Provider as BudgetProvider, TokenUsage, UsageData,
+};
 use tracing::warn;
 
 use crate::sse;
 
-/// Attempt to extract usage data from an upstream response body.
-///
-/// Returns `None` if the body cannot be parsed (e.g., non-JSON or
-/// missing usage fields). Failures are logged but not propagated,
-/// because failing to extract usage should not break the proxy.
+/// Attempt to extract detailed [`TokenUsage`] from an upstream JSON response body.
 #[must_use]
-pub fn extract_usage(body: &str) -> Option<UsageData> {
-    match parse_usage(body) {
-        Ok(data) => Some(data),
+pub fn extract_token_usage(
+    body: &str,
+    provider_override: Option<BudgetProvider>,
+) -> Option<TokenUsage> {
+    extract_token_usage_with_format(body, provider_override, None)
+}
+
+/// Attempt to extract detailed [`TokenUsage`] from an upstream JSON response body,
+/// honoring an optional explicit API dialect (`"openai"`, `"openai_responses"`,
+/// `"anthropic"`, `"google"`).
+#[must_use]
+pub fn extract_token_usage_with_format(
+    body: &str,
+    provider_override: Option<BudgetProvider>,
+    api_format: Option<&str>,
+) -> Option<TokenUsage> {
+    match parse_token_usage_with_format(body, api_format) {
+        Ok(mut data) => {
+            if let Some(p) = provider_override {
+                data = data.for_provider(p);
+            }
+            Some(data)
+        }
         Err(e) => {
             warn!(error = %e, "failed to extract usage from upstream response");
             None
@@ -26,46 +44,104 @@ pub fn extract_usage(body: &str) -> Option<UsageData> {
     }
 }
 
-/// Extract usage data from an SSE streaming response body.
-///
-/// Parses the SSE event stream, then tries provider-specific extraction
-/// (Anthropic, Google, `OpenAI`) to find token usage data.
-///
-/// Returns `None` if no usage data can be found (e.g., provider did not
-/// include usage in the stream, or the stream is malformed).
+/// Attempt to extract legacy [`UsageData`] from an upstream response body.
 #[must_use]
-pub fn extract_usage_from_sse(body: &str) -> Option<UsageData> {
+pub fn extract_usage(body: &str) -> Option<UsageData> {
+    extract_token_usage(body, None).map(UsageData::from)
+}
+
+/// Extract detailed [`TokenUsage`] from an SSE streaming response body.
+#[must_use]
+pub fn extract_token_usage_from_sse(
+    body: &str,
+    provider_override: Option<BudgetProvider>,
+) -> Option<TokenUsage> {
     let events = sse::parse_sse_events(body);
     if events.is_empty() {
         return None;
     }
-    sse::extract_usage_from_events(&events)
+    let data = sse::extract_token_usage_from_events(&events)?;
+    Some(if let Some(p) = provider_override {
+        data.for_provider(p)
+    } else {
+        data
+    })
+}
+
+/// Extract legacy [`UsageData`] from an SSE streaming response body.
+#[must_use]
+pub fn extract_usage_from_sse(body: &str) -> Option<UsageData> {
+    extract_token_usage_from_sse(body, None).map(UsageData::from)
+}
+
+/// Record detailed [`TokenUsage`] in the budget tracker if JSON extraction succeeds.
+pub fn record_token_usage_if_available(
+    tracker: &mut BudgetTracker,
+    body: &str,
+    provider_override: Option<BudgetProvider>,
+) -> Option<TokenUsage> {
+    record_token_usage_with_format_if_available(tracker, body, provider_override, None)
+}
+
+/// Record detailed [`TokenUsage`] in the budget tracker using an optional explicit dialect.
+pub fn record_token_usage_with_format_if_available(
+    tracker: &mut BudgetTracker,
+    body: &str,
+    provider_override: Option<BudgetProvider>,
+    api_format: Option<&str>,
+) -> Option<TokenUsage> {
+    let data = extract_token_usage_with_format(body, provider_override, api_format)?;
+    Some(record_detailed_usage(tracker, data))
+}
+
+/// Record detailed [`TokenUsage`] from an SSE stream in the budget tracker if extraction succeeds.
+pub fn record_sse_token_usage_if_available(
+    tracker: &mut BudgetTracker,
+    body: &str,
+    provider_override: Option<BudgetProvider>,
+) -> Option<TokenUsage> {
+    let data = extract_token_usage_from_sse(body, provider_override)?;
+    Some(record_detailed_usage(tracker, data))
+}
+
+pub(crate) fn record_sse_token_usage_with_format_if_available(
+    tracker: &mut BudgetTracker,
+    body: &str,
+    provider_override: Option<BudgetProvider>,
+    dialect: Option<&str>,
+) -> Option<TokenUsage> {
+    let events = sse::parse_sse_events(body);
+    let data = sse::extract_token_usage_with_dialect(&events, dialect)?;
+    let data = if let Some(p) = provider_override {
+        data.for_provider(p)
+    } else {
+        data
+    };
+    Some(record_detailed_usage(tracker, data))
 }
 
 /// Record usage data in the budget tracker if extraction succeeds.
-///
-/// Returns the extracted `UsageData` if successful, `None` otherwise.
 pub fn record_if_available(tracker: &mut BudgetTracker, body: &str) -> Option<UsageData> {
-    let data = extract_usage(body)?;
-    Some(record_usage(tracker, data))
+    record_token_usage_if_available(tracker, body, None).map(UsageData::from)
 }
 
 /// Record usage from an SSE streaming response in the budget tracker.
-///
-/// Returns the extracted `UsageData` if successful, `None` otherwise.
 pub fn record_sse_if_available(tracker: &mut BudgetTracker, body: &str) -> Option<UsageData> {
-    let data = extract_usage_from_sse(body)?;
-    Some(record_usage(tracker, data))
+    record_sse_token_usage_if_available(tracker, body, None).map(UsageData::from)
 }
 
-/// Log and record a `UsageData` in the budget tracker.
-fn record_usage(tracker: &mut BudgetTracker, data: UsageData) -> UsageData {
-    let status = tracker.record_usage(&data);
+/// Log and record a [`TokenUsage`] in the budget tracker.
+pub(crate) fn record_detailed_usage(tracker: &mut BudgetTracker, data: TokenUsage) -> TokenUsage {
+    let status = tracker.record_token_usage(&data);
     tracing::info!(
         provider = %data.provider,
         model = %data.model,
         input_tokens = data.input_tokens,
         output_tokens = data.output_tokens,
+        cache_creation_tokens = data.cache_creation_tokens,
+        cache_creation_1h_tokens = data.cache_creation_1h_tokens,
+        cache_read_tokens = data.cache_read_tokens,
+        thinking_tokens = data.thinking_tokens,
         session_spent = status.session_spent_cents,
         daily_spent = status.daily_spent_cents,
         "recorded usage"
@@ -90,6 +166,19 @@ mod tests {
     }
 
     #[test]
+    fn gateway_accounting_preserves_dialect_cache_and_thinking_charges() {
+        let anthropic = r#"{"model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":500}}"#;
+        let usage =
+            extract_token_usage_with_format(anthropic, Some(Provider::Custom), Some("anthropic"))
+                .unwrap();
+        assert_eq!((usage.input_tokens, usage.cache_read_tokens), (600, 500));
+        let google = r#"{"modelVersion":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"thoughtsTokenCount":25}}"#;
+        let usage = extract_token_usage_with_format(google, Some(Provider::Custom), Some("google"))
+            .unwrap();
+        assert_eq!((usage.output_tokens, usage.thinking_tokens), (35, 25));
+    }
+
+    #[test]
     fn extract_usage_from_openai_response() {
         let body = r#"{
             "id": "chatcmpl-abc123",
@@ -102,24 +191,16 @@ mod tests {
             },
             "choices": []
         }"#;
-        let data = extract_usage(body);
-        assert!(data.is_some());
-        let data = data.unwrap();
+        let data = extract_usage(body).unwrap();
         assert_eq!(data.provider, Provider::OpenAI);
         assert_eq!(data.input_tokens, 100);
         assert_eq!(data.output_tokens, 50);
     }
 
     #[test]
-    fn extract_usage_from_invalid_json_returns_none() {
-        let data = extract_usage("not json");
-        assert!(data.is_none());
-    }
-
-    #[test]
-    fn extract_usage_from_non_llm_response_returns_none() {
-        let data = extract_usage(r#"{"status": "ok"}"#);
-        assert!(data.is_none());
+    fn extract_usage_from_invalid_and_non_llm_json_returns_none() {
+        assert!(extract_usage("not json").is_none());
+        assert!(extract_usage(r#"{"status": "ok"}"#).is_none());
     }
 
     #[test]
@@ -141,75 +222,55 @@ mod tests {
         let result = record_if_available(&mut tracker, body);
         assert!(result.is_some());
         let after = tracker.status(Provider::OpenAI).session_spent_cents;
-        assert!(
-            after > before,
-            "spend should increase after recording usage"
-        );
+        assert!(after > before);
     }
 
     #[test]
-    fn record_if_available_with_bad_json_returns_none() {
+    fn record_with_provider_override_tracks_xai() {
         let mut tracker = BudgetTracker::new(&test_config());
-        let result = record_if_available(&mut tracker, "garbage");
-        assert!(result.is_none());
+        let body = r#"{
+            "model": "grok-4",
+            "usage": {
+                "prompt_tokens": 1000000,
+                "completion_tokens": 0
+            }
+        }"#;
+        let recorded = record_token_usage_if_available(&mut tracker, body, Some(Provider::XAi));
+        assert!(recorded.is_some());
+        assert_eq!(tracker.status(Provider::XAi).session_spent_cents, 300);
+        assert_eq!(tracker.status(Provider::OpenAI).session_spent_cents, 0);
     }
 
-    // ---- SSE usage extraction tests ----
-
     #[test]
-    fn extract_sse_openai_streaming() {
-        let body = concat!(
+    fn extract_sse_openai_anthropic_google() {
+        let openai = concat!(
             "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}],\"usage\":null}\n\n",
             "data: {\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":200,\"total_tokens\":700}}\n\n",
             "data: [DONE]\n\n"
         );
-        let data = extract_usage_from_sse(body);
-        assert!(data.is_some());
-        let data = data.unwrap();
+        let data = extract_usage_from_sse(openai).unwrap();
         assert_eq!(data.provider, Provider::OpenAI);
         assert_eq!(data.input_tokens, 500);
         assert_eq!(data.output_tokens, 200);
-    }
 
-    #[test]
-    fn extract_sse_anthropic_streaming() {
-        let body = concat!(
+        let anthropic = concat!(
             "event: message_start\n",
             "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6-20260320\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":0}}}\n\n",
-            "event: content_block_delta\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
             "event: message_delta\n",
-            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":500}}\n\n",
-            "event: message_stop\n",
-            "data: {\"type\":\"message_stop\"}\n\n"
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":500}}\n\n"
         );
-        let data = extract_usage_from_sse(body);
-        assert!(data.is_some());
-        let data = data.unwrap();
+        let data = extract_usage_from_sse(anthropic).unwrap();
         assert_eq!(data.provider, Provider::Anthropic);
         assert_eq!(data.input_tokens, 1000);
         assert_eq!(data.output_tokens, 500);
-    }
 
-    #[test]
-    fn extract_sse_google_streaming() {
-        let body = "data: {\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":800,\"candidatesTokenCount\":400}}\n\n";
-        let data = extract_usage_from_sse(body);
-        assert!(data.is_some());
-        let data = data.unwrap();
+        let google = "data: {\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":800,\"candidatesTokenCount\":400}}\n\n";
+        let data = extract_usage_from_sse(google).unwrap();
         assert_eq!(data.provider, Provider::Google);
         assert_eq!(data.input_tokens, 800);
         assert_eq!(data.output_tokens, 400);
-    }
 
-    #[test]
-    fn extract_sse_empty_body_returns_none() {
         assert!(extract_usage_from_sse("").is_none());
-    }
-
-    #[test]
-    fn extract_sse_non_sse_body_returns_none() {
-        // Plain JSON (not SSE) fed to SSE extractor should return None
         assert!(extract_usage_from_sse(r#"{"model":"gpt-4o"}"#).is_none());
     }
 
@@ -221,20 +282,7 @@ mod tests {
             "data: [DONE]\n\n"
         );
         let before = tracker.status(Provider::OpenAI).session_spent_cents;
-        let result = record_sse_if_available(&mut tracker, body);
-        assert!(result.is_some());
-        let after = tracker.status(Provider::OpenAI).session_spent_cents;
-        assert!(
-            after > before,
-            "spend should increase after recording SSE usage"
-        );
-    }
-
-    #[test]
-    fn record_sse_if_available_with_no_usage_returns_none() {
-        let mut tracker = BudgetTracker::new(&test_config());
-        let body = "data: {\"model\":\"gpt-4o\",\"choices\":[],\"usage\":null}\n\ndata: [DONE]\n\n";
-        let result = record_sse_if_available(&mut tracker, body);
-        assert!(result.is_none());
+        assert!(record_sse_if_available(&mut tracker, body).is_some());
+        assert!(tracker.status(Provider::OpenAI).session_spent_cents > before);
     }
 }

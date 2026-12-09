@@ -2,8 +2,8 @@
 rustflags = [
     # Stack protection
     "-C", "overflow-checks=on",
-    # Position-independent executable (ASLR)
-    "-C", "relocation-model=pie",
+    # Use target defaults for executable PIE and shared-library PIC.
+    # Procedural macros must remain loadable shared libraries on Linux.
     # Note: panic=abort and strip=symbols are set in [profile.release] only.
     # They cannot be in global rustflags because libtest requires unwinding.
 ]

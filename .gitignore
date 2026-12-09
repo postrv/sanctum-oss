@@ -23,6 +23,7 @@ Thumbs.db
 lcov.info
 
 # Local config overrides
+/.codex/config.toml
 .sanctum/
 !tests/fixtures/
 .mcp.json

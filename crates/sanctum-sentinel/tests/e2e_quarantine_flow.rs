@@ -33,7 +33,7 @@ fn create_and_quarantine(
         content_hash: content_hash(content.as_bytes()),
         creator_pid: None,
         reason: "test quarantine".to_string(),
-        quarantined_at: chrono::Utc::now(),
+        quarantined_at: time::OffsetDateTime::now_utc(),
     };
 
     let entry = quarantine

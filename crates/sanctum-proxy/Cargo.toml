@@ -11,11 +11,16 @@ description = "Transparent HTTP proxy for LLM API budget enforcement"
 workspace = true
 
 [dependencies]
-sanctum-types = { path = "../sanctum-types", version = "0.5.0" }
-sanctum-budget = { path = "../sanctum-budget", version = "0.5.0" }
-sanctum-firewall = { path = "../sanctum-firewall", version = "0.5.0" }
+sanctum-types = { path = "../sanctum-types", version = "0.6.0" }
+sanctum-budget = { path = "../sanctum-budget", version = "0.6.0" }
+sanctum-firewall = { path = "../sanctum-firewall", version = "0.6.0" }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+semver = "1"
+regex = { workspace = true }
 tracing = { workspace = true }
+time = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 reqwest = { workspace = true }
@@ -23,7 +28,7 @@ bytes = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
-chrono = { workspace = true }
+zeroize = { workspace = true }
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
 tokio-rustls = "0.26"
 rustls = "0.23"

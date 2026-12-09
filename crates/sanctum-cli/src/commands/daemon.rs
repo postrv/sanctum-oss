@@ -17,6 +17,7 @@ pub fn run(action: &DaemonAction) -> Result<(), CliError> {
             start_daemon()
         }
         DaemonAction::Status => crate::commands::status::run(),
+        DaemonAction::Reload => reload_daemon(),
         DaemonAction::InstallService => install_service(),
         DaemonAction::UninstallService => uninstall_service(),
     }
@@ -108,10 +109,47 @@ fn uninstall_service() -> Result<(), CliError> {
     ))
 }
 
+fn reload_daemon() -> Result<(), CliError> {
+    match ipc_client::send_command(&IpcCommand::ReloadConfig)? {
+        IpcResponse::Ok { message } => {
+            #[allow(clippy::print_stdout)]
+            {
+                println!("Daemon reloaded: {message}");
+            }
+            Ok(())
+        }
+        IpcResponse::Error { message } => Err(CliError::DaemonError(message)),
+        _ => Err(CliError::DaemonError(
+            "unexpected response from daemon".to_string(),
+        )),
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            return false;
+        };
+        matches!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw_pid), None),
+            Ok(()) | Err(nix::errno::Errno::EPERM)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 fn start_daemon() -> Result<(), CliError> {
     let paths = WellKnownPaths::default();
 
-    // Check if already running
+    // Check if already running via IPC
     if let Ok(IpcResponse::Status { .. }) = ipc_client::send_command(&IpcCommand::Status) {
         #[allow(clippy::print_stdout)]
         {
@@ -119,13 +157,25 @@ fn start_daemon() -> Result<(), CliError> {
         }
         return Ok(());
     }
+    // Check PID file before unlinking any socket so transient IPC errors never
+    // destroy a live daemon's socket.
+    if let Ok(Some(pid)) = read_pid_file(&paths) {
+        if is_pid_alive(pid) {
+            return Err(CliError::CommandFailed(format!(
+                "daemon appears to be running (PID {pid}) but did not answer IPC status"
+            )));
+        }
+    }
     if paths.socket_path.exists() {
-        // Stale socket — clean it up
+        // Verified stale socket — clean it up
         let _ = std::fs::remove_file(&paths.socket_path);
     }
 
     // Spawn the daemon as a background process
-    let daemon_result = std::process::Command::new("sanctum-daemon")
+    let daemon = super::daemon_binary().ok_or_else(|| {
+        CliError::CommandFailed("could not locate the installed sanctum-daemon binary".to_owned())
+    })?;
+    let daemon_result = std::process::Command::new(daemon)
         .arg("start")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -133,20 +183,31 @@ fn start_daemon() -> Result<(), CliError> {
         .spawn();
 
     match daemon_result {
-        Ok(_child) => {
-            // Wait a moment for the daemon to start, then verify
-            std::thread::sleep(std::time::Duration::from_secs(1));
-
-            if paths.socket_path.exists() || ipc_client::send_command(&IpcCommand::Status).is_ok() {
-                #[allow(clippy::print_stdout)]
-                {
-                    println!("Daemon started.");
+        Ok(mut child) => {
+            // Poll up to 2s for either immediate crash or live IPC readiness.
+            for _ in 0..20 {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(CliError::CommandFailed(format!(
+                        "sanctum-daemon exited immediately with status {status}. Check config with `sanctum config validate`."
+                    )));
                 }
-            } else {
-                #[allow(clippy::print_stdout)]
-                {
-                    println!("Daemon started (socket not yet available — may take a moment).");
+                if ipc_client::send_command(&IpcCommand::Status).is_ok() {
+                    #[allow(clippy::print_stdout)]
+                    {
+                        println!("Daemon started.");
+                    }
+                    return Ok(());
                 }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(CliError::CommandFailed(format!(
+                    "sanctum-daemon exited during startup with status {status}."
+                )));
+            }
+            #[allow(clippy::print_stdout)]
+            {
+                println!("Daemon started (socket not yet available — may take a moment).");
             }
             Ok(())
         }
@@ -232,6 +293,11 @@ fn read_pid_file(paths: &WellKnownPaths) -> Result<Option<u32>, CliError> {
 
 #[cfg(unix)]
 fn terminate_daemon_process(pid: u32) -> Result<(), CliError> {
+    if pid == 0 {
+        return Err(CliError::InvalidArgs(
+            "refusing to signal PID 0".to_string(),
+        ));
+    }
     let raw_pid = i32::try_from(pid)
         .map_err(|_| CliError::InvalidArgs(format!("PID {pid} exceeds i32::MAX")))?;
     nix::sys::signal::kill(

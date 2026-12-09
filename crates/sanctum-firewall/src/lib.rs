@@ -20,4 +20,6 @@ pub mod known_secrets;
 pub mod mcp;
 pub mod package_policy;
 pub mod patterns;
+pub mod policy_engine;
 pub mod redaction;
+pub mod supply_chain;

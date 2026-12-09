@@ -3,10 +3,10 @@
 use std::io::BufRead;
 use std::path::PathBuf;
 
-use chrono::Utc;
 use sanctum_types::errors::CliError;
 use sanctum_types::paths::WellKnownPaths;
 use sanctum_types::threat::{ThreatEvent, ThreatLevel};
+use time::OffsetDateTime;
 
 use super::colorize_level;
 
@@ -31,7 +31,7 @@ pub fn run(last: Option<&str>, level: Option<&str>, json: bool) -> Result<(), Cl
     let file = std::fs::File::open(&audit_path)?;
     let reader = std::io::BufReader::new(file);
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let mut found_any = false;
 
     for line in reader.lines() {
@@ -48,7 +48,7 @@ pub fn run(last: Option<&str>, level: Option<&str>, json: bool) -> Result<(), Cl
 
         // Filter by time range
         if let Some(duration) = cutoff {
-            let earliest = now - duration;
+            let earliest = now.saturating_sub(duration);
             if event.timestamp < earliest {
                 continue;
             }
@@ -99,10 +99,10 @@ fn audit_log_path() -> PathBuf {
     paths.data_dir.join("audit.log")
 }
 
-/// Parse a human-readable duration string into a `chrono::TimeDelta`.
+/// Parse a human-readable duration string into a `time::Duration`.
 ///
 /// Supported formats: `30m`, `1h`, `24h`, `7d`.
-fn parse_duration(s: &str) -> Result<chrono::TimeDelta, CliError> {
+fn parse_duration(s: &str) -> Result<time::Duration, CliError> {
     let s = s.trim();
     if s.len() < 2 {
         return Err(CliError::InvalidArgs(format!(
@@ -129,17 +129,20 @@ fn parse_duration(s: &str) -> Result<chrono::TimeDelta, CliError> {
         )));
     }
 
-    match suffix {
-        "m" => chrono::TimeDelta::try_minutes(value)
-            .ok_or_else(|| CliError::InvalidArgs(format!("duration too large: {s}"))),
-        "h" => chrono::TimeDelta::try_hours(value)
-            .ok_or_else(|| CliError::InvalidArgs(format!("duration too large: {s}"))),
-        "d" => chrono::TimeDelta::try_days(value)
-            .ok_or_else(|| CliError::InvalidArgs(format!("duration too large: {s}"))),
-        _ => Err(CliError::InvalidArgs(format!(
-            "unknown duration suffix '{suffix}' in '{s}' (expected m, h, or d)"
-        ))),
-    }
+    let seconds_per_unit = match suffix {
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => {
+            return Err(CliError::InvalidArgs(format!(
+                "unknown duration suffix '{suffix}' in '{s}' (expected m, h, or d)"
+            )))
+        }
+    };
+    value
+        .checked_mul(seconds_per_unit)
+        .map(time::Duration::seconds)
+        .ok_or_else(|| CliError::InvalidArgs(format!("duration too large: {s}")))
 }
 
 /// Parse a threat level string (case-insensitive).
@@ -162,7 +165,7 @@ fn print_event(event: &ThreatEvent) {
         ThreatLevel::Info => colorize_level("Info"),
     };
 
-    let timestamp = event.timestamp.format("%Y-%m-%d %H:%M:%S UTC");
+    let timestamp = sanctum_types::threat::timestamp_utc(event.timestamp);
 
     #[allow(clippy::print_stdout)]
     {
@@ -192,14 +195,13 @@ fn print_event(event: &ThreatEvent) {
 )]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use sanctum_types::threat::{Action, ThreatCategory};
     use std::io::Write;
     use std::path::PathBuf;
+    use time::OffsetDateTime;
 
     fn sample_event(level: ThreatLevel, minutes_ago: i64) -> ThreatEvent {
-        let ts = Utc::now()
-            - chrono::TimeDelta::try_minutes(minutes_ago).expect("valid minutes for test");
+        let ts = OffsetDateTime::now_utc() - time::Duration::minutes(minutes_ago);
         ThreatEvent {
             timestamp: ts,
             level,
@@ -217,25 +219,25 @@ mod tests {
     #[test]
     fn parse_duration_hours() {
         let d = parse_duration("24h").expect("should parse 24h");
-        assert_eq!(d.num_hours(), 24);
+        assert_eq!(d.whole_hours(), 24);
     }
 
     #[test]
     fn parse_duration_days() {
         let d = parse_duration("7d").expect("should parse 7d");
-        assert_eq!(d.num_days(), 7);
+        assert_eq!(d.whole_days(), 7);
     }
 
     #[test]
     fn parse_duration_minutes() {
         let d = parse_duration("30m").expect("should parse 30m");
-        assert_eq!(d.num_minutes(), 30);
+        assert_eq!(d.whole_minutes(), 30);
     }
 
     #[test]
     fn parse_duration_one_hour() {
         let d = parse_duration("1h").expect("should parse 1h");
-        assert_eq!(d.num_hours(), 1);
+        assert_eq!(d.whole_hours(), 1);
     }
 
     #[test]
@@ -254,8 +256,8 @@ mod tests {
         let recent = sample_event(ThreatLevel::Warning, 10);
         let old = sample_event(ThreatLevel::Warning, 120);
 
-        let cutoff = chrono::TimeDelta::try_hours(1).expect("valid hours for test");
-        let now = Utc::now();
+        let cutoff = time::Duration::hours(1);
+        let now = OffsetDateTime::now_utc();
         let earliest = now - cutoff;
 
         assert!(recent.timestamp >= earliest, "recent event should pass");

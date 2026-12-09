@@ -6,7 +6,10 @@
 
 use sanctum_types::errors::SentinelError;
 
-/// Known package manager process names (Python ecosystem).
+/// Known package manager process names (Python and JS ecosystems).
+///
+/// NOTE: `"node"` is intentionally excluded — arbitrary Node.js scripts are
+/// general-purpose runtimes, not package managers.
 const KNOWN_PACKAGE_MANAGERS: &[&str] = &[
     "pip",
     "pip3",
@@ -24,16 +27,141 @@ const KNOWN_PACKAGE_MANAGERS: &[&str] = &[
     "flit",
     // npm ecosystem managers
     "npm",
-    "node",
     "yarn",
     "pnpm",
     "bun",
 ];
 
-/// Check if a process name is a known package manager.
+/// Normalise a process or binary name for package-manager comparison:
+/// lowercases ASCII and strips a trailing `.exe` suffix (Windows).
+fn normalize_pm_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+/// Check if a process name is a known package manager (case-insensitive,
+/// stripping any trailing `.exe` suffix for Windows).
 #[must_use]
 pub fn is_known_package_manager(name: &str) -> bool {
-    KNOWN_PACKAGE_MANAGERS.contains(&name)
+    let normalized = normalize_pm_name(name);
+    KNOWN_PACKAGE_MANAGERS.contains(&normalized.as_str())
+}
+
+/// Directories that must never be trusted as legitimate package manager install
+/// paths (temp / world-writable / download locations).
+const UNTRUSTED_EXE_DIR_PATTERNS: &[&str] = &[
+    "/tmp/",
+    "/var/tmp/",
+    "/private/tmp/",
+    "/private/var/tmp/",
+    "/dev/shm/",
+    "/var/folders/",
+    "/windows/temp/",
+    "/appdata/local/temp/",
+    "/downloads/",
+];
+
+/// Verify that `p` is genuinely a known package manager by checking BOTH its
+/// process name AND a strict executable path match in a standard, non-temp
+/// bin directory. Fails closed when `exe` is `None`.
+fn is_verified_package_manager(p: &ProcessInfo) -> bool {
+    if !is_known_package_manager(&p.name) {
+        return false;
+    }
+
+    let Some(ref exe_path) = p.exe else {
+        tracing::warn!(
+            pid = p.pid,
+            name = %p.name,
+            "process name matches package manager but exe path is missing — refusing to trust"
+        );
+        return false;
+    };
+
+    let exe_raw = exe_path.to_string_lossy();
+    // Normalise separators so Windows paths are handled consistently even in cross-platform tests.
+    let normalized_path = exe_raw.replace('\\', "/");
+    let lower_path = normalized_path.to_ascii_lowercase();
+
+    // Require an absolute path (Unix `/...` or Windows `X:/...`)
+    let is_abs = normalized_path.starts_with('/')
+        || (normalized_path.len() >= 3
+            && normalized_path.as_bytes()[0].is_ascii_alphabetic()
+            && normalized_path.as_bytes()[1] == b':'
+            && normalized_path.as_bytes()[2] == b'/');
+    if !is_abs {
+        return false;
+    }
+
+    // Reject path traversal segments
+    if lower_path.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+
+    // Extract basename and compare strictly against process name (without .exe)
+    let Some(file_name) = normalized_path.rsplit('/').next().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let expected_name = normalize_pm_name(&p.name);
+    let actual_exe_name = normalize_pm_name(file_name);
+    if actual_exe_name != expected_name {
+        tracing::warn!(
+            pid = p.pid,
+            name = %p.name,
+            exe = %exe_raw,
+            "process name matches package manager but exe filename does not — refusing to trust"
+        );
+        return false;
+    }
+
+    // Reject temp / world-writable / downloads locations
+    if UNTRUSTED_EXE_DIR_PATTERNS
+        .iter()
+        .any(|pat| lower_path.contains(pat))
+    {
+        tracing::warn!(
+            pid = p.pid,
+            name = %p.name,
+            exe = %exe_raw,
+            "package manager exe resides in untrusted/temp directory — refusing to trust"
+        );
+        return false;
+    }
+
+    // Require a standard bin/scripts parent directory or known system/toolchain root
+    let segments: Vec<&str> = lower_path.split('/').filter(|s| !s.is_empty()).collect();
+    let parent_dir = segments
+        .len()
+        .checked_sub(2)
+        .and_then(|idx| segments.get(idx))
+        .copied();
+    let in_standard_bin_dir = matches!(
+        parent_dir,
+        Some("bin" | "sbin" | "scripts" | "libexec" | "shims")
+    );
+    let in_standard_root = lower_path.starts_with("/usr/")
+        || lower_path.starts_with("/bin/")
+        || lower_path.starts_with("/sbin/")
+        || lower_path.starts_with("/opt/")
+        || lower_path.starts_with("/nix/store/")
+        || lower_path.starts_with("/library/frameworks/python.framework/")
+        || lower_path.starts_with("c:/program files/")
+        || lower_path.starts_with("c:/program files (x86)/")
+        || lower_path.starts_with("c:/python")
+        || lower_path.contains("/appdata/local/programs/python")
+        || lower_path.contains("/appdata/roaming/npm/");
+
+    if !in_standard_bin_dir && !in_standard_root {
+        tracing::warn!(
+            pid = p.pid,
+            name = %p.name,
+            exe = %exe_raw,
+            "package manager exe is outside standard bin paths — refusing to trust"
+        );
+        return false;
+    }
+
+    true
 }
 
 /// Assessment of a process lineage for `.pth` file creation.
@@ -93,9 +221,20 @@ impl ProcessLineage {
             }
             visited.insert(current_pid);
 
-            let info = source
-                .get_process_info(current_pid)
-                .ok_or(SentinelError::ProcessNotFound { pid: current_pid })?;
+            let Some(info) = source.get_process_info(current_pid) else {
+                if chain.is_empty() {
+                    return Err(SentinelError::ProcessNotFound { pid: current_pid });
+                }
+                // An ancestor process exited or is inaccessible (e.g., EPERM on
+                // PID 1 `launchd` for non-root macOS users). Return the partial
+                // lineage chain collected so far rather than failing the trace.
+                tracing::debug!(
+                    pid = current_pid,
+                    collected = chain.len(),
+                    "stopping lineage traversal at inaccessible or exited ancestor"
+                );
+                break;
+            };
 
             let parent_pid = info.ppid;
             chain.push(info);
@@ -122,13 +261,14 @@ impl ProcessLineage {
         self.chain.iter().any(|p| p.name == name)
     }
 
-    /// Check if any process in the lineage chain is a known package manager.
+    /// Check if any process in the lineage chain is a verified known package
+    /// manager (name AND executable path validated).
     ///
     /// This is used by the npm lockfile change detector to determine if a
     /// lockfile modification was initiated by a legitimate package manager.
     #[must_use]
     pub fn has_known_package_manager(&self) -> bool {
-        self.chain.iter().any(|p| is_known_package_manager(&p.name))
+        self.chain.iter().any(is_verified_package_manager)
     }
 
     /// Get the root ancestor (furthest from the target process).
@@ -150,34 +290,12 @@ impl ProcessLineage {
 
     /// Assess whether this lineage is legitimate for `.pth` creation.
     ///
-    /// When a process has a name matching a known package manager, we also
-    /// verify the `exe` path (if available) contains the package manager
-    /// name. A mismatch indicates the process may be impersonating a
-    /// legitimate package manager.
+    /// Requires any package manager ancestor to pass strict executable path
+    /// verification (`is_verified_package_manager`). Missing or suspicious
+    /// `exe` paths fail closed rather than being trusted.
     #[must_use]
     pub fn assess_pth_creation(&self) -> LineageAssessment {
-        // Check if any ancestor is a known package manager, verifying
-        // the exe path when available to prevent name impersonation.
-        let has_legit_pm = self.chain.iter().any(|p| {
-            if !is_known_package_manager(&p.name) {
-                return false;
-            }
-            // If exe is available, verify it contains the package manager name
-            if let Some(ref exe_path) = p.exe {
-                let exe_str = exe_path.to_string_lossy();
-                if !exe_str.contains(&p.name) {
-                    tracing::warn!(
-                        pid = p.pid,
-                        name = %p.name,
-                        exe = %exe_str,
-                        "process name matches package manager but exe path does not — treating as unknown"
-                    );
-                    return false;
-                }
-            }
-            true
-        });
-        if has_legit_pm {
+        if self.chain.iter().any(is_verified_package_manager) {
             return LineageAssessment::LegitimatePackageManager;
         }
 
@@ -313,10 +431,15 @@ fn platform_get_process_info(pid: u32) -> Option<ProcessInfo> {
 fn platform_get_process_info(pid: u32) -> Option<ProcessInfo> {
     use std::path::PathBuf;
 
-    // First check if the process exists via kill(pid, 0)
+    // First check if the process exists via kill(pid, 0).
+    // Note: EPERM means the process DOES exist (owned by another user, e.g.
+    // root's PID 1 `launchd`); only ESRCH means the PID does not exist.
     let raw_pid = i32::try_from(pid).ok()?;
     let nix_pid = nix::unistd::Pid::from_raw(raw_pid);
-    if nix::sys::signal::kill(nix_pid, None).is_err() {
+    if matches!(
+        nix::sys::signal::kill(nix_pid, None),
+        Err(nix::errno::Errno::ESRCH)
+    ) {
         return None;
     }
 
@@ -382,12 +505,28 @@ fn platform_get_process_info(pid: u32) -> Option<ProcessInfo> {
 
 #[cfg(target_os = "windows")]
 fn platform_get_process_info(pid: u32) -> Option<ProcessInfo> {
-    static PROCESS_TABLE: std::sync::OnceLock<std::collections::HashMap<u32, ProcessInfo>> =
-        std::sync::OnceLock::new();
-    PROCESS_TABLE
-        .get_or_init(load_windows_process_table)
-        .get(&pid)
-        .cloned()
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Short TTL for the Windows process table snapshot so a single lineage
+    /// walk reuses one PowerShell invocation without caching stale PIDs forever.
+    const SNAPSHOT_TTL: Duration = Duration::from_secs(2);
+    static PROCESS_CACHE: Mutex<Option<(Instant, HashMap<u32, ProcessInfo>)>> = Mutex::new(None);
+
+    let mut guard = PROCESS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let needs_refresh = guard
+        .as_ref()
+        .is_none_or(|(fetched_at, _)| fetched_at.elapsed() >= SNAPSHOT_TTL);
+    if needs_refresh {
+        let fresh = load_windows_process_table();
+        *guard = Some((Instant::now(), fresh));
+    }
+    guard
+        .as_ref()
+        .and_then(|(_, table)| table.get(&pid).cloned())
 }
 
 #[cfg(target_os = "windows")]
@@ -400,28 +539,50 @@ fn load_windows_process_table() -> std::collections::HashMap<u32, ProcessInfo> {
 
 #[cfg(target_os = "windows")]
 fn run_powershell_json(script: &str, timeout: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+
+    /// Cap stdout reads at 16 MiB to guard against runaway output.
+    const MAX_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
+
     let mut child = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+
+    // Drain stdout concurrently on a helper thread so the child cannot deadlock
+    // on a full OS pipe buffer while we wait with a timeout.
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_STDOUT_BYTES).read_to_end(&mut buf);
+        buf
+    });
+
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let output = child.wait_with_output().ok()?;
+                let bytes = reader.join().ok()?;
                 if status.success() {
-                    return String::from_utf8(output.stdout).ok();
+                    return String::from_utf8(bytes).ok();
                 }
                 return None;
             }
             Ok(None) => {}
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = reader.join();
             return None;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -626,8 +787,11 @@ mod tests {
         for name in &[
             "pip",
             "pip3",
+            "pip.exe",
+            "PIP3.EXE",
             "poetry",
             "uv",
+            "uv.exe",
             "conda",
             "pdm",
             "pipx",
@@ -638,9 +802,9 @@ mod tests {
             "micromamba",
             "hatch",
             "flit",
-            // npm ecosystem
+            // npm ecosystem (node intentionally excluded)
             "npm",
-            "node",
+            "npm.exe",
             "yarn",
             "pnpm",
             "bun",
@@ -650,19 +814,27 @@ mod tests {
                 "{name} should be recognised as a package manager"
             );
         }
+        assert!(
+            !is_known_package_manager("node"),
+            "node must NOT be recognised as a package manager"
+        );
+        assert!(
+            !is_known_package_manager("node.exe"),
+            "node.exe must NOT be recognised as a package manager"
+        );
     }
 
     #[test]
     fn has_known_package_manager_finds_npm() {
         let mock = MockProcFs::new()
-            .process(1, "init", None)
-            .process(50, "npm", Some(1))
-            .process(100, "node", Some(50));
+            .process_with_exe(1, "init", None, "/sbin/init")
+            .process_with_exe(50, "npm", Some(1), "/usr/local/bin/npm")
+            .process_with_exe(100, "node", Some(50), "/usr/local/bin/node");
 
         let lineage = ProcessLineage::trace(100, &mock).expect("lineage should succeed");
         assert!(
             lineage.has_known_package_manager(),
-            "npm in lineage should be detected"
+            "verified npm in lineage should be detected"
         );
     }
 
@@ -789,16 +961,85 @@ mod tests {
     }
 
     #[test]
-    fn lineage_no_exe_still_trusted() {
-        // A process named "pip" with no exe path (None) should still be
-        // treated as LegitimatePackageManager (backwards compatibility).
+    fn lineage_no_exe_not_trusted() {
+        // A process named "pip" with no exe path (None) must fail closed and
+        // NOT be trusted as LegitimatePackageManager.
         let mock =
             MockProcFs::new()
                 .process(100, "pip", None)
                 .process(101, "python3.12", Some(100));
 
         let lineage = ProcessLineage::trace(101, &mock).expect("lineage should succeed");
-        let assessment = lineage.assess_pth_creation();
-        assert_eq!(assessment, LineageAssessment::LegitimatePackageManager);
+        assert_eq!(
+            lineage.assess_pth_creation(),
+            LineageAssessment::SuspiciousPythonStartup
+        );
+        assert!(
+            !lineage.has_known_package_manager(),
+            "has_known_package_manager must also reject missing exe"
+        );
+    }
+
+    #[test]
+    fn lineage_rejects_temp_dir_and_substring_impersonation() {
+        // 1. /tmp/pip — temp directory must be rejected
+        let mock_tmp = MockProcFs::new()
+            .process_with_exe(100, "pip", None, "/tmp/pip")
+            .process(101, "installer", Some(100));
+        let lineage_tmp = ProcessLineage::trace(101, &mock_tmp).expect("trace");
+        assert_eq!(
+            lineage_tmp.assess_pth_creation(),
+            LineageAssessment::UnknownCreator
+        );
+        assert!(!lineage_tmp.has_known_package_manager());
+
+        // 2. /tmp/bin/pip — bin inside /tmp must still be rejected
+        let mock_tmp_bin = MockProcFs::new()
+            .process_with_exe(100, "pip", None, "/tmp/bin/pip")
+            .process(101, "installer", Some(100));
+        let lineage_tmp_bin = ProcessLineage::trace(101, &mock_tmp_bin).expect("trace");
+        assert_eq!(
+            lineage_tmp_bin.assess_pth_creation(),
+            LineageAssessment::UnknownCreator
+        );
+
+        // 3. /usr/bin/pip-evil — substring match must be rejected
+        let mock_substr = MockProcFs::new()
+            .process_with_exe(100, "pip", None, "/usr/bin/pip-evil")
+            .process(101, "installer", Some(100));
+        let lineage_substr = ProcessLineage::trace(101, &mock_substr).expect("trace");
+        assert_eq!(
+            lineage_substr.assess_pth_creation(),
+            LineageAssessment::UnknownCreator
+        );
+
+        // 4. Windows standard path C:\Python312\Scripts\pip.exe — accepted
+        let mock_win = MockProcFs::new()
+            .process_with_exe(100, "pip.exe", None, r"C:\Python312\Scripts\pip.exe")
+            .process(101, "python.exe", Some(100));
+        let lineage_win = ProcessLineage::trace(101, &mock_win).expect("trace");
+        assert_eq!(
+            lineage_win.assess_pth_creation(),
+            LineageAssessment::LegitimatePackageManager
+        );
+        assert!(lineage_win.has_known_package_manager());
+    }
+
+    #[test]
+    fn lineage_breaks_cleanly_when_ancestor_inaccessible() {
+        // Simulate macOS non-root where PID 1 (launchd) is not accessible (returns None),
+        // while child PID 100 and parent PID 50 are readable.
+        let mock = MockProcFs::new()
+            // PID 1 intentionally omitted from mock
+            .process_with_exe(50, "pip", Some(1), "/usr/bin/pip")
+            .process_with_exe(100, "python3", Some(50), "/usr/bin/python3");
+
+        let lineage = ProcessLineage::trace(100, &mock)
+            .expect("should return collected chain instead of ProcessNotFound");
+        assert_eq!(lineage.depth(), 2);
+        assert_eq!(
+            lineage.assess_pth_creation(),
+            LineageAssessment::LegitimatePackageManager
+        );
     }
 }

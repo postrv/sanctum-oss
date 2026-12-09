@@ -5,8 +5,8 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// Severity level for a detected threat.
 ///
@@ -72,7 +72,8 @@ impl std::fmt::Display for Action {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreatEvent {
     /// When the threat was detected.
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub timestamp: OffsetDateTime,
     /// Severity classification.
     pub level: ThreatLevel,
     /// Category of the threat.
@@ -89,17 +90,41 @@ pub struct ThreatEvent {
     pub action_taken: Action,
 }
 
+/// Format a UTC timestamp with the fractional precision used by existing audit IDs.
+#[must_use]
+pub fn timestamp_utc(timestamp: OffsetDateTime) -> String {
+    let utc = timestamp.to_offset(time::UtcOffset::UTC);
+    let (hour, minute, second, nanos) = utc.to_hms_nano();
+    let fraction = if nanos == 0 {
+        String::new()
+    } else if nanos.is_multiple_of(1_000_000) {
+        format!(".{:03}", nanos / 1_000_000)
+    } else if nanos.is_multiple_of(1_000) {
+        format!(".{:06}", nanos / 1_000)
+    } else {
+        format!(".{nanos:09}")
+    };
+    format!(
+        "{}T{hour:02}:{minute:02}:{second:02}{fraction}+00:00",
+        utc.date()
+    )
+}
+
 impl ThreatEvent {
     /// Compute a short content-addressed ID for this event.
     ///
-    /// Format: first 32 hex chars (128-bit) of SHA-256(timestamp || category || `source_path`).
+    /// Format: first 32 hex chars (128-bit) of SHA-256(timestamp || category || `source_path` || description).
     #[must_use]
     pub fn threat_id(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        hasher.update(self.timestamp.to_rfc3339().as_bytes());
+        hasher.update(timestamp_utc(self.timestamp).as_bytes());
+        hasher.update(b"|");
         hasher.update(format!("{:?}", self.category).as_bytes());
+        hasher.update(b"|");
         hasher.update(self.source_path.to_string_lossy().as_bytes());
+        hasher.update(b"|");
+        hasher.update(self.description.as_bytes());
         let hash = hasher.finalize();
         hex::encode(&hash[..16])
     }
@@ -111,7 +136,8 @@ pub struct ThreatResolution {
     /// The threat ID that was resolved.
     pub threat_id: String,
     /// When the resolution was applied.
-    pub resolved_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub resolved_at: OffsetDateTime,
     /// What action was taken.
     pub resolution: ResolutionAction,
     /// Human-readable note.
@@ -139,7 +165,6 @@ pub enum ResolutionAction {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn threat_level_has_correct_ordering() {
@@ -151,7 +176,7 @@ mod tests {
     #[test]
     fn threat_event_serialises_to_json_for_audit_log() {
         let event = ThreatEvent {
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
             level: ThreatLevel::Critical,
             category: ThreatCategory::PthInjection,
             description: "Executable .pth with base64".into(),
@@ -167,7 +192,7 @@ mod tests {
 
     #[test]
     fn threat_id_is_deterministic() {
-        let ts = Utc.with_ymd_and_hms(2025, 6, 15, 12, 0, 0).unwrap();
+        let ts = time::macros::datetime!(2025-06-15 12:00 UTC);
         let event = ThreatEvent {
             timestamp: ts,
             level: ThreatLevel::Critical,
@@ -185,8 +210,42 @@ mod tests {
     }
 
     #[test]
+    fn historical_audit_ids_survive_rfc3339_round_trips() {
+        for (timestamp, expected) in [
+            ("2025-06-15T12:00:00Z", "4292874d1e9bc5970e2d82fa8cb7cb4b"),
+            (
+                "2025-06-15T12:00:00.120Z",
+                "eed30f3a3e830ede03391794ba528a2c",
+            ),
+            (
+                "2025-06-15T13:00:00.123400+01:00",
+                "fe48b8f617486a8659b2f9147f7ad751",
+            ),
+            (
+                "2025-06-15T12:00:00.123456700Z",
+                "4f4791358f3de3a28dc50711fe5418be",
+            ),
+        ] {
+            let event: ThreatEvent = serde_json::from_value(serde_json::json!({
+                "timestamp": timestamp, "level": "Critical", "category": "PthInjection",
+                "description": "test", "source_path": "/tmp/evil.pth",
+                "action_taken": "Quarantined"
+            }))
+            .expect("historical audit event");
+            assert_eq!(event.threat_id(), expected);
+            let bytes = serde_json::to_vec(&event).expect("serialize");
+            assert_eq!(
+                serde_json::from_slice::<ThreatEvent>(&bytes)
+                    .expect("reread")
+                    .threat_id(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn threat_id_differs_for_different_events() {
-        let ts = Utc.with_ymd_and_hms(2025, 6, 15, 12, 0, 0).unwrap();
+        let ts = time::macros::datetime!(2025-06-15 12:00 UTC);
         let event_a = ThreatEvent {
             timestamp: ts,
             level: ThreatLevel::Critical,
@@ -214,7 +273,7 @@ mod tests {
     fn threat_resolution_serialises_roundtrip() {
         let resolution = ThreatResolution {
             threat_id: "abcdef012345".to_string(),
-            resolved_at: Utc::now(),
+            resolved_at: OffsetDateTime::now_utc(),
             resolution: ResolutionAction::Restored,
             note: "File verified safe by developer".to_string(),
         };

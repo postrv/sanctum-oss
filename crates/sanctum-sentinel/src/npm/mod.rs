@@ -11,8 +11,8 @@ use crate::pth::lineage::{ProcSource, ProcessLineage, SystemProcSource};
 /// Check whether a lockfile change is expected given the current context.
 ///
 /// Inspects the process lineage of the given PID (if provided) to determine
-/// whether the lockfile change was initiated by a known package manager
-/// (`npm`, `yarn`, `pnpm`, `bun`, `node`, or any Python package manager).
+/// whether the lockfile change was initiated by a verified known package manager
+/// (`npm`, `yarn`, `pnpm`, `bun`, or any Python package manager).
 ///
 /// Returns `true` if a known package manager is found in the process ancestry.
 /// Returns `false` (conservative) if:
@@ -55,63 +55,63 @@ mod tests {
     #[test]
     fn lockfile_change_expected_when_npm_in_lineage() {
         let mock = MockProcFs::new()
-            .process(1, "init", None)
-            .process(50, "npm", Some(1))
-            .process(100, "node", Some(50));
+            .process_with_exe(1, "init", None, "/sbin/init")
+            .process_with_exe(50, "npm", Some(1), "/usr/local/bin/npm")
+            .process_with_exe(100, "node", Some(50), "/usr/local/bin/node");
 
         assert!(
             is_lockfile_change_expected_with_source(Some(100), &mock),
-            "lockfile change with npm in lineage should be expected"
+            "lockfile change with verified npm in lineage should be expected"
         );
     }
 
     #[test]
     fn lockfile_change_expected_when_yarn_in_lineage() {
         let mock = MockProcFs::new()
-            .process(1, "init", None)
-            .process(50, "yarn", Some(1))
-            .process(100, "node", Some(50));
+            .process_with_exe(1, "init", None, "/sbin/init")
+            .process_with_exe(50, "yarn", Some(1), "/usr/local/bin/yarn")
+            .process_with_exe(100, "node", Some(50), "/usr/local/bin/node");
 
         assert!(
             is_lockfile_change_expected_with_source(Some(100), &mock),
-            "lockfile change with yarn in lineage should be expected"
+            "lockfile change with verified yarn in lineage should be expected"
         );
     }
 
     #[test]
     fn lockfile_change_expected_when_pnpm_in_lineage() {
         let mock = MockProcFs::new()
-            .process(1, "init", None)
-            .process(50, "pnpm", Some(1))
-            .process(100, "node", Some(50));
+            .process_with_exe(1, "init", None, "/sbin/init")
+            .process_with_exe(50, "pnpm", Some(1), "/usr/local/bin/pnpm")
+            .process_with_exe(100, "node", Some(50), "/usr/local/bin/node");
 
         assert!(
             is_lockfile_change_expected_with_source(Some(100), &mock),
-            "lockfile change with pnpm in lineage should be expected"
+            "lockfile change with verified pnpm in lineage should be expected"
         );
     }
 
     #[test]
     fn lockfile_change_expected_when_bun_in_lineage() {
         let mock = MockProcFs::new()
-            .process(1, "init", None)
-            .process(50, "bun", Some(1));
+            .process_with_exe(1, "init", None, "/sbin/init")
+            .process_with_exe(50, "bun", Some(1), "/usr/local/bin/bun");
 
         assert!(
             is_lockfile_change_expected_with_source(Some(50), &mock),
-            "lockfile change with bun in lineage should be expected"
+            "lockfile change with verified bun in lineage should be expected"
         );
     }
 
     #[test]
-    fn lockfile_change_expected_when_node_in_lineage() {
+    fn lockfile_change_unexpected_when_only_node_in_lineage() {
         let mock = MockProcFs::new()
-            .process(1, "init", None)
-            .process(50, "node", Some(1));
+            .process_with_exe(1, "init", None, "/sbin/init")
+            .process_with_exe(50, "node", Some(1), "/usr/local/bin/node");
 
         assert!(
-            is_lockfile_change_expected_with_source(Some(50), &mock),
-            "lockfile change with node in lineage should be expected"
+            !is_lockfile_change_expected_with_source(Some(50), &mock),
+            "arbitrary node process must NOT be trusted as a package manager"
         );
     }
 
@@ -148,8 +148,9 @@ mod tests {
 
     #[test]
     fn each_npm_manager_recognised() {
-        for manager_name in &["npm", "node", "yarn", "pnpm", "bun"] {
-            let mock = MockProcFs::new().process(42, manager_name, None);
+        for manager_name in &["npm", "yarn", "pnpm", "bun"] {
+            let exe = format!("/usr/local/bin/{manager_name}");
+            let mock = MockProcFs::new().process_with_exe(42, manager_name, None, &exe);
 
             assert!(
                 is_lockfile_change_expected_with_source(Some(42), &mock),
@@ -161,13 +162,13 @@ mod tests {
     #[test]
     fn pip_also_recognised_as_package_manager() {
         let mock = MockProcFs::new()
-            .process(1, "init", None)
-            .process(50, "pip", Some(1))
-            .process(100, "python3", Some(50));
+            .process_with_exe(1, "init", None, "/sbin/init")
+            .process_with_exe(50, "pip", Some(1), "/usr/bin/pip")
+            .process_with_exe(100, "python3", Some(50), "/usr/bin/python3");
 
         assert!(
             is_lockfile_change_expected_with_source(Some(100), &mock),
-            "pip should still be recognised"
+            "verified pip should still be recognised"
         );
     }
 }

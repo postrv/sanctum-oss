@@ -204,6 +204,7 @@ fn try_base64_decode_and_rescan_recursive(
 
     let decoded_bytes = base64::engine::general_purpose::STANDARD
         .decode(token)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(token))
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(token))
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token))
         .ok()?;
@@ -346,6 +347,7 @@ fn collect_entropy_detections(
             || trimmed.starts_with("[REDACTED:")
             || trimmed.starts_with("[POSSIBLE_SECRET_REDACTED:")
             || is_allowlisted(entropy_allowlist, trimmed)
+            || is_known_non_secret_format(trimmed)
         {
             continue;
         }

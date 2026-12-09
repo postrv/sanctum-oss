@@ -38,10 +38,12 @@ pub enum CelDecision {
     NoMatch,
     /// A CEL rule matched and its action is Allow.
     Allow,
-    /// A CEL rule matched and its action is Deny.
-    Deny,
     /// A CEL rule matched and its action is Warn.
     Warn,
+    /// A CEL rule matched and its action is Ask (interactive confirmation).
+    Ask,
+    /// A CEL rule matched and its action is Deny.
+    Deny,
 }
 
 /// Context for CEL expression evaluation.
@@ -64,6 +66,8 @@ pub struct CelContext {
 pub struct CelEvaluator {
     /// Compiled rules: (compiled program, action, original expression for logging).
     rules: Vec<(cel::Program, CelRuleAction, String)>,
+    /// Rules that failed to compile (tracked so fail-closed evaluation can block instead of silently skipping).
+    compile_errors: Vec<(String, CelRuleAction, String)>,
 }
 
 impl std::fmt::Debug for CelEvaluator {
@@ -77,6 +81,7 @@ impl std::fmt::Debug for CelEvaluator {
                     .map(|(_, a, e)| (a, e))
                     .collect::<Vec<_>>(),
             )
+            .field("compile_errors", &self.compile_errors.len())
             .finish()
     }
 }
@@ -84,11 +89,12 @@ impl std::fmt::Debug for CelEvaluator {
 impl CelEvaluator {
     /// Create a new `CelEvaluator` by compiling each CEL expression.
     ///
-    /// Rules that fail to compile are logged and skipped. This means
-    /// a typo in one rule does not prevent other rules from taking effect.
+    /// Compile failures are recorded in `compile_errors` so fail-closed callers
+    /// can block (or warn) when a protective rule fails to compile.
     #[must_use]
     pub fn new(rules: &[McpCelRule]) -> Self {
         let mut compiled = Vec::with_capacity(rules.len());
+        let mut compile_errors = Vec::new();
         for rule in rules {
             match cel::Program::compile(&rule.expression) {
                 Ok(program) => {
@@ -98,20 +104,53 @@ impl CelEvaluator {
                     tracing::warn!(
                         expression = rule.expression.as_str(),
                         error = %err,
-                        "skipping CEL rule that failed to compile"
+                        "CEL rule failed to compile"
                     );
+                    compile_errors.push((rule.expression.clone(), rule.action, err.to_string()));
                 }
             }
         }
-        Self { rules: compiled }
+        Self {
+            rules: compiled,
+            compile_errors,
+        }
+    }
+
+    /// Return compile errors for `sanctum config validate` diagnostics.
+    #[must_use]
+    pub fn compile_errors(&self) -> &[(String, CelRuleAction, String)] {
+        &self.compile_errors
     }
 
     /// Evaluate all compiled CEL rules against the given context.
     ///
-    /// Uses first-match-wins semantics: stops at the first rule whose
-    /// expression evaluates to `true` and returns the corresponding
-    /// `CelDecision`. If no rule matches, returns `CelDecision::NoMatch`.
+    /// Uses first-match-wins semantics. For backward compatibility, broken rules
+    /// are skipped in `evaluate()`; use [`Self::evaluate_with_fail_mode`] to
+    /// enforce fail-closed behavior (`PolicyAction::Block`) on compile/eval errors!
+    #[must_use]
     pub fn evaluate(&self, ctx: &CelContext) -> CelDecision {
+        self.evaluate_with_fail_mode(ctx, false)
+    }
+
+    /// Evaluate all compiled CEL rules with explicit fail-closed toggle.
+    ///
+    /// When `fail_closed_on_error` is `true`, any compile error on a non-Allow
+    /// rule, runtime evaluation error on a non-Allow rule, or non-bool return
+    /// immediately returns [`CelDecision::Deny`].
+    pub fn evaluate_with_fail_mode(
+        &self,
+        ctx: &CelContext,
+        fail_closed_on_error: bool,
+    ) -> CelDecision {
+        if fail_closed_on_error
+            && self
+                .compile_errors
+                .iter()
+                .any(|(_, action, _)| *action != CelRuleAction::Allow)
+        {
+            return CelDecision::Deny;
+        }
+
         let mut cel_ctx = cel::Context::default();
 
         // Add tool_name as a string variable.
@@ -134,8 +173,9 @@ impl CelEvaluator {
                 Ok(cel::Value::Bool(true)) => {
                     return match action {
                         CelRuleAction::Allow => CelDecision::Allow,
-                        CelRuleAction::Deny => CelDecision::Deny,
                         CelRuleAction::Warn => CelDecision::Warn,
+                        CelRuleAction::Ask => CelDecision::Ask,
+                        CelRuleAction::Deny => CelDecision::Deny,
                     };
                 }
                 Ok(cel::Value::Bool(false)) => {
@@ -144,25 +184,37 @@ impl CelEvaluator {
                 Ok(_non_bool) => {
                     tracing::warn!(
                         expression = expr.as_str(),
-                        "CEL expression returned non-boolean result, skipping rule"
+                        "CEL expression returned non-boolean result"
                     );
+                    if fail_closed_on_error && *action != CelRuleAction::Allow {
+                        return CelDecision::Deny;
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(
                         expression = expr.as_str(),
                         error = %err,
-                        "CEL expression evaluation failed, skipping rule"
+                        "CEL expression evaluation failed"
                     );
+                    if fail_closed_on_error && *action != CelRuleAction::Allow {
+                        return CelDecision::Deny;
+                    }
                 }
             }
         }
         CelDecision::NoMatch
     }
 
-    /// Returns `true` if no rules compiled successfully.
+    /// Returns `true` if no rules compiled successfully and no compile errors occurred.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// Returns `true` if any rule failed to compile.
+    #[must_use]
+    pub const fn has_compile_errors(&self) -> bool {
+        !self.compile_errors.is_empty()
     }
 }
 
@@ -174,8 +226,10 @@ mod tests {
     /// Helper to build a single `McpCelRule`.
     fn rule(expression: &str, action: CelRuleAction) -> McpCelRule {
         McpCelRule {
+            id: None,
             expression: expression.to_string(),
             action,
+            message: None,
         }
     }
 

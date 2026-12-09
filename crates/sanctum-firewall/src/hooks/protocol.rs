@@ -57,6 +57,10 @@ pub struct HookInput {
     /// Injected by the CLI before calling hook functions — not deserialized from JSON.
     #[serde(skip)]
     pub config: Option<sanctum_types::config::AiFirewallConfig>,
+    /// Optional full Sanctum configuration (Policy Engine v2: unified rules, exceptions,
+    /// fail modes, custom secret patterns, custom paths, MCP server policies, packages).
+    #[serde(skip)]
+    pub full_config: Option<sanctum_types::config::SanctumConfig>,
     /// SHA-256 hashes of known-safe high-entropy strings that should be
     /// excluded from entropy-based credential detection.
     /// Loaded from `$DATA_DIR/entropy_allowlist.txt` at runtime.
@@ -65,6 +69,9 @@ pub struct HookInput {
     /// Runtime-only policy for distinguishing known-real and dummy secrets.
     #[serde(skip, default)]
     pub secret_policy: SecretPolicyContext,
+    /// Agent harness name (e.g. `"claude"`, `"cursor"`, `"grok"`, `"codex"`, `"gemini"`).
+    #[serde(skip, default)]
+    pub harness: Option<String>,
 }
 
 /// Output from a hook handler, containing the policy decision and optional message.
@@ -76,14 +83,16 @@ pub struct HookOutput {
     pub message: Option<String>,
 }
 
-/// A hook policy decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A hook policy decision, ordered from least strict to most strict (`Allow < Warn < Ask < Block`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HookDecision {
     /// Allow the tool invocation to proceed.
     Allow,
     /// Allow but warn the user about potential risks.
     Warn,
+    /// Pause and ask the developer for explicit interactive confirmation.
+    Ask,
     /// Block the tool invocation entirely.
     Block,
 }
@@ -107,12 +116,38 @@ impl HookOutput {
         }
     }
 
+    /// Create an Ask decision prompting the developer interactively.
+    #[must_use]
+    pub fn ask(message: impl Into<String>) -> Self {
+        Self {
+            decision: HookDecision::Ask,
+            message: Some(message.into()),
+        }
+    }
+
     /// Create a Block decision with an explanatory message.
     #[must_use]
     pub fn block(message: impl Into<String>) -> Self {
         Self {
             decision: HookDecision::Block,
             message: Some(message.into()),
+        }
+    }
+
+    /// Convert a [`sanctum_types::config::PolicyAction`] into a [`HookOutput`].
+    #[must_use]
+    pub fn from_policy_action(
+        action: sanctum_types::config::PolicyAction,
+        message: impl Into<String>,
+    ) -> Self {
+        use sanctum_types::config::PolicyAction;
+        match action {
+            PolicyAction::Allow | PolicyAction::Log => Self::allow(),
+            PolicyAction::Warn => Self::warn(message),
+            PolicyAction::Ask => Self::ask(message),
+            PolicyAction::Redact | PolicyAction::Block | PolicyAction::Quarantine => {
+                Self::block(message)
+            }
         }
     }
 }

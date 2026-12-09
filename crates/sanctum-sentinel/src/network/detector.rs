@@ -3,9 +3,80 @@
 //! Checks individual connections against the configured rules to
 //! detect blocklisted destinations and unusual port usage.
 
+use std::net::IpAddr;
+
 use sanctum_types::config::NetworkConfig;
 
 use super::{AnomalyKind, ConnectionInfo, NetworkEvent};
+
+/// Normalise an IP address to its canonical representation, unwrapping
+/// IPv4-mapped IPv6 addresses (e.g. `::ffff:10.0.0.99` → `10.0.0.99`).
+const fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Match `target` against a single IP address or CIDR prefix (e.g. `10.0.0.0/8`,
+/// `2001:db8::/32`), handling IPv4-mapped IPv6 and non-canonical IPv6 forms.
+fn ip_matches_entry(target: IpAddr, entry: &str) -> bool {
+    let target = canonicalize_ip(target);
+    let entry = entry.trim();
+
+    if let Some((net_str, prefix_str)) = entry.split_once('/') {
+        let Ok(raw_net) = net_str.trim().parse::<IpAddr>() else {
+            return false;
+        };
+        let Ok(mut prefix_len) = prefix_str.trim().parse::<u32>() else {
+            return false;
+        };
+
+        let net = match raw_net {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), |v4| {
+                if prefix_len >= 96 {
+                    prefix_len -= 96;
+                    IpAddr::V4(v4)
+                } else {
+                    IpAddr::V6(v6)
+                }
+            }),
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+        };
+
+        return match (target, net) {
+            (IpAddr::V4(t), IpAddr::V4(n)) => {
+                if prefix_len > 32 {
+                    return false;
+                }
+                if prefix_len == 0 {
+                    return true;
+                }
+                let mask = u32::MAX << (32 - prefix_len);
+                (u32::from(t) & mask) == (u32::from(n) & mask)
+            }
+            (IpAddr::V6(t), IpAddr::V6(n)) => {
+                if prefix_len > 128 {
+                    return false;
+                }
+                if prefix_len == 0 {
+                    return true;
+                }
+                let mask = u128::MAX << (128 - prefix_len);
+                (u128::from(t) & mask) == (u128::from(n) & mask)
+            }
+            _ => false,
+        };
+    }
+
+    entry
+        .parse::<IpAddr>()
+        .ok()
+        .is_some_and(|parsed| canonicalize_ip(parsed) == target)
+}
 
 /// Check a connection for anomalies.
 ///
@@ -38,30 +109,36 @@ pub fn check(conn: &ConnectionInfo, config: &NetworkConfig) -> Option<NetworkEve
     None
 }
 
-/// Check if a destination IP is in the configured allowlist.
+/// Check if a destination IP is in the configured allowlist (supports single
+/// IPs, IPv4-mapped IPv6 normalisation, and CIDR ranges).
 ///
 /// Allowlisted destinations skip all anomaly checks including blocklist
 /// checks. To block an allowlisted destination, remove it from the
 /// allowlist first.
 fn is_destination_allowlisted(conn: &ConnectionInfo, config: &NetworkConfig) -> bool {
-    let remote_ip = conn.remote_addr.ip().to_string();
-    config.destination_allowlist.contains(&remote_ip)
+    let remote_ip = conn.remote_addr.ip();
+    config
+        .destination_allowlist
+        .iter()
+        .any(|entry| ip_matches_entry(remote_ip, entry))
 }
 
 /// Check if `remote_addr.ip()` matches any entry in `config.destination_blocklist`.
 ///
-/// Uses exact IP string comparison only (no CIDR matching). Each blocklist
-/// entry must be a single IP address string, not a subnet.
+/// Parses IP addresses canonically (normalising IPv4-mapped IPv6 such as
+/// `::ffff:10.0.0.99` and non-canonical IPv6 spellings) and supports CIDR
+/// prefix matching (e.g. `10.0.0.0/8`, `2001:db8::/32`).
 fn check_blocklist(conn: &ConnectionInfo, config: &NetworkConfig) -> Option<NetworkEvent> {
-    let remote_ip = conn.remote_addr.ip().to_string();
+    let remote_ip = conn.remote_addr.ip();
+    let canonical_ip = canonicalize_ip(remote_ip);
 
     for entry in &config.destination_blocklist {
-        if remote_ip == *entry {
+        if ip_matches_entry(remote_ip, entry) {
             return Some(NetworkEvent::BlocklistedDestination {
                 pid: conn.pid,
                 process_name: conn.process_name.clone(),
                 remote_addr: conn.remote_addr,
-                reason: format!("destination IP {remote_ip} is blocklisted"),
+                reason: format!("destination IP {canonical_ip} is blocklisted (matched {entry})"),
             });
         }
     }
@@ -258,5 +335,56 @@ mod tests {
         config.destination_allowlist = vec!["10.0.0.50".to_owned()];
         // 10.0.0.1 is NOT in the allowlist, should still be flagged
         assert!(check(&conn, &config).is_some());
+    }
+
+    #[test]
+    fn blocklist_normalizes_ipv4_mapped_ipv6_and_noncanonical_ipv6() {
+        let mut config = default_config();
+        config.destination_blocklist = vec![
+            "10.0.0.99".to_owned(),
+            "2001:0db8:0000:0000:0000:0000:0000:0001".to_owned(),
+        ];
+
+        // IPv4-mapped IPv6 targeting blocklisted IPv4
+        let mapped_conn = make_conn(Some("curl"), "[::ffff:10.0.0.99]:443");
+        assert!(matches!(
+            check(&mapped_conn, &config),
+            Some(NetworkEvent::BlocklistedDestination { .. })
+        ));
+
+        // Canonical IPv6 matching non-canonical blocklist entry
+        let v6_conn = make_conn(Some("curl"), "[2001:db8::1]:443");
+        assert!(matches!(
+            check(&v6_conn, &config),
+            Some(NetworkEvent::BlocklistedDestination { .. })
+        ));
+    }
+
+    #[test]
+    fn blocklist_supports_cidr_prefix_matching() {
+        let mut config = default_config();
+        config.destination_blocklist = vec!["10.0.0.0/8".to_owned(), "2001:db8::/32".to_owned()];
+
+        let in_v4_cidr = make_conn(Some("curl"), "10.42.99.1:443");
+        assert!(matches!(
+            check(&in_v4_cidr, &config),
+            Some(NetworkEvent::BlocklistedDestination { .. })
+        ));
+
+        // IPv4-mapped IPv6 must also match IPv4 CIDR
+        let mapped_in_cidr = make_conn(Some("curl"), "[::ffff:10.42.99.1]:443");
+        assert!(matches!(
+            check(&mapped_in_cidr, &config),
+            Some(NetworkEvent::BlocklistedDestination { .. })
+        ));
+
+        let in_v6_cidr = make_conn(Some("curl"), "[2001:db8:abcd::5]:443");
+        assert!(matches!(
+            check(&in_v6_cidr, &config),
+            Some(NetworkEvent::BlocklistedDestination { .. })
+        ));
+
+        let outside_cidr = make_conn(Some("curl"), "93.184.216.34:443");
+        assert!(check(&outside_cidr, &config).is_none());
     }
 }

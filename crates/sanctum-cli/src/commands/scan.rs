@@ -81,26 +81,127 @@ struct Finding {
     remediation: String,
 }
 
+/// Audit workspace lockfiles (`package-lock.json`, `Cargo.lock`, `requirements.txt`,
+/// `uv.lock`, `poetry.lock`) for transitive OSV `MAL-*` malware advisories, lockfile
+/// tarball URL hijacking, missing integrity hashes, and `RuleScope::Package` CEL rules.
+fn run_deps_scan(json: bool) -> Result<(), CliError> {
+    let cwd = std::env::current_dir()?;
+    let resolved = sanctum_types::policy_loader::load_effective_config()
+        .map_err(|e| CliError::CommandFailed(format!("configuration error: {e}")))?;
+    let cfg = resolved.config;
+
+    let entries = sanctum_firewall::supply_chain::discover_workspace_lockfile_entries(
+        &cwd,
+        sanctum_firewall::supply_chain::SUPPORTED_LOCKFILES,
+    )
+    .map_err(|e| CliError::CommandFailed(format!("incomplete dependency audit: {e}")))?;
+    let inspector = sanctum_firewall::supply_chain::LiveArtifactInspector::new(
+        std::time::Duration::from_millis(cfg.ai_firewall.package_check_timeout_ms),
+        std::time::Duration::from_secs(cfg.packages.cache_ttl_secs),
+    );
+    let verdict = sanctum_firewall::supply_chain::audit_lockfile_entries(
+        &entries,
+        &cfg.packages,
+        Some(&cfg),
+        &inspector,
+        time::OffsetDateTime::now_utc(),
+    );
+
+    if json {
+        #[allow(clippy::print_stdout)]
+        {
+            for (severity, list) in [
+                ("block", &verdict.blocks),
+                ("ask", &verdict.asks),
+                ("warn", &verdict.warnings),
+            ] {
+                for f in list {
+                    let obj = serde_json::json!({
+                        "severity": severity,
+                        "rule_id": f.rule_id,
+                        "package": f.package,
+                        "version": f.version,
+                        "message": f.message,
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string(&obj).unwrap_or_else(|_| "{}".to_owned())
+                    );
+                }
+            }
+            let summary = serde_json::json!({
+                "summary": true,
+                "dependencies_checked": entries.len(),
+                "blocks": verdict.blocks.len(),
+                "asks": verdict.asks.len(),
+                "warnings": verdict.warnings.len(),
+                "ok": !verdict.is_blocked() && verdict.asks.is_empty(),
+            });
+            println!(
+                "{}",
+                serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_owned())
+            );
+        }
+    } else {
+        #[allow(clippy::print_stdout)]
+        {
+            println!(
+                "Audited {} lockfile dependency entries in {}",
+                entries.len(),
+                cwd.display()
+            );
+            if verdict.blocks.is_empty() && verdict.asks.is_empty() && verdict.warnings.is_empty() {
+                println!("No dependency supply-chain issues found.");
+            } else {
+                for f in &verdict.blocks {
+                    println!("  [BLOCK] ({}) {}", f.rule_id, f.message);
+                }
+                for f in &verdict.asks {
+                    println!("  [ASK]   ({}) {}", f.rule_id, f.message);
+                }
+                for f in &verdict.warnings {
+                    println!("  [WARN]  ({}) {}", f.rule_id, f.message);
+                }
+            }
+        }
+    }
+
+    if verdict.is_blocked() || !verdict.asks.is_empty() {
+        return Err(CliError::CommandFailed(format!(
+            "dependency audit found {} blocking issue(s) and {} requiring approval",
+            verdict.blocks.len(),
+            verdict.asks.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Run the scan command.
 ///
 /// When `npm` is `true`, scans for npm supply chain risks instead of (or in
 /// addition to) credential exposure. The `npm_path` overrides the directory
 /// to walk for `package.json` files. `npm_depth` controls how many
 /// `node_modules` levels deep to descend (default 2).
+#[allow(clippy::fn_params_excessive_bools)]
 pub fn run(
     json: bool,
     npm: bool,
+    deps: bool,
     npm_path: Option<PathBuf>,
     npm_depth: usize,
     populate_denylist: bool,
 ) -> Result<(), CliError> {
-    if npm && populate_denylist {
+    if (npm || deps) && populate_denylist {
         return Err(CliError::InvalidArgs(
-            "--populate-denylist cannot be combined with --npm".to_owned(),
+            "--populate-denylist cannot be combined with --npm or --deps".to_owned(),
         ));
     }
     if populate_denylist {
         return populate_known_secret_denylist(json);
+    }
+
+    if deps {
+        return run_deps_scan(json);
     }
 
     if npm {
@@ -286,11 +387,16 @@ fn run_npm_scan(json: bool, npm_path: Option<PathBuf>, max_depth: usize) -> Resu
         }
     }
 
+    // Honour configured npm allowlist from effective Policy Engine v2 config.
+    let npm_allowlist = sanctum_types::policy_loader::load_effective_config()
+        .map(|r| r.config.sentinel.npm.allowlist)
+        .unwrap_or_default();
+
     // Discover package.json files
     let package_dirs = discover_package_jsons(&root, max_depth);
     let results: Vec<ScanResult> = package_dirs
         .iter()
-        .map(|dir| scanner::scan_package(dir))
+        .map(|dir| scanner::scan_package_with_allowlist(dir, &npm_allowlist))
         .collect();
 
     let summary = aggregate_npm_results(&results);
@@ -609,6 +715,25 @@ fn scan_source_files(dir: &Path, findings: &mut Vec<Finding>) {
     .copied()
     .collect();
 
+    let (entropy_threshold, entropy_min_length) =
+        sanctum_types::policy_loader::load_effective_config().map_or(
+            (
+                sanctum_firewall::redaction::DEFAULT_ENTROPY_THRESHOLD,
+                sanctum_firewall::redaction::DEFAULT_ENTROPY_MIN_LENGTH,
+            ),
+            |r| {
+                (
+                    r.config.ai_firewall.entropy_threshold,
+                    r.config.ai_firewall.entropy_min_length,
+                )
+            },
+        );
+    let paths = sanctum_types::paths::WellKnownPaths::default();
+    let entropy_allowlist: HashSet<String> =
+        sanctum_firewall::allowlist::load_allowlist(&paths.data_dir.join("entropy_allowlist.txt"))
+            .into_iter()
+            .collect();
+
     walk_dir(
         dir,
         &mut |path: &Path| {
@@ -629,18 +754,37 @@ fn scan_source_files(dir: &Path, findings: &mut Vec<Finding>) {
             };
 
             for (line_num, line) in content.lines().enumerate() {
+                // Avoid flagging comments that discuss patterns
+                let trimmed = line.trim();
+                if trimmed.starts_with("//")
+                    || trimmed.starts_with('#')
+                    || trimmed.starts_with("/*")
+                    || trimmed.starts_with('*')
+                {
+                    continue;
+                }
+
+                // First run the full 43-pattern + entropy firewall detector
+                let detections = sanctum_firewall::redaction::detect_credentials_with_config(
+                    line,
+                    entropy_threshold,
+                    entropy_min_length,
+                    &entropy_allowlist,
+                );
+                if let Some(first) = detections.first() {
+                    findings.push(Finding {
+                        file: path.to_path_buf(),
+                        line_number: line_num + 1,
+                        kind: format!("Possible {} in source code", first.credential_type),
+                        detail: format!("Detected credential pattern '{}'", first.credential_type),
+                        remediation: "Move to environment variable or secrets manager".to_string(),
+                    });
+                    continue;
+                }
+
+                // Fallback prefix check for truncated / partial key prefixes
                 for &(prefix, service) in API_KEY_PATTERNS {
                     if line.contains(prefix) {
-                        // Avoid flagging comments that discuss patterns
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("//")
-                            || trimmed.starts_with('#')
-                            || trimmed.starts_with("/*")
-                            || trimmed.starts_with('*')
-                        {
-                            continue;
-                        }
-
                         findings.push(Finding {
                             file: path.to_path_buf(),
                             line_number: line_num + 1,
@@ -656,6 +800,33 @@ fn scan_source_files(dir: &Path, findings: &mut Vec<Finding>) {
         },
         0,
     );
+}
+
+fn dir_has_matching_file(dir: &Path, pattern: &str) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(suffix) = pattern.strip_prefix('*') {
+            if name.ends_with(suffix) {
+                return true;
+            }
+        } else if let Some(prefix) = pattern.strip_suffix('*') {
+            if name.starts_with(prefix) && name != prefix {
+                return true;
+            }
+        } else if name == pattern {
+            return true;
+        }
+    }
+    false
 }
 
 fn scan_gitignore(dir: &Path, findings: &mut Vec<Finding>) {
@@ -681,13 +852,7 @@ fn scan_gitignore(dir: &Path, findings: &mut Vec<Finding>) {
     let patterns_to_check = [".env", ".env.*", "*.pem", "*.key", "credentials.json"];
 
     for pattern in &patterns_to_check {
-        let path = dir.join(pattern.replace("*.", "test.").replace('*', "test"));
-        let has_files = if pattern.contains('*') {
-            // For wildcard patterns, check if any matching files exist
-            dir.join(".env.local").exists() || dir.join(".env.production").exists()
-        } else {
-            dir.join(pattern).exists()
-        };
+        let has_files = dir_has_matching_file(dir, pattern);
 
         if has_files
             && !content.lines().any(|l| {
@@ -703,8 +868,6 @@ fn scan_gitignore(dir: &Path, findings: &mut Vec<Finding>) {
                 remediation: format!("Add '{pattern}' to .gitignore"),
             });
         }
-
-        let _ = path; // suppress unused warning
     }
 }
 

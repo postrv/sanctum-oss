@@ -37,12 +37,12 @@ const MAX_PENDING_PATHS: usize = 10_000;
 
 /// Check if a path is a file we should watch inside `node_modules`.
 ///
-/// Only matches `package.json` files.
+/// Matches `package.json` ASCII case-insensitively (for case-insensitive
+/// macOS/Windows filesystems) using `as_encoded_bytes()`.
 #[must_use]
 pub fn is_npm_watched_file(path: &Path) -> bool {
     path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| name == "package.json")
+        .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b"package.json"))
 }
 
 /// Discover `node_modules` directories under the given project directories.
@@ -319,6 +319,8 @@ mod tests {
         )));
         assert!(is_npm_watched_file(Path::new("package.json")));
         assert!(is_npm_watched_file(Path::new("/deep/path/to/package.json")));
+        assert!(is_npm_watched_file(Path::new("/project/Package.json")));
+        assert!(is_npm_watched_file(Path::new("/project/PACKAGE.JSON")));
     }
 
     #[test]

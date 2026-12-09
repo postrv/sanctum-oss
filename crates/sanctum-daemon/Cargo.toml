@@ -15,18 +15,18 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-sanctum-types = { path = "../sanctum-types", version = "0.5.0" }
-sanctum-sentinel = { path = "../sanctum-sentinel", version = "0.5.0" }
-sanctum-notify = { path = "../sanctum-notify", version = "0.5.0" }
-sanctum-budget = { path = "../sanctum-budget", version = "0.5.0" }
-sanctum-firewall = { path = "../sanctum-firewall", version = "0.5.0" }
+sanctum-types = { path = "../sanctum-types", version = "0.6.0" }
+sanctum-sentinel = { path = "../sanctum-sentinel", version = "0.6.0" }
+sanctum-notify = { path = "../sanctum-notify", version = "0.6.0" }
+sanctum-budget = { path = "../sanctum-budget", version = "0.6.0" }
+sanctum-firewall = { path = "../sanctum-firewall", version = "0.6.0" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-chrono = { workspace = true }
+time = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["process", "signal", "fs"] }

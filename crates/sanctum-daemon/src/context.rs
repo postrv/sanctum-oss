@@ -38,6 +38,7 @@ pub struct EventLoopContext<'a> {
     pub data_dir: &'a Path,
     pub budget_state_path: &'a Path,
     pub auth_token: &'a Arc<String>,
+    pub dummy_lock: &'a Arc<Mutex<()>>,
 }
 
 /// Bundles the common parameters shared across verdict handlers.

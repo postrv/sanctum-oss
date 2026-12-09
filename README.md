@@ -2,13 +2,17 @@
 
 **Runtime security for developers who ship with AI.**
 
-Your AI coding assistant can read your SSH keys, leak your AWS credentials, and run up a $10,000 API bill before you notice. Sanctum watches for all of it -- silently, in the background, without slowing you down.
+Sanctum checks agent tool calls, monitors local Python and npm installations, and inspects supported LLM requests routed through its proxy. On macOS and Linux, `sanctum run --sandbox` can launch a process under nono's kernel-enforced restrictions.
 
 ```bash
+# With cosign installed
 curl -fsSL https://raw.githubusercontent.com/postrv/sanctum-oss/main/scripts/install.sh | sh
 sanctum init
-# That's it. The daemon starts with your shell.
+sanctum hooks install claude  # select the client you use
+sanctum doctor
 ```
+
+See the [production readiness review](docs/PRODUCTION_READINESS.md) for verified platforms, coverage limits and release evidence.
 
 ## Why this exists
 
@@ -26,9 +30,7 @@ Sanctum watches.
 
 ### Supply chain attacks
 
-Monitors every Python `site-packages` directory for new or modified `.pth` files. Each line is classified as benign (`import`-only), suspicious (dynamic code), or critical (exec/eval/network). Critical files are quarantined immediately and replaced with empty stubs.
-
-When a `.pth` file appears, Sanctum traces the process lineage to determine *who* created it. `pip install` creating a `.pth`? Expected. Python startup silently writing new `.pth` files? That's the attack.
+Watches discovered Python package directories for startup files and classifies their contents. With quarantine enabled, the daemon captures files classified as critical and replaces them with stubs. Detection follows the filesystem event. A Python process can start before quarantine completes. Process lineage provides additional context where the operating system exposes it.
 
 ```
 $ sanctum review
@@ -45,15 +47,17 @@ Actions:
   sanctum review --delete <ID>   — permanently remove quarantined file
 ```
 
-### Slopsquatting and install-time code execution
+### Artifact-level supply chain & registry firewall
 
-AI coding assistants hallucinate package names. Sanctum checks every `npm install`, `pip install`, `go get`, `cargo add`, and `brew install` command against the real registry before execution. Non-existent packages are blocked -- stopping typosquatting and AI-hallucinated package installs before they run.
+Install hooks and `sanctum scan --deps` check supported registry package versions against OSV, including OpenSSF malicious-package advisories. Policy can set a release cooldown, require review for install scripts, and route matching private package names to a configured registry. The scanner reads npm, Cargo, uv and Poetry lockfiles and pinned entries in requirements files. A scan exits unsuccessfully when policy blocks an entry, requires approval, or the selected lockfile cannot be audited.
+
+To use the local registry, enable `packages.registry_proxy` and `proxy.enabled`, start `sanctum proxy start` from the checkout, then launch the package manager with `sanctum run -- …`. Sanctum checks the running proxy's port and effective policy before launching. Its npm endpoint filters metadata and checks routed tarball bytes against the registry digest. Its Python endpoint filters the index and supplies SHA-256 links for pip or uv to verify when downloading from the artifact host. Alternate registries, direct URLs, and cached artifacts can follow other paths. OS egress restrictions and package-manager configuration determine which paths are reachable.
 
 Beyond existence checks, Sanctum enforces install-time safety across ecosystems:
 
 | Ecosystem | Protection |
 |-----------|-----------|
-| **npm** | Blocks installs without `--ignore-scripts` (the axios attack vector) |
+| **npm** | Checks lifecycle-script flags. Strict and paranoid profiles require `--ignore-scripts` for supported install commands |
 | **pip** | Warns/blocks installs without `--only-binary :all:` (prevents `setup.py` execution) |
 | **Cargo** | Warns when new crates with `build.rs` are downloaded at compile time |
 | **Homebrew** | Verifies official formulae/casks, warns on untrusted taps and Brewfiles, blocks direct URL/path formula installs |
@@ -63,97 +67,86 @@ Shell-aware command splitting detects chained commands (`cd /tmp && npm install 
 
 ### Credential leaks to AI tools
 
-Scans all content passing through AI tool hooks against 37 credential patterns -- OpenAI, Anthropic, AWS, GitHub, Stripe, Slack, GCP, Azure, Docker Hub, Vault, and more. Catches secrets before they leave your machine, not after they're in a training set.
-
-Also runs Shannon entropy analysis to detect high-entropy strings that *look* like secrets, even when they don't match a known pattern.
+The hooks and proxy scan supported payloads for credential patterns. Entropy checks help detect unfamiliar secret formats. Shell inspection tokenizes command text, tracks simple directory changes and checks recognized paths and environment references. Applications can perform additional operations after the command starts.
 
 ```
-$ echo '{"command": "cat ~/.aws/credentials"}' | sanctum hook pre-bash
-{"decision":"block","reason":"Reads sensitive credential path: ~/.aws/credentials"}
+$ sanctum policy test --bash "cat ~/.aws/credentials"
+Decision: BLOCK (pre-bash)
+Reason:   Reads sensitive credential path: ~/.aws/credentials
 ```
 
-### Runaway AI spend
+### Transparent TLS MITM proxy & runaway AI spend
 
-Tracks per-provider, per-session, and daily spend across OpenAI, Anthropic, and Google APIs. Set budget thresholds, get alerts at configurable percentages, restrict which models each provider can use.
+Intercepts outbound HTTPS LLM API traffic via a localhost **Name-Constrained CA** (`sanctum proxy install-ca && sanctum proxy start`) or explicit HTTP Gateway mode (`ProxyMode::Mitm | Gateway | Both`) across **12 providers** (OpenAI, Anthropic, Google Gemini/Vertex AI, xAI, DeepSeek, Groq, Mistral, Cohere, OpenRouter, Azure OpenAI, AWS Bedrock, and custom hosts like Ollama/LiteLLM).
+
+Tracks per-provider session, daily, aggregate `total_daily`, and `total_monthly` spend with **sub-cent picodollar accounting** (including Anthropic 5-minute & 1-hour cache writes, Gemini >200k prompt-token tiers, and thinking tokens), custom per-model pricing overrides, wildcard/glob `allowed_models`, **real-time incremental `Transfer-Encoding: chunked` SSE streaming** with cross-chunk secret & PEM redaction, dynamic request-aware in-flight spend reservations, configurable `action_on_limit` (`block`/`warn`/`log`), and daemon IPC budget synchronization with atomic disk fallback. Keep provider-side spend limits configured alongside Sanctum as defense-in-depth.
 
 ```
 $ sanctum budget
 Provider      Session Spend    Session Limit    Daily Spend    Daily Limit
-openai        $8.20            $30.00           $12.40         $100.00
-anthropic     $4.20            $20.00           $4.20          $100.00
+OpenAI        $8.20            $30.00           $12.40         $100.00
+Anthropic     $4.20            $20.00           $4.20          $100.00
 ```
 
 ### Credential file access
 
-Monitors access to `~/.ssh`, `~/.aws/credentials`, `~/.kube/config`, and other sensitive paths. When an unexpected process touches your credentials, you'll know.
+Recursively monitors `~/.ssh`, `~/.aws/credentials`, `~/.kube/config`, `~/.config/gcloud`, `~/.azure`, `~/.gnupg`, and other sensitive paths. Evaluates every accessing process so an allowlisted accessor cannot mask an unexpected one.
 
-### Network anomalies
+### Network anomalies & connection-burst alerts
 
-Detects outbound connections on unusual ports, to blocklisted destinations, or from unexpected processes. Uses configurable rules-based detection with safe port allowlists and process allowlists.
-
-### Data exfiltration volume detection
-
-Tracks cumulative bytes sent per destination host within a sliding time window. Configurable thresholds trigger warnings (default 5MB) or blocks (default 20MB) with desktop notifications and audit logging. Alert suppression prevents notification floods, and a 10K host cap bounds memory usage.
+Detects outbound connections on unusual ports, to blocklisted destinations (canonical IPv4/IPv6 + CIDR + IPv4-mapped IPv6), or from unexpected processes (macOS `lsof +c 0` and Linux `/proc/net/tcp{,6}` inode-to-PID attribution). Tracks outbound **connection burst estimates** per remote host (excluding loopback) within a sliding window with desktop notifications and audit logging. (Note: polling-based socket metadata cannot measure exact per-packet byte counts; thresholds represent estimated burst volume from observed new outbound sockets.)
 
 ## Agent integration
 
-Sanctum provides pre- and post-tool hooks for [Claude Code](https://claude.ai/code), [Grok CLI](https://github.com/xai-org), and [Cursor](https://cursor.com):
+Install the adapter for the client you use. `sanctum hooks install all` attempts every adapter and reports setup failures.
 
 ```bash
-sanctum hooks install all        # or: claude | grok | cursor
+sanctum hooks install claude
+# claude | grok | cursor | codex | gemini | windsurf | opencode | cline
 ```
 
-This installs five hook handlers:
+Claude Code, Grok CLI, Cursor and legacy Windsurf Cascade use their client-specific hook definitions. Codex loads its user hooks after trust review. Gemini CLI uses `BeforeTool` and `AfterTool` in its settings. OpenCode uses the v2 plugin interface. The Cline adapter targets the VS Code extension on Unix and requires hooks to be enabled in Cline. The events each client exposes determine which operations Sanctum sees. `sanctum doctor` checks local registration files. Confirm a policy decision in the client when rolling out or upgrading it.
 
-| Hook | What it does |
-|------|-------------|
-| `pre-bash` | Blocks credential access, env var exfiltration, slopsquatting, dangerous package-manager patterns, Docker image safety |
-| `pre-write` | Prevents writes to sensitive paths, detects credential injection, Dockerfile linting |
-| `pre-read` | Blocks reads of SSH keys, cloud credentials, private keys |
-| `pre-mcp` | Enforces MCP tool policies, audits all invocations |
-| `post-bash` | Scans command output for leaked credentials, cargo build.rs warnings, extracts API spend |
+The handlers check supported shell commands, file operations and MCP calls. MCP rules cover tool names, arguments, paths and CEL expressions. Package publication-age enforcement, private registry metadata routing, MCP schema pinning and MCP output-injection enforcement are unavailable in this release candidate. Explicit requests for those controls fail policy validation.
 
-Each agent gets the registration it reads, in the dialect it speaks:
-
-| Agent | Hook file | Events | How a block is reported |
-|-------|-----------|--------|-------------------------|
-| Claude Code | `~/.claude/settings.json` | `PreToolUse`, `PostToolUse` | exit code 2 + stderr |
-| Grok CLI | `~/.grok/hooks/sanctum.json` | `PreToolUse`, `PostToolUse` | `{"decision":"deny","reason":…}` + exit code 2 |
-| Cursor | `~/.cursor/hooks.json` | `beforeShellExecution`, `afterShellExecution`, `beforeReadFile`, `beforeMCPExecution`, `preToolUse` | `{"permission":"deny", …}` + exit code 2 |
-
-Tool names differ between agents and are matched across spellings: an MCP rule written for `mcp__narsil__find_symbols` also governs `narsil__find_symbols` (Grok, Cursor) and `narsil.find_symbols`. `sanctum doctor` reports which agents are covered.
-
-A malicious repo config cannot disable these protections -- Sanctum enforces a security floor that project-local configs cannot lower. A project's `.sanctum/config.toml` is merged onto the user's global config and may only tighten it: keys it does not mention keep the global value, keys it does mention take the stricter value, and MCP rules from both files apply.
+The policy loader combines managed policy, user settings, trusted repository overrides and local restrictions. `sanctum config show --effective` lists the contributing layers.
 
 ## Usage
 
 ```bash
-sanctum init                 # Set up Sanctum in your project
-sanctum status               # Daemon status (works offline too)
-sanctum doctor               # Health check your installation
-sanctum scan                 # Scan project for credential exposure
-sanctum review               # Review quarantined threats
-sanctum run -- <cmd>         # Run a command with protections active
+sanctum init                               # Set up Sanctum in your project
+sanctum status                             # Daemon status (works offline too)
+sanctum doctor                             # Check local configuration, CA and hook registrations
+sanctum scan                               # Scan project for credential exposure (43 patterns + entropy)
+sanctum scan --npm                         # Scan npm packages & binding.gyp for supply chain risks
+sanctum review                             # Review quarantined threats
+sanctum run -- <cmd>                       # Run a command with pre-flight policy checks & daemon monitoring
+sanctum run --sandbox -- <cmd>             # Run inside a fail-closed OS sandbox (nono) compiled from Sanctum policy
 
-sanctum config               # View config (--edit to modify, --recommended for defaults)
-sanctum audit                # Threat event log (--last 24h, --level critical, --json)
+sanctum config                             # View config (--edit to modify + validate + reload, --recommended for v2 template)
+sanctum config validate                    # Validate TOML, unknown fields, regexes, and CEL rules
+sanctum config show --effective            # Inspect merged policy across all layers and floor clamps
+sanctum config schema                      # Export JSON Schema for Policy Engine v2
 
-sanctum fix list             # Unresolved threats (--category, --level, --json)
-sanctum fix resolve <id>     # Remediate a threat (--action restore|delete|dismiss)
-sanctum fix all --yes        # Batch-remediate all unresolved threats
+sanctum policy test --bash "<cmd>"         # Dry-run any bash/read/write/mcp action against effective policy
+sanctum policy explain --bash "<cmd>"      # Show the policy decision and layer diagnostics
+sanctum allow add --rule <id> --ttl 2h --reason "..."   # Scoped, auto-expiring policy exception
+sanctum allow list|revoke                  # Manage active exceptions
 
-sanctum budget               # View current spend
-sanctum budget set           # Set session/daily limits
-sanctum budget extend        # Extend session budget
-sanctum budget reset         # Reset counters
+sanctum audit                              # Threat event log (--last 24h, --level critical, --json)
+sanctum fix list|resolve|all               # Guided threat remediation (restore|delete|dismiss|allowlist)
 
-sanctum hook <action>        # Hook handler (called by your agent, not you)
-sanctum hooks install all    # Install hooks for claude, grok, and cursor
-sanctum hooks remove all     # Remove them again (or name one agent)
+sanctum budget                             # View current spend across all active providers
+sanctum budget set [--provider <p>]        # Set global or per-provider session/daily limits
+sanctum budget extend [--provider <p>]     # Extend session budget
+sanctum budget reset [--provider <p>] [--daily]
 
-sanctum daemon start|stop|restart
+sanctum hooks install all                  # Register the available agent adapters
+sanctum daemon start|stop|restart|reload
 
-sanctum proxy start|status        # stop: terminate the proxy process manually
+sanctum proxy install-ca                   # Generate Name-Constrained CA certificate (LLM API domains only)
+sanctum proxy trust|untrust                # Add/remove CA in OS trust store
+sanctum proxy start|stop|status            # Run transparent TLS MITM / HTTP gateway proxy
 ```
 
 ## Configuration
@@ -212,7 +205,7 @@ allowed_models = ["gpt-5.4", "gpt-5.4-mini"]
 ```toml
 [sentinel.network]
 exfiltration_warn_bytes = 5242880      # 5MB — desktop notification
-exfiltration_block_bytes = 20971520    # 20MB — block + audit event
+exfiltration_block_bytes = 20971520    # 20MB — critical audit event
 exfiltration_window_secs = 60          # sliding window (1-3600s)
 ```
 
@@ -241,7 +234,7 @@ Full configuration reference: see `sanctum config --recommended` for annotated d
 ```bash
 git clone https://github.com/postrv/sanctum-oss
 cd sanctum-oss
-cargo build --release
+cargo build --locked --release
 # Binaries: target/release/sanctum, target/release/sanctum-daemon
 ```
 
@@ -253,7 +246,7 @@ Requires Rust 1.94.0+ (pinned in `rust-toolchain.toml`).
 curl -fsSL https://raw.githubusercontent.com/postrv/sanctum-oss/main/scripts/install.sh | sh
 ```
 
-The installer verifies SHA-256 checksums (mandatory) and Sigstore signatures (if `cosign` is installed). See [SECURITY.md](docs/SECURITY.md) for the verification model.
+The installer requires cosign by default. It verifies the signed release manifest against the exact release workflow and tag, then checks both binaries against that manifest. See [SECURITY.md](docs/SECURITY.md) for the verification model.
 
 ### Then
 
@@ -261,7 +254,7 @@ The installer verifies SHA-256 checksums (mandatory) and Sigstore signatures (if
 # Add to your ~/.zshrc (or ~/.bashrc, ~/.config/fish/config.fish):
 eval "$(sanctum init --shell zsh)"
 
-# Install agent hooks (Claude Code, Grok CLI, Cursor):
+# Install hooks for the client you use:
 sanctum hooks install all
 ```
 
@@ -283,56 +276,38 @@ Sanctum runs as a background daemon that starts with your shell. The daemon watc
                               network monitor
 ```
 
-The CLI is stateless -- it talks to the daemon over a Unix socket. Hook handlers are fast (single IPC round-trip) so they don't slow down your AI coding session.
+Hook handlers read the effective policy locally. Some operations also consult the daemon or contact package registries.
 
-## Composable with nono
+## First-class OS containment with nono
 
-Sanctum composes with [nono.sh](https://nono.sh) for kernel-level sandboxing:
+Sanctum integrates [nono.sh](https://nono.sh) as its first-class, **fail-closed** OS-kernel sandbox backend (macOS Seatbelt / Linux Landlock):
 
 ```bash
-# nono: kernel sandbox + phantom proxy
-# sanctum: runtime monitoring + AI firewall + budget control
-nono run --profile claude-code -- claude
+# Grant workspace access using the configured nono profile or generated grants
+# The default policy requires nono when sandboxing is requested
+sanctum run --sandbox -- claude
 ```
 
-Sanctum does **not** require nono. Each tool provides independent value.
+Configure custom profiles and grants under `[sandbox]` in `~/.sanctum/config.toml`. Sanctum also runs independently without `nono` for runtime hooks, supply-chain protection, and TLS MITM proxy enforcement.
 
 ## Architecture
 
-8 crates, ~51,000 lines of Rust, 6 ecosystem integrations (npm, pip, Go, Cargo, Homebrew, Docker):
+The eight Rust crates deny unsafe Rust by default, with explicit exceptions for Windows security APIs. The TLS dependency graph includes native cryptography.
 
 | Crate | Purpose |
 |-------|---------|
-| `sanctum-cli` | CLI interface -- 14 commands via clap |
-| `sanctum-daemon` | Background daemon, IPC server (14 commands), event loop |
-| `sanctum-sentinel` | `.pth` monitoring, quarantine, credential watching, network anomaly detection |
-| `sanctum-firewall` | Credential redaction (37 patterns), Shannon entropy, MCP policy engine, slopsquatting detection (5 registries), package-manager safety checks |
-| `sanctum-budget` | Spend tracking, 3 provider parsers (OpenAI, Anthropic, Google) |
-| `sanctum-proxy` | HTTP budget proxy with body limits, credential redaction, budget enforcement, SSRF prevention, and usage extraction |
-| `sanctum-types` | Shared types, config schema, threat model, platform paths |
-| `sanctum-notify` | Cross-platform desktop notifications (macOS + Linux) |
+| `sanctum-cli` | CLI interface — `init`, `status`, `doctor`, `scan`, `review`, `run`, `config`, `policy`, `allow`, `budget`, `audit`, `fix`, `hook`, `hooks`, `daemon`, `proxy`, `entropy`, `dummy` |
+| `sanctum-daemon` | Background daemon, peer-UID verified IPC server, synchronous reload, event loop |
+| `sanctum-sentinel` | `.pth` & `sitecustomize.py` monitoring, quarantine, recursive credential watching, npm/binding.gyp scanning, network anomaly detection |
+| `sanctum-firewall` | Shell command inspection, CEL rules, scoped exceptions, credential patterns, Shannon entropy, MCP tool and argument policy, slopsquatting + typosquatting detection |
+| `sanctum-budget` | Sub-cent picodollar spend tracking, 12 providers, prompt cache & thinking token parsers, glob model allowlists, locked atomic persistence |
+| `sanctum-proxy` | Transparent TLS MITM (Name-Constrained zeroized CA, SSE delta redaction, DNS-pinned SSRF prevention) + HTTP gateway proxy with daemon IPC budget sync |
+| `sanctum-types` | Unified Policy Engine v2 schema (`deny_unknown_fields`), layered policy loader & monotonic security floor, threat model, safe filesystem & IPC primitives |
+| `sanctum-notify` | Cross-platform desktop notifications (macOS + Linux) with critical-alert rate-limit bypass & bounded helper reaping |
 
 ## Security posture
 
-Sanctum is a security tool. It holds itself to a higher standard than the code it protects.
-
-**Compile-time guarantees** (enforced by workspace lints -- not conventions, *compiler errors*):
-- Zero `unsafe` code
-- No `unwrap()`, `expect()`, or `panic!()` outside tests
-- No `print!()` / `println!()` / `eprint!()` -- all output goes through structured channels
-
-**Testing**:
-- 2,000+ tests (unit, integration, end-to-end, loom concurrency)
-- 9 Kani bounded model checking proofs (panic-freedom, state machine correctness, overflow safety)
-- 2 fuzz targets on security-critical parsers (CI runs 30s per target on PRs, 2.5h nightly)
-- 9 property-based tests verifying core invariants across random inputs
-- 0 clippy warnings (pedantic + nursery lints enabled)
-
-**Supply chain**:
-- All dependencies audited and version-pinned (344 crates in Cargo.lock)
-- `cargo-deny` enforces license policy and advisory database checks in CI
-- Sigstore-signed release binaries with SBOM and Rekor transparency log
-- Reproducible builds verified in CI (build twice, compare SHA-256)
+The workspace pins Rust 1.94.0 and commits its dependency lockfile. CI runs unit and integration suites, Clippy, RustSec and license checks, bounded Kani harnesses and parser fuzz targets. The release workflow consumes the binaries built by CI, signs a checksum manifest, and includes CycloneDX inventories for the CLI and daemon.
 
 **Documentation**:
 - [SECURITY.md](docs/SECURITY.md) -- Vulnerability reporting and security guarantees

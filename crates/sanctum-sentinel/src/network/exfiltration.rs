@@ -31,9 +31,22 @@ struct HostCounter {
 /// Maximum number of hosts tracked simultaneously.
 ///
 /// Prevents unbounded memory growth from IP-flooding attacks. When the cap
-/// is reached, expired entries are cleaned up first; if still over the limit,
-/// new hosts are silently dropped.
+/// is reached, expired entries are cleaned up first; if still at capacity,
+/// the lowest-volume (tie-broken by oldest) entry is evicted so attackers
+/// cannot blind tracking by flooding decoy hosts.
 const MAX_TRACKED_HOSTS: usize = 10_000;
+
+/// Normalise IPv4-mapped IPv6 addresses to IPv4 so allowlist checks and
+/// per-host counters cannot be split across `10.0.0.1` and `::ffff:10.0.0.1`.
+const fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
 
 /// Tracks per-host outbound transfer volumes and alerts when thresholds are exceeded.
 ///
@@ -66,7 +79,7 @@ impl ExfiltrationTracker {
             .exfiltration_host_allowlist
             .iter()
             .filter_map(|s| match s.parse::<IpAddr>() {
-                Ok(addr) => Some(addr),
+                Ok(addr) => Some(canonicalize_ip(addr)),
                 Err(e) => {
                     tracing::warn!(
                         entry = %s,
@@ -112,23 +125,34 @@ impl ExfiltrationTracker {
     ///
     /// Returns `Some((alert, accumulated_bytes))` when a threshold is newly
     /// crossed, or `None` for allowlisted hosts, transfers below the warning
-    /// threshold, hosts that have already triggered the same alert level in the
-    /// current window, or when the tracker is at capacity.
+    /// threshold, or hosts that have already triggered the same alert level in
+    /// the current window.
     pub fn record_bytes(&mut self, dest: IpAddr, bytes: u64) -> Option<(ExfiltrationAlert, u64)> {
+        let dest = canonicalize_ip(dest);
         if self.host_allowlist.contains(&dest) {
             return None;
         }
 
         // Enforce maximum tracked hosts to prevent unbounded memory growth.
+        // Evict expired entries first; if still at capacity, evict the
+        // lowest-volume (tie-broken by oldest) entry instead of failing open.
         if !self.counters.contains_key(&dest) && self.counters.len() >= MAX_TRACKED_HOSTS {
             self.cleanup_expired();
             if self.counters.len() >= MAX_TRACKED_HOSTS {
-                tracing::warn!(
-                    dest = %dest,
-                    tracked = self.counters.len(),
-                    "exfiltration tracker at capacity — skipping new host"
-                );
-                return None;
+                if let Some(evict_ip) = self
+                    .counters
+                    .iter()
+                    .min_by_key(|(_ip, c)| (c.bytes, c.window_start))
+                    .map(|(&ip, _)| ip)
+                {
+                    tracing::warn!(
+                        dest = %dest,
+                        evicted = %evict_ip,
+                        tracked = self.counters.len(),
+                        "exfiltration tracker at capacity — evicting lowest-volume/oldest host"
+                    );
+                    self.counters.remove(&evict_ip);
+                }
             }
         }
 
@@ -497,14 +521,25 @@ mod tests {
         );
     }
 
-    // 15. Max tracked hosts cap prevents unbounded growth.
+    // 15. Max tracked hosts cap bounds memory AND evicts lowest-volume/oldest instead of failing open.
     #[test]
     fn test_max_tracked_hosts_cap() {
         let cfg = test_config(1000, 5000, 60, vec![]);
         let mut tracker = ExfiltrationTracker::new(&cfg);
 
-        // Fill up to MAX_TRACKED_HOSTS unique IPs.
-        for i in 0..MAX_TRACKED_HOSTS {
+        let t0 = Instant::now();
+        tracker.set_now(t0);
+
+        // Fill up to MAX_TRACKED_HOSTS unique IPs: first host is high-volume,
+        // remaining hosts are tiny 100-byte decoys (with index 1 oldest/lowest).
+        let high_vol_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0));
+        assert_eq!(
+            tracker.record_bytes(high_vol_ip, 2000),
+            Some((ExfiltrationAlert::Warning, 2000))
+        );
+
+        for i in 1..MAX_TRACKED_HOSTS {
+            tracker.set_now(t0 + Duration::from_millis(i as u64));
             #[allow(clippy::cast_possible_truncation)]
             let ip = IpAddr::V4(Ipv4Addr::new(
                 10,
@@ -516,11 +551,18 @@ mod tests {
         }
         assert_eq!(tracker.active_host_count(), MAX_TRACKED_HOSTS);
 
-        // One more new host should be rejected (all entries are still live).
+        // A new high-volume exfiltration target must NOT be silently ignored:
+        // a low-volume decoy is evicted and the Critical alert fires!
         let extra = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
         let result = tracker.record_bytes(extra, 9999);
-        assert_eq!(result, None);
-        // Count stays at MAX_TRACKED_HOSTS (extra was not added).
+        assert_eq!(result, Some((ExfiltrationAlert::Critical, 9999)));
+        // Total tracked hosts stays bounded at MAX_TRACKED_HOSTS.
         assert_eq!(tracker.active_host_count(), MAX_TRACKED_HOSTS);
+        // The high-volume host must NOT have been evicted.
+        assert!(tracker.counters.contains_key(&high_vol_ip));
+        // The oldest lowest-volume decoy (10.0.0.1) was evicted.
+        assert!(!tracker
+            .counters
+            .contains_key(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
     }
 }

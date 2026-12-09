@@ -9,13 +9,19 @@ use sanctum_types::errors::DaemonError;
 /// Manages the daemon's lifecycle: PID file, start/stop, stale detection.
 pub struct DaemonManager {
     pid_file: PathBuf,
+    /// Only remove the PID file on `Drop` if *this* manager instance actually created it.
+    /// Prevents `sanctum-daemon reload`, `stop`, or a second `start` from deleting the live daemon's PID file!
+    owns_pid_file: std::sync::atomic::AtomicBool,
 }
 
 impl DaemonManager {
     /// Create a new daemon manager.
     #[must_use]
     pub const fn new(pid_file: PathBuf) -> Self {
-        Self { pid_file }
+        Self {
+            pid_file,
+            owns_pid_file: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     /// Check if a daemon is already running.
@@ -112,7 +118,11 @@ impl DaemonManager {
 
         // First attempt: exclusive create
         match self.try_exclusive_create(pid) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                self.owns_pid_file
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Ok(());
+            }
             Err(e) => {
                 // If not "already exists", propagate the error
                 if e.kind() != std::io::ErrorKind::AlreadyExists {
@@ -145,29 +155,17 @@ impl DaemonManager {
             .map_err(|e| DaemonError::PidFile {
                 path: self.pid_file.clone(),
                 source: e,
-            })
+            })?;
+        self.owns_pid_file
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
-    /// Attempt to exclusively create the PID file and write the given PID.
-    ///
-    /// Returns `Ok(())` on success, or the raw `io::Error` on failure.
+    /// Attempt to exclusively create the PID file with `O_NOFOLLOW` + `0o600` permissions.
     fn try_exclusive_create(&self, pid: u32) -> Result<(), std::io::Error> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.pid_file)?;
-
+        let mut file = sanctum_types::fs_safety::safe_create_exclusive(&self.pid_file)?;
         file.write_all(pid.to_string().as_bytes())?;
         file.sync_all()?;
-
-        // Set owner-only permissions via fchmod on the fd (TOCTOU-safe)
-        if let Err(e) = sanctum_types::fs_safety::fchmod_600(&file) {
-            tracing::warn!(
-                path = %self.pid_file.display(),
-                %e,
-                "failed to set PID file permissions"
-            );
-        }
 
         tracing::info!(pid, path = %self.pid_file.display(), "PID file written");
         Ok(())
@@ -203,17 +201,28 @@ impl DaemonManager {
 
 impl Drop for DaemonManager {
     fn drop(&mut self) {
-        self.remove_pid_file();
+        if self
+            .owns_pid_file
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.remove_pid_file();
+        }
     }
 }
 
 /// Check if a process with the given PID is running.
 fn is_process_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(unix)]
     {
         let Ok(raw_pid) = i32::try_from(pid) else {
             return false;
         };
+        if raw_pid <= 0 {
+            return false;
+        }
         // Signal 0 checks process existence without actually sending a signal
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw_pid), None).is_ok()
     }

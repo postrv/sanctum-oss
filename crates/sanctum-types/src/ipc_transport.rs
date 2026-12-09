@@ -112,31 +112,38 @@ impl IpcListener {
         #[cfg(all(unix, not(loom)))]
         {
             let (stream, _) = self.listener.accept().await?;
+            verify_peer_uid(stream.peer_cred()?.uid())?;
             Ok(Box::new(stream))
         }
 
         #[cfg(all(windows, not(loom)))]
         {
+            let pipe_name = match &self.endpoint {
+                IpcEndpoint::NamedPipe(name) => name.as_str(),
+                IpcEndpoint::Unix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "windows listener requires named pipe endpoint",
+                    ));
+                }
+            };
             let server = {
                 let mut guard = self.first_server.lock().await;
                 if let Some(server) = guard.take() {
                     server
                 } else {
-                    create_named_pipe_server(
-                        match &self.endpoint {
-                            IpcEndpoint::NamedPipe(name) => name,
-                            IpcEndpoint::Unix(_) => {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    "windows listener requires named pipe endpoint",
-                                ));
-                            }
-                        },
-                        false,
-                    )?
+                    create_named_pipe_server(pipe_name, false)?
                 }
             };
             server.connect().await?;
+            // Immediately pre-create the next pipe instance so concurrent clients
+            // never encounter an empty accept gap (ERROR_FILE_NOT_FOUND).
+            if let Ok(next_server) = create_named_pipe_server(pipe_name, false) {
+                let mut guard = self.first_server.lock().await;
+                if guard.is_none() {
+                    *guard = Some(next_server);
+                }
+            }
             Ok(Box::new(server))
         }
 
@@ -156,7 +163,19 @@ impl IpcListener {
     }
 }
 
-/// Connect asynchronously to an endpoint.
+#[cfg(all(unix, any(not(loom), target_os = "linux", target_os = "macos")))]
+fn verify_peer_uid(uid: u32) -> io::Result<()> {
+    let expected = nix::unistd::geteuid().as_raw();
+    if uid != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("IPC peer UID {uid} does not match effective UID {expected}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Connect asynchronously to an endpoint. Linux and macOS also verify the peer UID before returning the stream.
 ///
 /// # Errors
 ///
@@ -168,7 +187,10 @@ pub async fn connect_async(endpoint: &IpcEndpoint) -> io::Result<Box<dyn AsyncIp
         IpcEndpoint::Unix(path) => {
             #[cfg(all(unix, not(loom)))]
             {
-                Ok(Box::new(tokio::net::UnixStream::connect(path).await?))
+                let stream = tokio::net::UnixStream::connect(path).await?;
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                verify_peer_uid(stream.peer_cred()?.uid())?;
+                Ok(Box::new(stream))
             }
             #[cfg(any(loom, not(unix)))]
             {
@@ -199,7 +221,7 @@ pub async fn connect_async(endpoint: &IpcEndpoint) -> io::Result<Box<dyn AsyncIp
     }
 }
 
-/// Connect synchronously to an endpoint.
+/// Connect synchronously to an endpoint. Linux and macOS also verify the peer UID before returning the stream.
 ///
 /// # Errors
 ///
@@ -210,7 +232,18 @@ pub fn connect_sync(endpoint: &IpcEndpoint) -> io::Result<Box<dyn SyncIpcStream>
         IpcEndpoint::Unix(path) => {
             #[cfg(unix)]
             {
-                Ok(Box::new(std::os::unix::net::UnixStream::connect(path)?))
+                let stream = std::os::unix::net::UnixStream::connect(path)?;
+                #[cfg(target_os = "macos")]
+                verify_peer_uid(nix::unistd::getpeereid(&stream)?.0.as_raw())?;
+                #[cfg(target_os = "linux")]
+                verify_peer_uid(
+                    nix::sys::socket::getsockopt(
+                        &stream,
+                        nix::sys::socket::sockopt::PeerCredentials,
+                    )?
+                    .uid(),
+                )?;
+                Ok(Box::new(stream))
             }
             #[cfg(not(unix))]
             {
@@ -246,12 +279,28 @@ pub fn connect_sync(endpoint: &IpcEndpoint) -> io::Result<Box<dyn SyncIpcStream>
 
 #[cfg(all(unix, not(loom)))]
 fn bind_unix(path: &Path, endpoint: &IpcEndpoint) -> io::Result<IpcListener> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
+    if let Some(parent) = path.parent() {
+        crate::fs_safety::ensure_secure_dir(parent)?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink at IPC socket path: {}", path.display()),
+                ));
+            }
+            std::fs::remove_file(path)?;
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
     let listener = tokio::net::UnixListener::bind(path)?;
+    // Immediately tighten socket permissions to 0o600 (fail-closed if chmod fails).
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
     Ok(IpcListener {
         endpoint: endpoint.clone(),
         listener,
@@ -346,6 +395,16 @@ fn pipe_name_from_socket_path_with_pid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn peer_identity_requires_the_current_effective_uid() {
+        let uid = nix::unistd::geteuid().as_raw();
+        assert!(verify_peer_uid(uid).is_ok());
+        assert!(
+            matches!(verify_peer_uid(uid.wrapping_add(1)), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
+    }
 
     #[test]
     fn endpoint_display_unix() {

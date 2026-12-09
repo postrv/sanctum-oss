@@ -10,9 +10,22 @@ use std::net::SocketAddr;
 
 use super::ConnectionInfo;
 
-/// Collect current network connections.
+/// Collect current network connections, returning an empty set on collector
+/// error. Prefer [`try_collect_connections`] when callers need to distinguish
+/// collection failures from an empty snapshot.
 #[allow(clippy::unused_async)] // Linux impl is sync but callers require a uniform async API
 pub async fn collect_connections() -> HashSet<ConnectionInfo> {
+    try_collect_connections().await.unwrap_or_default()
+}
+
+/// Collect current network connections, returning `Err` if the underlying OS
+/// query failed or timed out so callers can preserve prior snapshot state.
+///
+/// # Errors
+///
+/// Returns a human-readable error message when collection fails or times out.
+#[allow(clippy::unused_async)] // Linux impl is sync but callers require a uniform async API
+pub async fn try_collect_connections() -> Result<HashSet<ConnectionInfo>, String> {
     #[cfg(target_os = "macos")]
     {
         collect_macos().await
@@ -27,12 +40,12 @@ pub async fn collect_connections() -> HashSet<ConnectionInfo> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        HashSet::new()
+        Ok(HashSet::new())
     }
 }
 
 #[cfg(target_os = "windows")]
-async fn collect_windows() -> HashSet<ConnectionInfo> {
+async fn collect_windows() -> Result<HashSet<ConnectionInfo>, String> {
     use tokio::process::Command;
     use tokio::time::{timeout, Duration};
 
@@ -49,9 +62,14 @@ async fn collect_windows() -> HashSet<ConnectionInfo> {
     match result {
         Ok(Ok(output)) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            parse_get_net_tcp_connection_json(&stdout)
+            Ok(parse_get_net_tcp_connection_json(&stdout))
         }
-        Ok(Ok(_) | Err(_)) | Err(_) => HashSet::new(),
+        Ok(Ok(output)) => Err(format!(
+            "powershell Get-NetTCPConnection exited with status {}",
+            output.status
+        )),
+        Ok(Err(e)) => Err(format!("failed to spawn powershell: {e}")),
+        Err(_) => Err("powershell Get-NetTCPConnection timed out after 10s".to_string()),
     }
 }
 
@@ -110,14 +128,14 @@ fn parse_windows_socket(
 /// Uses `tokio::process::Command` with a 30-second timeout to prevent
 /// the daemon from hanging indefinitely if `lsof` stalls.
 #[cfg(target_os = "macos")]
-async fn collect_macos() -> HashSet<ConnectionInfo> {
+async fn collect_macos() -> Result<HashSet<ConnectionInfo>, String> {
     use tokio::process::Command;
     use tokio::time::{timeout, Duration};
 
     let result = timeout(
         Duration::from_secs(30),
         Command::new("lsof")
-            .args(["-i", "-n", "-P", "-F", "pcnPt"])
+            .args(["+c", "0", "-i", "-n", "-P", "-F", "pcnPt"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .output(),
@@ -126,16 +144,23 @@ async fn collect_macos() -> HashSet<ConnectionInfo> {
 
     match result {
         Ok(Ok(out)) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            parse_lsof_output(&stdout)
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                Ok(parse_lsof_output(&stdout))
+            } else if out.status.code() == Some(1) && out.stdout.is_empty() {
+                // lsof exits with code 1 when no matching network files are open.
+                Ok(HashSet::new())
+            } else {
+                Err(format!("lsof exited with status {}", out.status))
+            }
         }
         Ok(Err(e)) => {
             tracing::warn!(%e, "failed to run lsof for network collection");
-            HashSet::new()
+            Err(format!("failed to run lsof: {e}"))
         }
         Err(_elapsed) => {
             tracing::warn!("lsof timed out after 30s during network collection");
-            HashSet::new()
+            Err("lsof timed out after 30s".to_string())
         }
     }
 }
@@ -173,6 +198,12 @@ fn parse_lsof_output(output: &str) -> HashSet<ConnectionInfo> {
             b'p' => {
                 current_pid = value.parse::<u32>().ok();
                 current_command = None;
+                current_protocol = None;
+            }
+            b'f' => {
+                // New file descriptor record: reset per-fd protocol so a prior
+                // TCP socket's protocol cannot bleed into a non-TCP descriptor.
+                current_protocol = None;
             }
             b'c' => {
                 current_command = Some(value.to_owned());
@@ -230,55 +261,142 @@ fn parse_connection_name(
     })
 }
 
-/// Parse a socket address string, handling both IPv4 and IPv6 lsof formats.
-///
-/// IPv4: `127.0.0.1:8080`
-/// IPv6: `[::1]:8080` or `::1:8080` (lsof sometimes omits brackets)
+/// Parse a socket address string, handling both IPv4 and IPv6 lsof formats,
+/// including link-local IPv6 addresses with `%scope` identifiers (e.g.
+/// `[fe80::1%en0]:443` or `fe80::1%en0:443`).
 #[cfg(any(target_os = "macos", test))]
 fn parse_socket_addr(s: &str) -> Option<SocketAddr> {
-    // Try direct parse first (handles standard formats)
+    // Try direct parse first (handles standard IPv4 and bracketed IPv6 without scope)
     if let Ok(addr) = s.parse::<SocketAddr>() {
         return Some(addr);
     }
 
-    // lsof IPv6 format without brackets: `::1:8080` or `2001:db8::1:443`
-    // Find the last colon, split into host and port
+    // Bracketed IPv6 with optional %scope: `[fe80::1%en0]:443`
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host_with_scope, port_str) = rest.split_once("]:")?;
+        let host = host_with_scope.split('%').next()?;
+        let port: u16 = port_str.parse().ok()?;
+        let ipv6: std::net::Ipv6Addr = host.parse().ok()?;
+        return Some(SocketAddr::from((ipv6, port)));
+    }
+
+    // lsof IPv6 format without brackets: `::1:8080`, `2001:db8::1:443`, or `fe80::1%en0:443`
     let last_colon = s.rfind(':')?;
-    let host = &s[..last_colon];
+    let host_with_scope = &s[..last_colon];
+    let host = host_with_scope.split('%').next()?;
     let port_str = &s[last_colon + 1..];
     let port: u16 = port_str.parse().ok()?;
 
-    // Try parsing as IPv6 address
     let ipv6: std::net::Ipv6Addr = host.parse().ok()?;
     Some(SocketAddr::from((ipv6, port)))
 }
 
-/// Collect network connections on Linux by parsing `/proc/net/tcp` and `/proc/net/tcp6`.
+/// Extract the socket inode number from a Linux `/proc/<pid>/fd/*` symlink
+/// target such as `socket:[12345]`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_socket_inode(target: &str) -> Option<u64> {
+    target
+        .strip_prefix("socket:[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|num| num.parse::<u64>().ok())
+}
+
+/// Build a mapping of Linux socket inode -> `(pid, process_name)` by scanning
+/// `/proc/<pid>/fd/*`.
 #[cfg(target_os = "linux")]
-fn collect_linux() -> HashSet<ConnectionInfo> {
+fn build_linux_socket_inode_map() -> std::collections::HashMap<u64, (u32, Option<String>)> {
+    use std::collections::HashMap;
+    use std::fs;
+
+    let mut map = HashMap::new();
+    let Ok(proc_entries) = fs::read_dir("/proc") else {
+        return map;
+    };
+
+    for entry in proc_entries.flatten() {
+        let pid_os = entry.file_name();
+        let Some(pid_str) = pid_os.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+
+        let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+
+        let mut cached_comm: Option<Option<String>> = None;
+        for fd_entry in fds.flatten() {
+            let Ok(target) = fs::read_link(fd_entry.path()) else {
+                continue;
+            };
+            let Some(inode) = target.to_str().and_then(parse_socket_inode) else {
+                continue;
+            };
+            let comm = cached_comm
+                .get_or_insert_with(|| {
+                    fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                })
+                .clone();
+            map.entry(inode).or_insert((pid, comm));
+        }
+    }
+
+    map
+}
+
+/// Collect network connections on Linux by parsing `/proc/net/tcp` and `/proc/net/tcp6`,
+/// attributing sockets to processes via `/proc/<pid>/fd` inode lookup.
+#[cfg(target_os = "linux")]
+fn collect_linux() -> Result<HashSet<ConnectionInfo>, String> {
+    let inode_map = build_linux_socket_inode_map();
     let mut connections = HashSet::new();
+    let mut read_any = false;
+    let mut last_err = None;
 
     for path in &["/proc/net/tcp", "/proc/net/tcp6"] {
         match std::fs::read_to_string(path) {
             Ok(contents) => {
-                let parsed = parse_proc_net_tcp(&contents, *path == "/proc/net/tcp6");
+                read_any = true;
+                let parsed = parse_proc_net_tcp_with_inodes(
+                    &contents,
+                    *path == "/proc/net/tcp6",
+                    &inode_map,
+                );
                 connections.extend(parsed);
             }
             Err(e) => {
                 tracing::warn!(path, %e, "failed to read proc net tcp");
+                last_err = Some(format!("failed to read {path}: {e}"));
             }
         }
     }
 
-    connections
+    if !read_any {
+        return Err(last_err.unwrap_or_else(|| "failed to read /proc/net/tcp*".to_string()));
+    }
+
+    Ok(connections)
 }
 
-/// Parse `/proc/net/tcp` or `/proc/net/tcp6` format.
+/// Parse `/proc/net/tcp` or `/proc/net/tcp6` format without inode attribution.
+#[must_use]
+#[cfg(test)]
+fn parse_proc_net_tcp(contents: &str, is_ipv6: bool) -> HashSet<ConnectionInfo> {
+    parse_proc_net_tcp_with_inodes(contents, is_ipv6, &std::collections::HashMap::new())
+}
+
+/// Parse `/proc/net/tcp` or `/proc/net/tcp6` format, enriching connections with
+/// `(pid, process_name)` via the provided socket inode map.
 ///
 /// Each line (after the header) has fields:
 /// ```text
 ///   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-///   0: 0100007F:1F90 0100007F:0050 01 00000000:00000000 ...
+///   0: 0100007F:1F90 0100007F:0050 01 00000000:00000000 00:00000000 00000000     0        0 12345
 /// ```
 ///
 /// Addresses are in hex: `AABBCCDD:PORT` for IPv4.
@@ -286,7 +404,11 @@ fn collect_linux() -> HashSet<ConnectionInfo> {
 #[must_use]
 #[cfg(any(target_os = "linux", test))]
 #[allow(clippy::similar_names)]
-fn parse_proc_net_tcp(contents: &str, is_ipv6: bool) -> HashSet<ConnectionInfo> {
+fn parse_proc_net_tcp_with_inodes(
+    contents: &str,
+    is_ipv6: bool,
+    inode_map: &std::collections::HashMap<u64, (u32, Option<String>)>,
+) -> HashSet<ConnectionInfo> {
     let mut connections = HashSet::new();
 
     for line in contents.lines().skip(1) {
@@ -316,10 +438,16 @@ fn parse_proc_net_tcp(contents: &str, is_ipv6: bool) -> HashSet<ConnectionInfo> 
             parse_proc_hex_addr_v4(remote_str)
         };
 
+        let inode = fields.get(9).and_then(|s| s.parse::<u64>().ok());
+        let (pid, process_name) = inode
+            .filter(|&ino| ino != 0)
+            .and_then(|ino| inode_map.get(&ino))
+            .map_or((None, None), |(p, name)| (Some(*p), name.clone()));
+
         if let (Some(local), Some(remote)) = (local_addr, remote_addr) {
             connections.insert(ConnectionInfo {
-                pid: None, // /proc/net/tcp doesn't include PID
-                process_name: None,
+                pid,
+                process_name,
                 local_addr: local,
                 remote_addr: remote,
             });
@@ -605,5 +733,57 @@ n[::1]:3000->[::1]:52500
         // Listening socket, no remote address
         let conn = parse_connection_name("*:80", Some(1234), Some("nginx"));
         assert!(conn.is_none());
+    }
+
+    #[test]
+    fn parse_lsof_resets_protocol_on_new_process_and_fd() {
+        let output = "\
+p1234
+cchrome
+f3
+PTCP
+tIPv4
+n127.0.0.1:52341->93.184.216.34:443
+f4
+tunix
+n127.0.0.1:52342->93.184.216.34:444
+p5678
+cother
+n127.0.0.1:52343->93.184.216.34:445
+";
+        let connections = parse_lsof_output(output);
+        // Only f3 (which explicitly had PTCP) should be parsed; f4 and p5678 have no PTCP.
+        assert_eq!(connections.len(), 1);
+        let conn = connections.iter().next().unwrap();
+        assert_eq!(conn.pid, Some(1234));
+        assert_eq!(conn.remote_addr.port(), 443);
+    }
+
+    #[test]
+    fn parse_socket_addr_handles_ipv6_scope_ids() {
+        let bracketed = parse_socket_addr("[fe80::1%en0]:443").expect("bracketed scoped ipv6");
+        assert_eq!(bracketed, "[fe80::1]:443".parse::<SocketAddr>().unwrap());
+
+        let unbracketed = parse_socket_addr("fe80::1%lo0:8080").expect("unbracketed scoped ipv6");
+        assert_eq!(unbracketed, "[fe80::1]:8080".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn parse_proc_net_tcp_attributes_pid_and_process_from_inode_map() {
+        let contents = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 0100007F:0050 01 00000000:00000000 00:00000000 00000000     0        0 54321
+";
+        assert_eq!(parse_socket_inode("socket:[54321]"), Some(54321));
+        assert_eq!(parse_socket_inode("pipe:[123]"), None);
+
+        let mut inode_map = std::collections::HashMap::new();
+        inode_map.insert(54321_u64, (4242_u32, Some("Dropbox".to_string())));
+
+        let connections = parse_proc_net_tcp_with_inodes(contents, false, &inode_map);
+        assert_eq!(connections.len(), 1);
+        let conn = connections.iter().next().unwrap();
+        assert_eq!(conn.pid, Some(4242));
+        assert_eq!(conn.process_name.as_deref(), Some("Dropbox"));
     }
 }

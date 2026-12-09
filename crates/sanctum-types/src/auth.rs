@@ -49,40 +49,58 @@ pub fn write_token(data_dir: &Path, token: &str) -> io::Result<PathBuf> {
     fs::create_dir_all(data_dir)?;
     crate::fs_safety::ensure_secure_dir(data_dir)?;
 
-    // Remove any existing token file (from a previous run)
-    match fs::remove_file(&token_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-
-    // Create the file and write the token
+    // Write atomically via a unique temp file + rename on Unix so concurrent
+    // CLI readers never hit a NotFound window between unlink and create.
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
 
+        let nonce = generate_token()?;
+        let tmp_path = data_dir.join(format!("{AUTH_TOKEN_FILENAME}.tmp.{}", &nonce[..16]));
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o400)
             .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-            .open(&token_path)?;
+            .open(&tmp_path)?;
 
-        file.write_all(token.as_bytes())?;
-        file.sync_all()?;
+        let write_result = (|| -> io::Result<()> {
+            file.write_all(token.as_bytes())?;
+            file.sync_all()?;
+            fchmod_400(&file)?;
+            Ok(())
+        })();
+        drop(file);
 
-        // Also set via fchmod for extra safety (belt and suspenders)
-        fchmod_400(&file)?;
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, &token_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
     }
 
     #[cfg(windows)]
     {
+        match fs::remove_file(&token_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         crate::fs_safety::write_private_file(&token_path, token.as_bytes(), 0o400)?;
     }
 
     #[cfg(not(any(unix, windows)))]
     {
+        match fs::remove_file(&token_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         crate::fs_safety::write_private_file(&token_path, token.as_bytes(), 0o400)?;
     }
 

@@ -91,65 +91,77 @@ impl RateLimiter {
 // IPC Server (daemon side)
 // ============================================================
 
+/// Default server-wide messages per second allowed across all IPC connections.
+const DEFAULT_SERVER_RATE_LIMIT: u32 = 200;
+
 /// IPC server that listens for commands from the CLI.
 pub struct IpcServer {
     listener: IpcListener,
     endpoint: IpcEndpoint,
+    /// Server-wide shared rate limiter across all accepted connections (fixes dead per-connection bucket!).
+    server_rate_limiter: std::sync::Arc<std::sync::Mutex<RateLimiter>>,
 }
 
 impl IpcServer {
     /// Create a new IPC server bound to the given socket path.
     ///
-    /// Sets socket permissions to owner-only (0o700 on the parent dir).
+    /// Fails closed if parent directory (`0o700`) or socket (`0o600`) permission
+    /// hardening fails so the daemon never serves on a world-accessible socket.
     ///
     /// # Errors
     ///
-    /// Returns an error if the socket cannot be bound.
+    /// Returns an error if the directory/socket cannot be secured or bound.
     pub fn bind(socket_path: &Path) -> Result<Self, DaemonError> {
         let endpoint = IpcEndpoint::platform_default(socket_path);
 
-        // Ensure parent directory exists
+        // Ensure parent directory exists and is strictly 0o700 owned by current UID (fail-closed!).
         if let Some(parent) = endpoint.as_unix_path().and_then(Path::parent) {
-            std::fs::create_dir_all(parent).map_err(|e| {
+            if let Some(grandparent) = parent.parent() {
+                std::fs::create_dir_all(grandparent).map_err(|e| {
+                    DaemonError::Ipc(format!(
+                        "failed to create socket ancestor directory {}: {e}",
+                        grandparent.display()
+                    ))
+                })?;
+            }
+            sanctum_types::fs_safety::ensure_secure_dir(parent).map_err(|e| {
                 DaemonError::Ipc(format!(
-                    "failed to create socket directory {}: {e}",
+                    "failed to secure IPC socket directory {} (fail-closed): {e}",
                     parent.display()
                 ))
             })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Err(e) =
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                {
-                    tracing::error!(%e, "failed to set IPC socket directory permissions to 0o700 — socket may be accessible to other users");
-                }
-            }
         }
 
         let listener = IpcListener::bind(&endpoint)
             .map_err(|e| DaemonError::Ipc(format!("failed to bind IPC {endpoint}: {e}")))?;
 
-        // Set owner-only permissions on the socket file
+        // Set owner-only permissions on the socket file (fail-closed!).
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if let Some(path) = endpoint.as_unix_path() {
-                if let Err(e) =
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                {
-                    tracing::warn!(
-                        path = %path.display(),
-                        %e,
-                        "failed to set socket permissions"
-                    );
-                }
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+                    |e| {
+                        let _ = std::fs::remove_file(path);
+                        DaemonError::Ipc(format!(
+                            "failed to set 0o600 permissions on socket {} (fail-closed): {e}",
+                            path.display()
+                        ))
+                    },
+                )?;
             }
         }
 
         tracing::info!(endpoint = %listener.local_addr_display(), "IPC server listening");
 
-        Ok(Self { listener, endpoint })
+        Ok(Self {
+            listener,
+            endpoint,
+            server_rate_limiter: std::sync::Arc::new(std::sync::Mutex::new(RateLimiter::new(
+                DEFAULT_SERVER_RATE_LIMIT,
+                DEFAULT_SERVER_RATE_LIMIT,
+            ))),
+        })
     }
 
     /// Accept the next incoming connection.
@@ -166,6 +178,7 @@ impl IpcServer {
         Ok(IpcConnection {
             stream,
             rate_limiter: RateLimiter::default_limit(),
+            server_rate_limiter: std::sync::Arc::clone(&self.server_rate_limiter),
         })
     }
 }
@@ -182,20 +195,24 @@ impl Drop for IpcServer {
 pub struct IpcConnection {
     stream: Box<dyn AsyncIpcStream>,
     rate_limiter: RateLimiter,
+    server_rate_limiter: std::sync::Arc<std::sync::Mutex<RateLimiter>>,
 }
 
 impl IpcConnection {
     /// Read an authenticated message from the client.
     ///
-    /// Deserialises the incoming frame as an [`IpcMessage`] which contains
-    /// both the command and an optional auth token. Enforces a per-connection
-    /// rate limit.
+    /// Enforces BOTH server-wide and per-connection token-bucket rate limits.
     ///
     /// # Errors
     ///
     /// Returns an error if the message is too large, malformed, or rate-limited.
     pub async fn read_message(&mut self) -> Result<IpcMessage, DaemonError> {
-        if !self.rate_limiter.try_acquire() {
+        let server_allowed = self
+            .server_rate_limiter
+            .lock()
+            .map(|mut rl| rl.try_acquire())
+            .unwrap_or(false);
+        if !server_allowed || !self.rate_limiter.try_acquire() {
             return Err(DaemonError::Ipc(
                 "rate limit exceeded: too many messages per second".to_string(),
             ));
@@ -398,6 +415,7 @@ mod tests {
         let cmd = IpcCommand::BudgetSet {
             session_cents: Some(5000),
             daily_cents: Some(20000),
+            provider: None,
         };
         let json = serde_json::to_string(&cmd).expect("serialise");
         assert!(json.contains("BudgetSet"));
@@ -409,6 +427,7 @@ mod tests {
             IpcCommand::BudgetSet {
                 session_cents,
                 daily_cents,
+                ..
             } => {
                 assert_eq!(session_cents, Some(5000));
                 assert_eq!(daily_cents, Some(20000));
@@ -421,6 +440,7 @@ mod tests {
     fn budget_extend_command_serialises_correctly() {
         let cmd = IpcCommand::BudgetExtend {
             additional_cents: 1000,
+            provider: None,
         };
         let json = serde_json::to_string(&cmd).expect("serialise");
         assert!(json.contains("BudgetExtend"));
@@ -428,7 +448,9 @@ mod tests {
 
         let roundtrip: IpcCommand = serde_json::from_str(&json).expect("deserialise");
         match roundtrip {
-            IpcCommand::BudgetExtend { additional_cents } => {
+            IpcCommand::BudgetExtend {
+                additional_cents, ..
+            } => {
                 assert_eq!(additional_cents, 1000);
             }
             other => panic!("unexpected: {other:?}"),
@@ -437,12 +459,15 @@ mod tests {
 
     #[test]
     fn budget_reset_command_serialises_correctly() {
-        let cmd = IpcCommand::BudgetReset;
+        let cmd = IpcCommand::BudgetReset {
+            provider: None,
+            daily: false,
+        };
         let json = serde_json::to_string(&cmd).expect("serialise");
         assert!(json.contains("BudgetReset"));
 
         let roundtrip: IpcCommand = serde_json::from_str(&json).expect("deserialise");
-        assert!(matches!(roundtrip, IpcCommand::BudgetReset));
+        assert!(matches!(roundtrip, IpcCommand::BudgetReset { .. }));
     }
 
     #[test]
@@ -758,6 +783,7 @@ mod tests {
             command: IpcCommand::BudgetSet {
                 session_cents: Some(100),
                 daily_cents: None,
+                provider: None,
             },
             auth_token: None,
         };

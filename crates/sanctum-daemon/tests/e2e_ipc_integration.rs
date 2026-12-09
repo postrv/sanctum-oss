@@ -11,15 +11,10 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::{fs, thread};
 
 use sanctum_types::ipc::{IpcCommand, IpcMessage, IpcResponse};
-
-/// Global counter to ensure each `DaemonProcess::start()` gets a unique home dir,
-/// even when tests run in parallel within the same process.
-static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ============================================================
 // Platform-conditional path construction
@@ -41,62 +36,24 @@ fn platform_paths(home: &Path) -> (PathBuf, PathBuf) {
 }
 
 // ============================================================
-// Stale test directory cleanup
-// ============================================================
-
-/// Clean up stale `/tmp/sd-e2e-*` directories from previous test runs whose
-/// owning process is no longer alive.
-fn cleanup_stale_test_dirs() {
-    let Ok(entries) = fs::read_dir("/tmp") else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.starts_with("sd-e2e-") {
-            continue;
-        }
-        // Extract PID from directory name: sd-e2e-<PID>-<suffix>
-        let parts: Vec<&str> = name_str.splitn(4, '-').collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let Ok(pid) = parts[2].parse::<i32>() else {
-            continue;
-        };
-        // Check if the process is still alive
-        let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
-        if !alive {
-            let path = entry.path();
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
-}
-
-// ============================================================
 // Daemon process wrapper
 // ============================================================
 
 struct DaemonProcess {
     child: Option<Child>,
-    home_dir: PathBuf,
+    _home_dir: tempfile::TempDir,
     data_dir: PathBuf,
-    _config_dir: PathBuf,
 }
 
 impl DaemonProcess {
     fn start() -> Self {
-        // Clean up stale directories from previous (possibly killed) runs
-        cleanup_stale_test_dirs();
-
-        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let test_id = format!("sd-e2e-{}-{seq}", std::process::id());
-        let home = PathBuf::from(format!("/tmp/{test_id}"));
-        fs::create_dir_all(&home).expect("create test home dir");
-
-        let (data_dir, config_dir) = platform_paths(&home);
+        // Keep the Unix socket path below the platform length limit.
+        let temp = tempfile::Builder::new()
+            .prefix("sd-")
+            .tempdir_in("/tmp")
+            .expect("test home");
+        let home = temp.path();
+        let (data_dir, config_dir) = platform_paths(home);
         fs::create_dir_all(&data_dir).expect("create data dir");
         fs::create_dir_all(&config_dir).expect("create config dir");
 
@@ -118,11 +75,12 @@ watch_npm = false
         .expect("write config");
 
         // Find the daemon binary
-        let daemon_bin = find_daemon_binary();
+        let daemon_bin = Path::new(env!("CARGO_BIN_EXE_sanctum-daemon"));
 
-        let child = Command::new(&daemon_bin)
+        let child = Command::new(daemon_bin)
             .arg("start")
-            .env("HOME", &home)
+            .current_dir(home)
+            .env("HOME", home)
             // Override XDG dirs on Linux to point to our test home
             .env("XDG_DATA_HOME", home.join(".local/share"))
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -150,9 +108,8 @@ watch_npm = false
 
         Self {
             child: Some(child),
-            home_dir: home,
+            _home_dir: temp,
             data_dir,
-            _config_dir: config_dir,
         }
     }
 
@@ -204,7 +161,6 @@ impl Drop for DaemonProcess {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = fs::remove_dir_all(&self.home_dir);
     }
 }
 
@@ -236,32 +192,6 @@ fn read_response_raw(stream: &mut UnixStream) -> IpcResponse {
     let mut payload = vec![0u8; resp_len];
     stream.read_exact(&mut payload).expect("read payload");
     serde_json::from_slice(&payload).expect("deserialise IpcResponse")
-}
-
-// ============================================================
-// Binary discovery
-// ============================================================
-
-fn find_daemon_binary() -> PathBuf {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let workspace_root = Path::new(manifest_dir)
-        .parent()
-        .expect("parent of manifest dir")
-        .parent()
-        .expect("workspace root");
-
-    for profile in &["debug", "release"] {
-        let candidate = workspace_root.join(format!("target/{profile}/sanctum-daemon"));
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-
-    panic!(
-        "sanctum-daemon binary not found. Run `cargo build -p sanctum-daemon` first.\n\
-         Searched in: {}/target/{{debug,release}}/sanctum-daemon",
-        workspace_root.display()
-    );
 }
 
 // ============================================================
@@ -304,10 +234,15 @@ fn test_budget_recording_and_query() {
     // Record some usage
     let record_msg = IpcMessage {
         command: IpcCommand::RecordUsage {
+            usage_id: None,
             provider: "anthropic".to_string(),
             model: "claude-sonnet-4-6".to_string(),
             input_tokens: 1000,
             output_tokens: 500,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            cache_read_tokens: 0,
+            thinking_tokens: 0,
         },
         auth_token: Some(token),
     };
@@ -394,6 +329,7 @@ fn test_unauthenticated_command_rejected() {
         command: IpcCommand::BudgetSet {
             session_cents: Some(100),
             daily_cents: None,
+            provider: None,
         },
         auth_token: None,
     };
@@ -413,6 +349,7 @@ fn test_unauthenticated_command_rejected() {
         command: IpcCommand::BudgetSet {
             session_cents: Some(100),
             daily_cents: None,
+            provider: None,
         },
         auth_token: Some("wrong-token".to_string()),
     };

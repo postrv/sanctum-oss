@@ -16,15 +16,28 @@ use std::time::Duration;
 use sanctum_types::config::NetworkConfig;
 use tokio::sync::mpsc;
 
-/// Estimated bytes per new outbound connection for exfiltration tracking.
+/// Fixed connection-burst heuristic fallback (bytes per new non-loopback
+/// outbound connection) used when only connection-table polling (`/proc/net/tcp`
+/// or `lsof`) is available.
 ///
-/// Since connection-level byte counts are not available from `/proc/net/tcp`
-/// snapshots or `lsof` output, each new connection is assigned a conservative
-/// fixed estimate. This catches high-connection-count exfiltration patterns
-/// (e.g., RAT beaconing). Precise byte-level tracking is deferred to eBPF
-/// integration (v0.5.0) or can be fed directly via `ExfiltrationTracker::record_bytes`
-/// from the proxy.
-const EXFIL_BYTES_PER_CONNECTION: u64 = 65_536; // 64 KB
+/// NOTE: `/proc/net/tcp` and `lsof` do NOT expose per-socket byte counters.
+/// This value is strictly a connection-burst estimate to catch high-frequency
+/// beaconing/fan-out patterns; actual byte-level exfiltration tracking requires
+/// feeding real transfer sizes directly into `ExfiltrationTracker::record_bytes`
+/// (e.g., from the proxy or an eBPF collector). Loopback destinations
+/// (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) are excluded from burst counting.
+const CONNECTION_BURST_ESTIMATE: u64 = 65_536; // 64 KB heuristic estimate
+
+/// Returns `true` if `ip` is a loopback address, including IPv4-mapped IPv6
+/// loopback addresses such as `::ffff:127.0.0.1`.
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
 
 /// A detected network event.
 #[derive(Debug, Clone)]
@@ -106,8 +119,9 @@ impl NetworkWatcher {
         let alive_clone = alive.clone();
 
         tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(Duration::from_secs(config.poll_interval_secs));
+            // Guard against poll_interval_secs == 0, which would panic in tokio::time::interval.
+            let poll_secs = config.poll_interval_secs.max(1);
+            let mut interval = tokio::time::interval(Duration::from_secs(poll_secs));
             let mut previous_connections: HashSet<ConnectionInfo> = HashSet::new();
             let mut exfil_tracker = exfiltration::ExfiltrationTracker::new(&config);
             // Counter for periodic cleanup of expired exfiltration entries.
@@ -119,7 +133,15 @@ impl NetworkWatcher {
                     break;
                 }
 
-                let current = collector::collect_connections().await;
+                let current = match collector::try_collect_connections().await {
+                    Ok(conns) => conns,
+                    Err(err) => {
+                        // Preserve `previous_connections` on collector failure/timeout
+                        // instead of wiping state and re-alerting on every existing socket.
+                        tracing::warn!(%err, "network connection collection failed — preserving previous snapshot");
+                        continue;
+                    }
+                };
 
                 // Find new connections (not in previous snapshot)
                 for conn in &current {
@@ -132,22 +154,22 @@ impl NetworkWatcher {
                             }
                         }
 
-                        // Feed exfiltration tracker: each new connection contributes
-                        // an estimated byte count. This is a heuristic — actual byte
-                        // tracking requires deeper OS integration (eBPF, /proc/net/dev).
-                        // The estimate is conservative: 64KB per new connection observed.
+                        // Feed connection-burst estimate to exfiltration tracker for
+                        // non-loopback destinations only.
                         let dest_ip = conn.remote_addr.ip();
-                        if let Some((alert, accumulated)) =
-                            exfil_tracker.record_bytes(dest_ip, EXFIL_BYTES_PER_CONNECTION)
-                        {
-                            let event = NetworkEvent::DataExfiltration {
-                                dest_ip,
-                                total_bytes: accumulated,
-                                alert,
-                            };
-                            if tx.send(event).await.is_err() {
-                                alive_clone.store(false, Ordering::Release);
-                                return;
+                        if !is_loopback_ip(dest_ip) {
+                            if let Some((alert, accumulated)) =
+                                exfil_tracker.record_bytes(dest_ip, CONNECTION_BURST_ESTIMATE)
+                            {
+                                let event = NetworkEvent::DataExfiltration {
+                                    dest_ip,
+                                    total_bytes: accumulated,
+                                    alert,
+                                };
+                                if tx.send(event).await.is_err() {
+                                    alive_clone.store(false, Ordering::Release);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -234,5 +256,28 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(3)).await;
         // Just verify it didn't panic -- the is_alive state depends on
         // whether a connection was found to trigger a send failure
+    }
+
+    #[tokio::test]
+    async fn network_watcher_guards_zero_poll_interval() {
+        let config = NetworkConfig {
+            poll_interval_secs: 0,
+            ..NetworkConfig::default()
+        };
+        let (tx, _rx) = mpsc::channel(16);
+        let watcher = NetworkWatcher::start(config, tx);
+        assert!(watcher.is_alive());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        watcher.stop();
+    }
+
+    #[test]
+    fn loopback_ip_detection_includes_v4_v6_and_mapped() {
+        assert!(is_loopback_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_loopback_ip("127.0.0.42".parse().unwrap()));
+        assert!(is_loopback_ip("::1".parse().unwrap()));
+        assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_loopback_ip("93.184.216.34".parse().unwrap()));
+        assert!(!is_loopback_ip("2001:db8::1".parse().unwrap()));
     }
 }

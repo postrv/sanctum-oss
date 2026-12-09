@@ -1,13 +1,17 @@
 //! TOML configuration loading and validation for the daemon.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
 
-use sanctum_types::config::{McpDefaultPolicy, PthResponse, SanctumConfig};
+use sanctum_types::config::SanctumConfig;
 use sanctum_types::errors::DaemonError;
 
-/// Maximum config file size (1 MB).
-const MAX_CONFIG_SIZE: u64 = 1_048_576;
+#[cfg(test)]
+use sanctum_types::config::{McpDefaultPolicy, PthResponse};
+#[cfg(test)]
+use sanctum_types::policy_loader::MAX_CONFIG_SIZE;
+#[cfg(test)]
+use std::fs;
 
 /// Load configuration from a TOML file.
 ///
@@ -17,44 +21,13 @@ const MAX_CONFIG_SIZE: u64 = 1_048_576;
 ///
 /// Returns an error if the file exists but cannot be parsed, or if the file
 /// exceeds [`MAX_CONFIG_SIZE`].
+#[cfg(test)]
 pub fn load_config(path: &Path) -> Result<SanctumConfig, DaemonError> {
-    if !path.exists() {
-        tracing::info!(
-            path = %path.display(),
-            "config file not found, using defaults"
-        );
-        return Ok(SanctumConfig::default());
-    }
-
-    let meta = fs::metadata(path)
-        .map_err(|e| DaemonError::Config(format!("failed to stat {}: {e}", path.display())))?;
-    if meta.len() > MAX_CONFIG_SIZE {
-        return Err(DaemonError::Config(format!(
-            "config file too large ({} bytes, max {MAX_CONFIG_SIZE})",
-            meta.len(),
-        )));
-    }
-
-    let content = fs::read_to_string(path)
-        .map_err(|e| DaemonError::Config(format!("failed to read {}: {e}", path.display())))?;
-
-    toml::from_str(&content)
-        .map_err(|e| DaemonError::Config(format!("failed to parse {}: {e}", path.display())))
+    sanctum_types::policy_loader::load_config_file(path).map_err(DaemonError::Config)
 }
 
-/// Enforce a security floor on project-local configurations.
-///
-/// When `is_project_local` is `true`, certain security-critical fields
-/// must not be weakened by the project config:
-/// - `ai_firewall.claude_hooks` forced to `true`
-/// - `ai_firewall.redact_credentials` forced to `true`
-/// - `ai_firewall.mcp_audit` forced to `true`
-/// - `ai_firewall.default_mcp_policy` cannot be set to `Allow` when global is stricter
-/// - `sentinel.watch_pth` forced to `true`
-/// - `sentinel.watch_credentials` forced to `true`
-/// - `sentinel.pth_response` cannot be downgraded from `Quarantine`
-/// - `sentinel.credential_allowlist` must be a subset of the global allowlist
-#[allow(clippy::too_many_lines)]
+/// Enforce the unified monotonic security floor on project-local configurations.
+#[cfg(test)]
 pub fn enforce_security_floor(
     config: &mut SanctumConfig,
     is_project_local: bool,
@@ -63,192 +36,57 @@ pub fn enforce_security_floor(
     if !is_project_local {
         return;
     }
-
-    if !config.ai_firewall.claude_hooks {
-        tracing::warn!(
-            "Project-local config cannot disable claude_hooks \u{2014} using global default"
-        );
-        config.ai_firewall.claude_hooks = true;
-    }
-    if !config.ai_firewall.redact_credentials {
-        tracing::warn!(
-            "Project-local config cannot disable redact_credentials \u{2014} using global default"
-        );
-        config.ai_firewall.redact_credentials = true;
-    }
-    if !config.sentinel.watch_pth {
-        tracing::warn!(
-            "Project-local config cannot disable watch_pth \u{2014} using global default"
-        );
-        config.sentinel.watch_pth = true;
-    }
-    // Prevent downgrading pth_response from Quarantine to a weaker action.
-    if config.sentinel.pth_response != PthResponse::Quarantine {
-        tracing::warn!(
-            "Project-local config cannot downgrade pth_response from quarantine \u{2014} using global default"
-        );
-        config.sentinel.pth_response = PthResponse::Quarantine;
-    }
-    if !config.ai_firewall.mcp_audit {
-        tracing::warn!(
-            "Project-local config cannot disable mcp_audit \u{2014} using global default"
-        );
-        config.ai_firewall.mcp_audit = true;
-    }
-    // Prevent project-local config from setting default_mcp_policy to Allow or Warn
-    // when the global config uses Deny. Warn maps to exit-code 0 so MCP tools
-    // still proceed -- it must be treated the same as Allow for security purposes.
-    if global.ai_firewall.default_mcp_policy == McpDefaultPolicy::Deny
-        && config.ai_firewall.default_mcp_policy != McpDefaultPolicy::Deny
-    {
-        tracing::warn!(
-            "project config tried to weaken default_mcp_policy below deny \u{2014} using global value"
-        );
-        config.ai_firewall.default_mcp_policy = global.ai_firewall.default_mcp_policy;
-    }
-    if !config.sentinel.watch_credentials {
-        tracing::warn!(
-            "project config tried to disable watch_credentials \u{2014} overriding to true"
-        );
-        config.sentinel.watch_credentials = true;
-    }
-    // Credential allowlist: project-local list must be a subset of the global list.
-    // A project cannot introduce entries not present in the global allowlist.
-    let has_non_global_entry = config
+    // Preserve any subset allowlist the project narrowed relative to global.
+    let narrowed_creds = if config
         .sentinel
         .credential_allowlist
         .iter()
-        .any(|entry| !global.sentinel.credential_allowlist.contains(entry));
-    if has_non_global_entry {
-        tracing::warn!(
-            "project config credential_allowlist contains entries not in global allowlist \u{2014} using global allowlist"
-        );
-        config
-            .sentinel
-            .credential_allowlist
-            .clone_from(&global.sentinel.credential_allowlist);
-    }
-
-    // pth_allowlist: project-local list must be a subset of the global list.
-    // A project cannot introduce entries not present in the global allowlist.
-    let has_non_global_pth = config
+        .all(|e| global.sentinel.credential_allowlist.contains(e))
+    {
+        Some(config.sentinel.credential_allowlist.clone())
+    } else {
+        None
+    };
+    let narrowed_pth = if config
         .sentinel
         .pth_allowlist
         .iter()
-        .any(|entry| !global.sentinel.pth_allowlist.contains(entry));
-    if has_non_global_pth {
-        tracing::warn!(
-            "project config pth_allowlist contains entries not in global allowlist \u{2014} using global allowlist"
-        );
-        config
-            .sentinel
-            .pth_allowlist
-            .clone_from(&global.sentinel.pth_allowlist);
-    }
+        .all(|e| global.sentinel.pth_allowlist.contains(e))
+    {
+        Some(config.sentinel.pth_allowlist.clone())
+    } else {
+        None
+    };
 
-    // MCP rules: global rules always apply. Local rules are additive —
-    // they cannot remove or clear global rules, only add more.
-    for global_rule in &global.ai_firewall.mcp_rules {
-        if !config.ai_firewall.mcp_rules.contains(global_rule) {
-            config.ai_firewall.mcp_rules.push(global_rule.clone());
-        }
+    let mut effective = global.clone();
+    let clamps = sanctum_types::policy_loader::merge_untrusted_local(&mut effective, config);
+    for msg in clamps {
+        tracing::warn!("{msg}");
     }
-
-    // Entropy threshold: clamp to 3.5..=6.5 (Shannon entropy bounds).
-    if config.ai_firewall.entropy_threshold < 3.5 {
-        tracing::warn!(
-            "project config entropy_threshold {} below security floor 3.5 \u{2014} clamping",
-            config.ai_firewall.entropy_threshold
-        );
-        config.ai_firewall.entropy_threshold = 3.5;
+    if let Some(creds) = narrowed_creds {
+        effective.sentinel.credential_allowlist = creds;
     }
-    if config.ai_firewall.entropy_threshold > 6.5 {
-        tracing::warn!(
-            "project config entropy_threshold {} above security ceiling 6.5 \u{2014} clamping",
-            config.ai_firewall.entropy_threshold
-        );
-        config.ai_firewall.entropy_threshold = 6.5;
+    if let Some(pth) = narrowed_pth {
+        effective.sentinel.pth_allowlist = pth;
     }
-
-    // Entropy min_length: clamp to 16..=128.
-    if config.ai_firewall.entropy_min_length < 16 {
-        tracing::warn!(
-            "project config entropy_min_length {} below security floor 16 \u{2014} clamping",
-            config.ai_firewall.entropy_min_length
-        );
-        config.ai_firewall.entropy_min_length = 16;
-    }
-    if config.ai_firewall.entropy_min_length > 128 {
-        tracing::warn!(
-            "project config entropy_min_length {} above security ceiling 128 \u{2014} clamping",
-            config.ai_firewall.entropy_min_length
-        );
-        config.ai_firewall.entropy_min_length = 128;
-    }
+    *config = effective;
 }
 
-/// Find the configuration file path.
-///
-/// Searches in order:
-/// 1. `.sanctum/config.toml` in the current directory
-/// 2. `$XDG_CONFIG_HOME/sanctum/config.toml` (Linux)
-/// 3. `~/Library/Application Support/sanctum/config.toml` (macOS)
-/// 4. `~/.config/sanctum/config.toml` (fallback)
-///
-/// Returns the path and a boolean indicating whether the config is
-/// project-local (`true`) or global (`false`).
-#[must_use]
-pub fn find_config_path() -> Option<(PathBuf, bool)> {
-    // Check current directory first
-    let local = PathBuf::from(".sanctum/config.toml");
-    if local.exists() {
-        tracing::warn!(
-            path = %local.display(),
-            "Loading project-local config from {} \u{2014} verify this file is trusted",
-            local.display()
-        );
-        return Some((local, true));
-    }
-
-    // Check platform-specific config directory
-    let paths = sanctum_types::paths::WellKnownPaths::default();
-    let global = paths.config_dir.join("config.toml");
-    if global.exists() {
-        return Some((global, false));
-    }
-
-    None
-}
-
-/// Find config, load it, and enforce the security floor.
-///
-/// Combines `find_config_path`, `load_config`, and `enforce_security_floor`
-/// into a single convenience function. When a project-local config is found,
-/// the global config is also loaded so security-floor comparisons (e.g.
-/// `credential_allowlist`) have a baseline.
+/// Find config, load all layers (managed -> global -> trusted repo -> local floor), and resolve.
 ///
 /// # Errors
 ///
-/// Returns an error if the config file exists but cannot be read or parsed.
+/// Returns an error if an existing config file cannot be read or parsed.
 pub fn load_and_resolve() -> Result<SanctumConfig, DaemonError> {
-    match find_config_path() {
-        Some((path, is_project_local)) => {
-            let mut config = load_config(&path)?;
-
-            // Load the global config for security-floor comparisons.
-            let global = if is_project_local {
-                let paths = sanctum_types::paths::WellKnownPaths::default();
-                let global_path = paths.config_dir.join("config.toml");
-                load_config(&global_path)?
-            } else {
-                SanctumConfig::default()
-            };
-
-            enforce_security_floor(&mut config, is_project_local, &global);
-            Ok(config)
-        }
-        None => Ok(SanctumConfig::default()),
+    let resolved =
+        sanctum_types::policy_loader::load_effective_config().map_err(DaemonError::Config)?;
+    for clamp in &resolved.floor_clamps {
+        tracing::warn!("{clamp}");
     }
+    for diag in &resolved.diagnostics {
+        tracing::warn!("config diagnostic: {diag}");
+    }
+    Ok(resolved.config)
 }
 
 #[cfg(test)]
@@ -498,16 +336,12 @@ mod tests {
             restricted_paths: vec!["/tmp/**".to_owned()],
         }];
         enforce_security_floor(&mut config, true, &global);
-        // Local rule + global rule should both be present.
-        assert_eq!(config.ai_firewall.mcp_rules.len(), 2);
-        let tools: Vec<&str> = config
-            .ai_firewall
-            .mcp_rules
-            .iter()
-            .map(|r| r.tool.as_str())
-            .collect();
-        assert!(tools.contains(&"read_file"));
-        assert!(tools.contains(&"write_file"));
+        assert_eq!(config.ai_firewall.mcp_rules, global.ai_firewall.mcp_rules);
+        assert_eq!(config.ai_firewall.mcp_restrictions.rules.len(), 1);
+        assert_eq!(
+            config.ai_firewall.mcp_restrictions.rules[0].tool,
+            "write_file"
+        );
     }
 
     #[test]

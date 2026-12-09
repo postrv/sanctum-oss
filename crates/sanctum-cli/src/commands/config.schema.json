@@ -1,0 +1,531 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sanctum.dev/schemas/config.v2.json",
+  "title": "Sanctum Policy Configuration (v2)",
+  "description": "Editor schema for a single TOML policy layer. Run sanctum config validate to check CEL expressions, secret regular expressions, currency parsing, cross-field constraints and the effective policy after layering. Numeric settings with runtime clamps accept values outside the effective range.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "config_version": {"type": "integer", "enum": [1, 2], "description": "Optional configuration format version."},
+    "profile": {
+      "$ref": "#/$defs/SecurityProfile",
+      "default": "balanced",
+      "description": "The loader applies this posture to each policy layer after parsing its explicit settings."
+    },
+    "fail_mode": {"$ref": "#/$defs/FailModeConfig"},
+    "sentinel": {"$ref": "#/$defs/SentinelConfig"},
+    "ai_firewall": {"$ref": "#/$defs/AiFirewallConfig"},
+    "secrets": {"$ref": "#/$defs/SecretsPolicyConfig"},
+    "paths": {"$ref": "#/$defs/PathsPolicyConfig"},
+    "packages": {"$ref": "#/$defs/PackagesPolicyConfig"},
+    "mcp": {"$ref": "#/$defs/McpPolicyV2Config"},
+    "rules": {"type": "array", "items": {"$ref": "#/$defs/PolicyRule"}},
+    "exceptions": {"type": "array", "items": {"$ref": "#/$defs/ScopedException"}},
+    "repos": {"type": "object", "additionalProperties": {"$ref": "#/$defs/RepoOverrideConfig"}},
+    "sandbox": {"$ref": "#/$defs/SandboxConfig"},
+    "budgets": {"$ref": "#/$defs/BudgetConfig"},
+    "proxy": {"$ref": "#/$defs/ProxyConfig"}
+  },
+  "$defs": {
+    "SecurityProfile": {"type": "string", "enum": ["audit", "balanced", "strict", "paranoid"]},
+    "PolicyAction": {"type": "string", "enum": ["allow", "log", "warn", "ask", "redact", "block", "quarantine"]},
+    "FailModeConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "on_config_error": {"$ref": "#/$defs/PolicyAction", "default": "block"},
+        "on_parse_error": {"$ref": "#/$defs/PolicyAction", "default": "block"},
+        "on_registry_timeout": {"$ref": "#/$defs/PolicyAction", "default": "ask"},
+        "on_registry_error": {"$ref": "#/$defs/PolicyAction", "default": "ask"},
+        "on_daemon_unavailable": {"$ref": "#/$defs/PolicyAction", "default": "warn"},
+        "on_sandbox_unavailable": {"$ref": "#/$defs/PolicyAction", "default": "block"},
+        "on_oversized_file": {"$ref": "#/$defs/PolicyAction", "default": "quarantine"},
+        "on_cel_error": {"$ref": "#/$defs/PolicyAction", "default": "block"}
+      }
+    },
+    "ListModifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "add": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "exclude": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      }
+    },
+    "CustomSecretPattern": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "name": {"type": "string"},
+        "regex": {"type": "string"},
+        "action": {"$ref": "#/$defs/PolicyAction", "default": "block"}
+      },
+      "required": ["id", "name", "regex"]
+    },
+    "SecretsPolicyConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action_on_write": {"$ref": "#/$defs/PolicyAction"},
+        "action_on_bash": {"$ref": "#/$defs/PolicyAction"},
+        "action_on_mcp_args": {"$ref": "#/$defs/PolicyAction"},
+        "action_on_proxy_egress": {"$ref": "#/$defs/PolicyAction"},
+        "homoglyph_action": {"$ref": "#/$defs/PolicyAction"},
+        "custom_patterns": {"type": "array", "items": {"$ref": "#/$defs/CustomSecretPattern"}}
+      }
+    },
+    "PathsPolicyConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sensitive_read": {"$ref": "#/$defs/ListModifier"},
+        "protected_write": {"$ref": "#/$defs/ListModifier"},
+        "sensitive_env_vars": {"$ref": "#/$defs/ListModifier"}
+      }
+    },
+    "PrivateRegistryConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ecosystem": {
+          "type": "string",
+          "enum": ["npm", "pypi", "cargo", "go"]
+        },
+        "scope": {"type": "string"},
+        "url": {"type": "string"}
+      },
+      "required": ["ecosystem", "url"]
+    },
+    "PackagesPolicyConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min_age_hours": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807, "default": 0},
+        "action_on_new_package": {"$ref": "#/$defs/PolicyAction"},
+        "action_on_missing_package": {"$ref": "#/$defs/PolicyAction"},
+        "action_on_install_scripts": {"$ref": "#/$defs/PolicyAction"},
+        "action_on_typosquat": {"$ref": "#/$defs/PolicyAction"},
+        "action_on_malicious": {"$ref": "#/$defs/PolicyAction", "default": "block"},
+        "action_on_vulnerability": {"$ref": "#/$defs/PolicyAction", "default": "warn"},
+        "check_osv_advisories": {"type": "boolean", "default": true},
+        "registry_proxy": {"type": "boolean", "default": false},
+        "cache_ttl_secs": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "private_registries": {"type": "array", "items": {"$ref": "#/$defs/PrivateRegistryConfig"}}
+      }
+    },
+    "McpServerPolicyConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow_tools": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "deny_tools": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "restricted_paths": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "skip_path_keys": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      }
+    },
+    "McpPolicyV2Config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pin_schemas": {"const": false, "default": false},
+        "scan_arguments_for_secrets": {"type": "boolean"},
+        "scan_outputs_for_injection": {"$ref": "#/$defs/PolicyAction", "default": "allow"},
+        "servers": {"type": "object", "additionalProperties": {"$ref": "#/$defs/McpServerPolicyConfig"}}
+      }
+    },
+    "RuleScope": {"type": "string", "enum": ["all", "bash", "read", "write", "mcp", "package", "network", "proxy"]},
+    "PolicyRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "pattern": "\\S"},
+        "scope": {"$ref": "#/$defs/RuleScope", "default": "all"},
+        "when": {"type": "string", "pattern": "\\S"},
+        "action": {"$ref": "#/$defs/PolicyAction", "default": "block"},
+        "message": {"type": "string"}
+      },
+      "required": ["id", "when"]
+    },
+    "ScopedException": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "rule_id": {"type": "string"},
+        "package": {"type": "string"},
+        "path": {"type": "string"},
+        "tool": {"type": "string"},
+        "repo": {"type": "string"},
+        "expires_at": {"type": "string", "format": "date-time"},
+        "reason": {"type": "string"}
+      },
+      "required": ["id", "reason"]
+    },
+    "RepoOverrideConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profile": {"$ref": "#/$defs/SecurityProfile"},
+        "mcp_allow_tools": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "package_allowlist": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "sensitive_read_exclude": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      }
+    },
+    "SandboxBackend": {"type": "string", "enum": ["nono"]},
+    "SandboxConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "backend": {"$ref": "#/$defs/SandboxBackend"},
+        "fail_closed": {"type": "boolean"},
+        "profile": {"type": "string"},
+        "allow_network_hosts": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "extra_read_paths": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "extra_write_paths": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      }
+    },
+    "ProxyMode": {"type": "string", "enum": ["mitm", "gateway", "both"]},
+    "CustomProxyHost": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {"type": "string"},
+        "dialect": {"type": "string", "enum": ["openai", "openai_responses", "anthropic", "google"], "default": "openai"},
+        "allow_private_ip": {"type": "boolean"}
+      },
+      "required": ["provider"]
+    },
+    "CustomModelPricing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "input_per_million_usd": {"type": "number", "minimum": 0},
+        "output_per_million_usd": {"type": "number", "minimum": 0},
+        "cache_creation_per_million_usd": {"type": "number", "minimum": 0},
+        "cache_creation_1h_per_million_usd": {"type": "number", "minimum": 0},
+        "cache_read_per_million_usd": {"type": "number", "minimum": 0}
+      },
+      "required": ["input_per_million_usd", "output_per_million_usd"]
+    },
+    "PthResponse": {"type": "string", "enum": ["quarantine", "alert", "log"]},
+    "SentinelConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "watch_pth": {"type": "boolean"},
+        "watch_credentials": {"type": "boolean"},
+        "watch_network": {"type": "boolean"},
+        "watch_npm": {"type": "boolean"},
+        "pth_response": {"$ref": "#/$defs/PthResponse"},
+        "pth_allowlist": {"type": "array", "items": {"$ref": "#/$defs/PthAllowlistEntry"}},
+        "credential_allowlist": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "network": {"$ref": "#/$defs/NetworkConfig"},
+        "npm": {"$ref": "#/$defs/NpmConfig"},
+        "go": {"$ref": "#/$defs/GoConfig"},
+        "cargo": {"$ref": "#/$defs/CargoConfig"},
+        "pip": {"$ref": "#/$defs/PipConfig"},
+        "homebrew": {"$ref": "#/$defs/HomebrewConfig"},
+        "nuget": {"$ref": "#/$defs/NugetConfig"},
+        "maven": {"$ref": "#/$defs/MavenConfig"},
+        "gradle": {"$ref": "#/$defs/GradleConfig"}
+      }
+    },
+    "NpmConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "watch_lifecycle": {"type": "boolean"},
+        "ignore_scripts_warning": {"type": "boolean"},
+        "ignore_scripts_required": {"type": "boolean"},
+        "allowlist": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "project_dirs": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      }
+    },
+    "GoConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowlist": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "trusted_prefixes": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      }
+    },
+    "CargoConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"allowlist": {"type": "array", "items": {"type": "string"}}, "warn_build_scripts": {"type": "boolean"}}
+    },
+    "PipConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowlist": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "warn_source_installs": {"type": "boolean"},
+        "require_binary_only": {"type": "boolean"}
+      }
+    },
+    "HomebrewConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowlist": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "trusted_taps": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "warn_untrusted_taps": {"type": "boolean"},
+        "warn_no_quarantine": {"type": "boolean"},
+        "block_external_formula_installs": {"type": "boolean"},
+        "warn_brewfile": {"type": "boolean"}
+      }
+    },
+    "NugetConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowlist": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "trusted_sources": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "warn_implicit_restore": {"type": "boolean"}
+      }
+    },
+    "MavenConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowlist": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "trusted_prefixes": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "warn_wrapper_download": {"type": "boolean"}
+      }
+    },
+    "GradleConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowlist": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "trusted_prefixes": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "warn_dynamic_versions": {"type": "boolean"}
+      }
+    },
+    "DockerConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trusted_registries": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "warn_latest": {"type": "boolean"},
+        "warn_remote_add": {"type": "boolean"},
+        "warn_pipe_install": {"type": "boolean"}
+      }
+    },
+    "NetworkConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "poll_interval_secs": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "process_allowlist": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "destination_allowlist": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "destination_blocklist": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "safe_ports": {
+          "type": "array",
+          "items": {"type": "integer", "minimum": 0, "maximum": 65535}
+        },
+        "exfiltration_warn_bytes": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "exfiltration_block_bytes": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "exfiltration_window_secs": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "exfiltration_host_allowlist": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      }
+    },
+    "PthAllowlistEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"package": {"type": "string"}, "hash": {"type": "string"}},
+      "required": ["package", "hash"]
+    },
+    "McpDefaultPolicy": {"type": "string", "enum": ["allow", "warn", "ask", "deny"]},
+    "McpPolicyRuleConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"tool": {"type": "string"}, "restricted_paths": {"type": "array", "items": {"type": "string"}}},
+      "required": ["tool", "restricted_paths"]
+    },
+    "McpCelRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "expression": {"type": "string"},
+        "action": {"$ref": "#/$defs/CelRuleAction", "default": "deny"},
+        "message": {"type": "string"}
+      },
+      "required": ["expression"]
+    },
+    "CelRuleAction": {"type": "string", "enum": ["allow", "warn", "ask", "deny"]},
+    "McpRestrictions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rules": {"type": "array", "items": {"$ref": "#/$defs/McpPolicyRuleConfig"}},
+        "cel_rules": {"type": "array", "items": {"$ref": "#/$defs/McpCelRule"}}
+      }
+    },
+    "AiFirewallConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "redact_credentials": {"type": "boolean"},
+        "claude_hooks": {"type": "boolean"},
+        "mcp_audit": {"type": "boolean"},
+        "check_package_existence": {"type": "boolean"},
+        "package_check_timeout_ms": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "mcp_rules": {"type": "array", "items": {"$ref": "#/$defs/McpPolicyRuleConfig"}},
+        "default_mcp_policy": {"$ref": "#/$defs/McpDefaultPolicy"},
+        "mcp_cel_rules": {"type": "array", "items": {"$ref": "#/$defs/McpCelRule"}},
+        "mcp_restrictions": {"$ref": "#/$defs/McpRestrictions"},
+        "entropy_threshold": {"type": "number"},
+        "entropy_min_length": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "docker": {"$ref": "#/$defs/DockerConfig"}
+      }
+    },
+    "ProxyConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "mode": {"$ref": "#/$defs/ProxyMode"},
+        "listen_port": {"type": "integer", "minimum": 0, "maximum": 65535},
+        "enforce_budget": {"type": "boolean"},
+        "enforce_allowed_models": {"type": "boolean"},
+        "ca_validity_days": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "max_response_body_bytes": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "allow_blind_tunnel_ports": {
+          "type": "array",
+          "items": {"type": "integer", "minimum": 0, "maximum": 65535}
+        },
+        "idle_timeout_secs": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "upstream_timeout_secs": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "custom_hosts": {"type": "object", "additionalProperties": {"$ref": "#/$defs/CustomProxyHost"}}
+      }
+    },
+    "BudgetConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default_session": {"$ref": "#/$defs/BudgetAmount"},
+        "default_daily": {"$ref": "#/$defs/BudgetAmount"},
+        "total_daily": {"$ref": "#/$defs/BudgetAmount"},
+        "total_monthly": {"$ref": "#/$defs/BudgetAmount"},
+        "action_on_limit": {"type": "string", "enum": ["block", "warn", "log"], "default": "block"},
+        "alert_at_percent": {"type": "integer", "minimum": 0, "maximum": 255},
+        "providers": {"type": "object", "additionalProperties": {"$ref": "#/$defs/ProviderBudgetConfig"}},
+        "custom_pricing": {"type": "object", "additionalProperties": {"$ref": "#/$defs/CustomModelPricing"}}
+      }
+    },
+    "ProviderBudgetConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session": {"$ref": "#/$defs/BudgetAmount"},
+        "daily": {"$ref": "#/$defs/BudgetAmount"},
+        "allowed_models": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "base_url": {"type": "string"},
+        "api_format": {"type": "string", "enum": ["openai", "openai_responses", "anthropic", "google"]}
+      }
+    },
+    "BudgetAmount": {
+      "type": "string",
+      "description": "A finite non-negative USD amount, with an optional dollar sign. Sanctum checks the numeric range and rounds to cents.",
+      "examples": ["$50", "$0.25"]
+    }
+  }
+}

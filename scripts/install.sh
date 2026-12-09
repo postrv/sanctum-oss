@@ -2,83 +2,83 @@
 # Sanctum installer
 # Usage: curl -fsSL https://raw.githubusercontent.com/postrv/sanctum-oss/main/scripts/install.sh | sh
 #
-# This script downloads the latest Sanctum binary for your platform,
-# verifies its Sigstore signature, and installs it to /usr/local/bin.
+# Requires cosign and verifies the release workflow's signed checksum manifest.
+# SANCTUM_REQUIRE_COSIGN=0 permits checksum-only verification if cosign is absent.
 
-# SECURITY MODEL
-# ==============
-# This installer uses a two-layer verification approach:
-#
-# Layer 1 (mandatory): SHA-256 checksum verification
-#   - Downloads SHA256SUMS from the release artifacts
-#   - Verifies each binary against its expected hash
-#   - Protects against: download corruption, CDN tampering
-#
-# Layer 2 (optional): Sigstore signature verification
-#   - Uses cosign to verify keyless OIDC signatures
-#   - Certificate identity is bound to the GitHub Actions release workflow
-#   - Signatures are logged to the Rekor transparency log
-#   - Protects against: compromised release artifacts
-#   - Requires: cosign (https://docs.sigstore.dev/cosign/system_config/installation/)
-#
-# If cosign is not installed, the installer warns and continues with
-# checksum-only verification. This is sufficient for most threat models
-# but does not protect against a fully compromised GitHub release.
-
-set -e
+set -eu
 
 REPO="postrv/sanctum-oss"
 INSTALL_DIR="${SANCTUM_INSTALL_DIR:-/usr/local/bin}"
+_tmpdir=""
+
+cleanup() {
+    if [ -n "$_tmpdir" ] && [ -d "$_tmpdir" ]; then
+        rm -rf "$_tmpdir"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+need_cmd() {
+    if ! command -v "$1" > /dev/null 2>&1; then
+        err "need '$1' (command not found)"
+    fi
+}
+
+err() {
+    echo "error: $1" >&2
+    exit 1
+}
 
 main() {
     need_cmd curl
+    case "${SANCTUM_REQUIRE_COSIGN:-1}" in
+        1) need_cmd cosign ;;
+        0) ;;
+        *) err "SANCTUM_REQUIRE_COSIGN must be 0 or 1" ;;
+    esac
 
-    local _arch
     _arch="$(uname -m)"
-    local _os
     _os="$(uname -s)"
 
     case "$_os" in
         Linux)  _os="unknown-linux-gnu" ;;
         Darwin) _os="apple-darwin" ;;
-        *)
-            err "unsupported OS: $_os"
-            ;;
+        *)      err "unsupported OS: $_os" ;;
     esac
 
     case "$_arch" in
         x86_64|amd64) _arch="x86_64" ;;
         aarch64|arm64) _arch="aarch64" ;;
-        *)
-            err "unsupported architecture: $_arch"
-            ;;
+        *) err "unsupported architecture: $_arch" ;;
     esac
 
-    local _target="${_arch}-${_os}"
-    local _latest
-    _latest="$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name"' | head -1 | cut -d'"' -f4)"
-
+    _target="${_arch}-${_os}"
+    _latest="${SANCTUM_VERSION:-}"
     if [ -z "$_latest" ]; then
-        err "could not determine latest version"
+        _latest="$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name"' | head -1 | cut -d'"' -f4)"
     fi
+    case "$_latest" in
+        *[!A-Za-z0-9.-]*|'') err "invalid or missing release tag" ;;
+        v[0-9]*) ;;
+        *) err "expected a version tag beginning with v and a digit" ;;
+    esac
 
     echo "Installing sanctum ${_latest} for ${_target}..."
 
-    local _base_url="https://github.com/${REPO}/releases/download/${_latest}"
-    local _url="${_base_url}/sanctum-${_target}"
-    local _url_daemon="${_base_url}/sanctum-daemon-${_target}"
-    local _tmpdir
+    _base_url="https://github.com/${REPO}/releases/download/${_latest}"
+    _url="${_base_url}/sanctum-${_target}"
+    _url_daemon="${_base_url}/sanctum-daemon-${_target}"
     _tmpdir="$(mktemp -d)"
 
+    # Download binaries WITHOUT setting +x until all verification succeeds!
     curl --proto '=https' --tlsv1.2 -fsSL "${_url}" -o "${_tmpdir}/sanctum"
     curl --proto '=https' --tlsv1.2 -fsSL "${_url_daemon}" -o "${_tmpdir}/sanctum-daemon"
-    chmod +x "${_tmpdir}/sanctum" "${_tmpdir}/sanctum-daemon"
 
-    # Download SHA256SUMS and verify checksums (mandatory)
+    # Layer 1: Mandatory SHA-256 verification
     echo "Downloading checksums..."
     curl --proto '=https' --tlsv1.2 -fsSL "${_base_url}/SHA256SUMS" -o "${_tmpdir}/SHA256SUMS"
 
-    # Detect available sha256 tool
     if command -v sha256sum > /dev/null 2>&1; then
         _sha256cmd="sha256sum"
     elif command -v shasum > /dev/null 2>&1; then
@@ -87,11 +87,38 @@ main() {
         err "need 'sha256sum' or 'shasum' for checksum verification (command not found)"
     fi
 
+    if command -v cosign > /dev/null 2>&1; then
+        _bundle="${_tmpdir}/SHA256SUMS.sigstore.json"
+        _status="$(curl --proto '=https' --tlsv1.2 -sSL -w '%{http_code}' "${_base_url}/SHA256SUMS.sigstore.json" -o "$_bundle")" \
+            || err "could not download the release signature bundle"
+        case "$_status" in
+            200) ;;
+            404)
+                # These releases published detached Fulcio signatures and logged them to Rekor.
+                case "$_latest" in
+                    v0.1.0|v0.2.0|v0.2.2a|v0.3.0|v0.3.1|v0.4.0|v0.4.1|v0.4.2|v0.5.0) ;;
+                    *) err "release signature bundle is missing for ${_latest}" ;;
+                esac
+                curl --proto '=https' --tlsv1.2 -fsSL "${_base_url}/SHA256SUMS.sig" -o "${_tmpdir}/SHA256SUMS.sig"
+                curl --proto '=https' --tlsv1.2 -fsSL "${_base_url}/SHA256SUMS.cert" -o "${_tmpdir}/SHA256SUMS.cert"
+                cosign bundle create --artifact "${_tmpdir}/SHA256SUMS" \
+                    --signature "${_tmpdir}/SHA256SUMS.sig" --certificate "${_tmpdir}/SHA256SUMS.cert" \
+                    --rekor-url https://rekor.sigstore.dev --out "$_bundle" \
+                    || err "could not assemble the historical signature bundle with its Rekor entry for ${_latest}"
+                ;;
+            *) err "release signature bundle download returned HTTP ${_status}" ;;
+        esac
+        cosign verify-blob --bundle "$_bundle" \
+            --certificate-identity "https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${_latest}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${_tmpdir}/SHA256SUMS" || err "release manifest signature verification failed"
+    else
+        echo "warning: using the explicitly requested checksum-only installation" >&2
+    fi
+
     echo "Verifying checksums..."
-    # Extract expected checksums for our target binaries and verify
-    local _sanctum_hash _daemon_hash _actual_sanctum _actual_daemon
-    _sanctum_hash="$(grep "sanctum-${_target}\$" "${_tmpdir}/SHA256SUMS" | head -1 | awk '{print $1}')"
-    _daemon_hash="$(grep "sanctum-daemon-${_target}\$" "${_tmpdir}/SHA256SUMS" | head -1 | awk '{print $1}')"
+    _sanctum_hash="$(tr -d '\r' < "${_tmpdir}/SHA256SUMS" | awk -v f="sanctum-${_target}" '$2 == f || $2 == "*" f { print $1; exit }')"
+    _daemon_hash="$(tr -d '\r' < "${_tmpdir}/SHA256SUMS" | awk -v f="sanctum-daemon-${_target}" '$2 == f || $2 == "*" f { print $1; exit }')"
 
     if [ -z "$_sanctum_hash" ] || [ -z "$_daemon_hash" ]; then
         err "could not find checksums for ${_target} in SHA256SUMS"
@@ -108,78 +135,18 @@ main() {
     fi
     echo "Checksums verified."
 
-    # Download signature and certificate for Sigstore verification (both binaries)
-    local _sig_url="${_base_url}/sanctum-${_target}.sig"
-    local _cert_url="${_base_url}/sanctum-${_target}.cert"
-    local _sig_daemon_url="${_base_url}/sanctum-daemon-${_target}.sig"
-    local _cert_daemon_url="${_base_url}/sanctum-daemon-${_target}.cert"
-
-    curl --proto '=https' --tlsv1.2 -fsSL "$_sig_url" -o "${_tmpdir}/sanctum.sig" 2>/dev/null || true
-    curl --proto '=https' --tlsv1.2 -fsSL "$_cert_url" -o "${_tmpdir}/sanctum.cert" 2>/dev/null || true
-    curl --proto '=https' --tlsv1.2 -fsSL "$_sig_daemon_url" -o "${_tmpdir}/sanctum-daemon.sig" 2>/dev/null || true
-    curl --proto '=https' --tlsv1.2 -fsSL "$_cert_daemon_url" -o "${_tmpdir}/sanctum-daemon.cert" 2>/dev/null || true
-
-    # Verify Sigstore signatures if cosign is available (optional)
-    if command -v cosign > /dev/null 2>&1; then
-        # Verify sanctum binary
-        if [ -f "${_tmpdir}/sanctum.sig" ] && [ -f "${_tmpdir}/sanctum.cert" ]; then
-            echo "Verifying Sigstore signature for sanctum..."
-            if cosign verify-blob \
-                --signature "${_tmpdir}/sanctum.sig" \
-                --certificate "${_tmpdir}/sanctum.cert" \
-                --certificate-identity-regexp "^https://github\\.com/postrv/sanctum-oss/" \
-                --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-                "${_tmpdir}/sanctum"; then
-                echo "Signature verified for sanctum."
-            else
-                err "signature verification failed for sanctum -- binary may be tampered with"
-            fi
-        else
-            echo "warning: signature files not found for sanctum, skipping cosign verification" >&2
-        fi
-        # Verify sanctum-daemon binary
-        if [ -f "${_tmpdir}/sanctum-daemon.sig" ] && [ -f "${_tmpdir}/sanctum-daemon.cert" ]; then
-            echo "Verifying Sigstore signature for sanctum-daemon..."
-            if cosign verify-blob \
-                --signature "${_tmpdir}/sanctum-daemon.sig" \
-                --certificate "${_tmpdir}/sanctum-daemon.cert" \
-                --certificate-identity-regexp "^https://github\\.com/postrv/sanctum-oss/" \
-                --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-                "${_tmpdir}/sanctum-daemon"; then
-                echo "Signature verified for sanctum-daemon."
-            else
-                err "signature verification failed for sanctum-daemon -- binary may be tampered with"
-            fi
-        else
-            echo "warning: signature files not found for sanctum-daemon, skipping cosign verification" >&2
-        fi
-    else
-        echo "warning: cosign not installed, skipping signature verification" >&2
-        echo "  Install cosign: https://docs.sigstore.dev/cosign/system_config/installation/" >&2
-    fi
-
+    # Install binaries with executable permissions ONLY after verification succeeds
     install -m 755 "${_tmpdir}/sanctum" "${INSTALL_DIR}/sanctum"
     install -m 755 "${_tmpdir}/sanctum-daemon" "${INSTALL_DIR}/sanctum-daemon"
-    rm -rf "$_tmpdir"
 
     echo ""
     echo "Sanctum ${_latest} installed to ${INSTALL_DIR}/"
     echo ""
     echo "Next steps:"
-    echo "  sanctum init      # initialise in current directory"
-    echo "  sanctum status    # check daemon status"
+    echo "  sanctum init                 # initialise in current directory"
+    echo "  sanctum hooks install all    # install AI agent hooks"
+    echo "  sanctum status               # check daemon status"
     echo ""
-}
-
-need_cmd() {
-    if ! command -v "$1" > /dev/null 2>&1; then
-        err "need '$1' (command not found)"
-    fi
-}
-
-err() {
-    echo "error: $1" >&2
-    exit 1
 }
 
 main "$@"

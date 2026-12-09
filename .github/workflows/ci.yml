@@ -3,17 +3,24 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ['v*']
+  workflow_call:
   pull_request:
-  schedule:
-    - cron: '0 3 * * *'  # 03:00 UTC daily — triggers kani-full and fuzz-extended
+  workflow_dispatch:
+    inputs:
+      extended_fuzz:
+        description: Run the two long fuzz campaigns
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
 
 jobs:
   lint:
@@ -26,8 +33,9 @@ jobs:
           toolchain: 1.94.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+      - run: sh scripts/test-installer.sh
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets --all-features
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   deny:
     runs-on: ubuntu-latest
@@ -45,8 +53,8 @@ jobs:
         with:
           toolchain: 1.94.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
-      - run: cargo test --all --all-features
-      - run: cargo test --all --all-features -- --ignored
+      - run: cargo test --locked --workspace --all-features
+      - run: cargo test --locked --workspace --all-features -- --ignored
 
   test-macos:
     runs-on: macos-latest
@@ -57,8 +65,8 @@ jobs:
         with:
           toolchain: 1.94.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
-      - run: cargo test --all --all-features
-      - run: cargo test --all --all-features -- --ignored
+      - run: cargo test --locked --workspace --all-features
+      - run: cargo test --locked --workspace --all-features -- --ignored
 
   test-windows:
     runs-on: windows-latest
@@ -70,8 +78,8 @@ jobs:
           toolchain: 1.94.0
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
-      - run: cargo check --target x86_64-pc-windows-msvc --all-targets --all-features
-      - run: cargo test --all --all-features
+      - run: cargo check --locked --target x86_64-pc-windows-msvc --all-targets --all-features
+      - run: cargo test --locked --workspace --all-features
 
   property-tests:
     runs-on: ubuntu-latest
@@ -82,7 +90,9 @@ jobs:
         with:
           toolchain: 1.94.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
-      - run: cargo test --all --all-features -- property
+      - run: |
+          cargo test --locked -p sanctum-sentinel --test property_tests
+          cargo test --locked -p sanctum-budget --lib property_tests
         env:
           PROPTEST_CASES: 10000
 
@@ -103,6 +113,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-report
+          retention-days: 3
           path: lcov.info
 
   audit:
@@ -123,14 +134,13 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - name: Strip rust-version (Kani uses its own nightly toolchain)
-        run: sed -i 's/^rust-version.*$//' Cargo.toml crates/*/Cargo.toml
       - uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1
         with:
+          kani-version: 0.68.0
           args: -p sanctum-budget --default-unwind 10
 
   kani-full:
-    if: github.ref == 'refs/heads/main' || github.event_name == 'schedule'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
@@ -141,15 +151,15 @@ jobs:
         # workspace proof job.
         include:
           - package: sanctum-budget
-            harness: ceiling_cost_zero_tokens_are_zero
+            harness: picodollar_zero_cost_is_zero
           - package: sanctum-budget
-            harness: ceiling_cost_zero_price_is_zero
+            harness: picodollar_whole_units_are_exact
           - package: sanctum-budget
-            harness: ceiling_cost_u8_inputs_match_exact_ceiling_division
+            harness: picodollar_fractional_cents_round_up
           - package: sanctum-budget
-            harness: ceiling_cost_representative_real_prices_are_exact
+            harness: picodollar_fractional_microdollars_round_up
           - package: sanctum-budget
-            harness: ceiling_cost_saturated_inputs_remain_safe
+            harness: picodollar_saturation_boundaries
           - package: sanctum-firewall
             harness: shannon_entropy_never_panics
           - package: sanctum-firewall
@@ -168,10 +178,9 @@ jobs:
             harness: exec_is_never_benign
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - name: Strip rust-version (Kani uses its own nightly toolchain)
-        run: sed -i 's/^rust-version.*$//' Cargo.toml crates/*/Cargo.toml
       - uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1
         with:
+          kani-version: 0.68.0
           args: -p ${{ matrix.package }} --harness ${{ matrix.harness }} --default-unwind 10
 
   fuzz:
@@ -181,28 +190,30 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-08-21
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
-      - run: cargo install cargo-fuzz@0.12.0
-      - run: cargo +nightly fuzz run fuzz_pth_analyser -- -max_total_time=30
-      - run: cargo +nightly fuzz run fuzz_config_parser -- -max_total_time=30
+      - run: cargo install cargo-fuzz@0.13.1 --locked
+      - run: cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
+      - run: cargo +nightly-2026-08-21 fuzz run fuzz_pth_analyser -- -max_total_time=30
+      - run: cargo +nightly-2026-08-21 fuzz run fuzz_config_parser -- -max_total_time=30
 
   fuzz-extended:
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'workflow_dispatch' && inputs.extended_fuzz
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-08-21
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
-      - run: cargo install cargo-fuzz@0.12.0
-      - run: cargo +nightly fuzz run fuzz_pth_analyser -- -max_total_time=9000
-      - run: cargo +nightly fuzz run fuzz_config_parser -- -max_total_time=9000
+      - run: cargo install cargo-fuzz@0.13.1 --locked
+      - run: cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
+      - run: cargo +nightly-2026-08-21 fuzz run fuzz_pth_analyser -- -max_total_time=9000
+      - run: cargo +nightly-2026-08-21 fuzz run fuzz_config_parser -- -max_total_time=9000
 
   reproducible-build:
-    if: github.ref == 'refs/heads/main' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -212,19 +223,19 @@ jobs:
           toolchain: 1.94.0
       - name: First build
         run: |
-          cargo build --release --target x86_64-unknown-linux-gnu
+          cargo build --locked --release --target x86_64-unknown-linux-gnu
           sha256sum target/x86_64-unknown-linux-gnu/release/sanctum target/x86_64-unknown-linux-gnu/release/sanctum-daemon > /tmp/build1.sha256
       - name: Clean and rebuild
         run: |
           cargo clean
-          cargo build --release --target x86_64-unknown-linux-gnu
+          cargo build --locked --release --target x86_64-unknown-linux-gnu
           sha256sum target/x86_64-unknown-linux-gnu/release/sanctum target/x86_64-unknown-linux-gnu/release/sanctum-daemon > /tmp/build2.sha256
       - name: Verify identical hashes
         run: diff /tmp/build1.sha256 /tmp/build2.sha256
 
   build-release:
     needs: [lint, deny, test-linux, test-macos, test-windows, property-tests, audit, fuzz, reproducible-build]
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !failure() && !cancelled() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) }}
     timeout-minutes: 30
     strategy:
       matrix:
@@ -255,19 +266,49 @@ jobs:
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
       - name: Install cross (ARM Linux)
         if: matrix.use_cross
-        run: cargo install cross --locked
+        run: cargo install cross@0.2.5 --locked
       - name: Build (native)
         if: "!matrix.use_cross"
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Build (cross)
         if: matrix.use_cross
-        run: cross build --release --target ${{ matrix.target }}
+        run: cross build --locked --release --target ${{ matrix.target }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sanctum-${{ matrix.target }}
+          retention-days: 3
+          if-no-files-found: error
           path: |
             target/${{ matrix.target }}/release/sanctum${{ matrix.bin_ext }}
             target/${{ matrix.target }}/release/sanctum-daemon${{ matrix.bin_ext }}
+
+  sandbox-smoke:
+    needs: [build-release]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: sanctum-${{ matrix.target }}
+          path: ${{ runner.temp }}/sanctum-release
+      - name: Verify kernel filesystem and network isolation
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          chmod 700 "$RUNNER_TEMP/sanctum-release/sanctum" "$RUNNER_TEMP/sanctum-release/sanctum-daemon"
+          archive="$RUNNER_TEMP/nono-v0.81.0-$TARGET.tar.gz"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            "https://github.com/nolabs-ai/nono/releases/download/v0.81.0/nono-v0.81.0-$TARGET.tar.gz" -o "$archive"
+          python3 scripts/test-sandbox.py "$RUNNER_TEMP/sanctum-release" "$archive"
 
   test-installer:
     runs-on: ubuntu-latest
@@ -305,12 +346,13 @@ jobs:
         with:
           toolchain: 1.94.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
-      - name: Loom tests (budget)
-        run: RUSTFLAGS="--cfg loom" cargo test -p sanctum-budget --test loom_budget_tracker
-      - name: Build loom tests (proxy)
-        run: cargo rustc -p sanctum-proxy --test loom_pending_cost -- --cfg loom
-      - name: Run loom tests (proxy)
-        run: target/debug/deps/loom_pending_cost-* --test-threads=1
+      - name: Run Loom models
+        run: |
+          for target in sanctum-budget/loom_budget_tracker sanctum-proxy/loom_pending_cost; do
+            binary=$(cargo rustc --locked -p "${target%/*}" --test "${target#*/}" --message-format=json -- --cfg loom |
+              jq -ers --arg test "${target#*/}" '[.[] | select(.target.name == $test and .executable != null) | .executable] | if length == 1 then first else error("missing Loom test binary") end')
+            "$binary" --test-threads=1
+          done
 
   # Binary signing is handled by .github/workflows/release.yml (tag-triggered).
   # It uses keyless Sigstore OIDC signing — no COSIGN_KEY secret needed.

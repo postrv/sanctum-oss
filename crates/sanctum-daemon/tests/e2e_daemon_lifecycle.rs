@@ -101,7 +101,7 @@ fn e2e_quarantine_survives_restart() {
                 content_hash: format!("sha256:hash_{i}"),
                 creator_pid: None,
                 reason: format!("test reason {i}"),
-                quarantined_at: chrono::Utc::now(),
+                quarantined_at: time::OffsetDateTime::now_utc(),
             };
 
             quarantine
@@ -150,7 +150,7 @@ fn e2e_concurrent_quarantine_operations() {
             content_hash: content_hash(file_content.as_bytes()),
             creator_pid: None,
             reason: format!("reason {i}"),
-            quarantined_at: chrono::Utc::now(),
+            quarantined_at: time::OffsetDateTime::now_utc(),
         };
 
         let entry = quarantine

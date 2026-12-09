@@ -21,6 +21,7 @@ pub fn run(action: &EntropyAction) -> Result<(), CliError> {
     let path = default_allowlist_path();
     match action {
         EntropyAction::Allow { value } => run_allow(value.as_deref(), &path),
+        EntropyAction::Remove { hash } => run_remove(hash, &path),
         EntropyAction::List => run_list(&path),
         EntropyAction::Review => run_review(),
     }
@@ -147,11 +148,13 @@ fn run_allow(value: Option<&str>, path: &Path) -> Result<(), CliError> {
         }
         v.trim().to_string()
     } else {
+        use std::io::Read;
         let mut buf = String::new();
         std::io::stdin()
-            .read_line(&mut buf)
+            .take(16 * 1024)
+            .read_to_string(&mut buf)
             .map_err(|e| CliError::InvalidArgs(format!("failed to read from stdin: {e}")))?;
-        let trimmed = buf.trim().to_string();
+        let trimmed = buf.lines().next().unwrap_or("").trim().to_string();
         if trimmed.is_empty() {
             return Err(CliError::InvalidArgs(
                 "no value provided on stdin".to_string(),
@@ -177,6 +180,31 @@ fn run_allow(value: Option<&str>, path: &Path) -> Result<(), CliError> {
     #[allow(clippy::print_stdout)]
     {
         println!("Value added to the entropy allowlist.");
+    }
+    Ok(())
+}
+
+/// Remove an entry (by full hash or unique hash prefix) from the entropy allowlist.
+fn run_remove(hash_prefix: &str, path: &Path) -> Result<(), CliError> {
+    let prefix = hash_prefix.trim().to_ascii_lowercase();
+    if prefix.len() < 8 {
+        return Err(CliError::InvalidArgs(
+            "hash prefix must be at least 8 hex characters".to_string(),
+        ));
+    }
+    let mut entries = read_allowlist(path)?;
+    let before = entries.len();
+    entries.retain(|e| !e.to_ascii_lowercase().starts_with(&prefix));
+    let removed = before.saturating_sub(entries.len());
+    if removed == 0 {
+        return Err(CliError::InvalidArgs(format!(
+            "no entropy allowlist entry matching '{prefix}'"
+        )));
+    }
+    write_allowlist(&entries, path)?;
+    #[allow(clippy::print_stdout)]
+    {
+        println!("Removed {removed} entry(ies) from the entropy allowlist.");
     }
     Ok(())
 }
@@ -224,7 +252,7 @@ fn run_review() -> Result<(), CliError> {
                 {
                     println!(
                         "[{}] {:?} - {}",
-                        event.timestamp.format("%Y-%m-%d %H:%M:%S"),
+                        sanctum_types::threat::timestamp_utc(event.timestamp),
                         event.level,
                         event.description
                     );

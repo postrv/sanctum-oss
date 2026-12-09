@@ -164,11 +164,12 @@ alert_at_percent = 75
         // Replace watch_npm = false with true since we detected an npm project
         default_config = default_config.replace("watch_npm = false", "watch_npm = true");
         default_config.push_str(
-            r"
+            r#"
 [sentinel.npm]
 watch_lifecycle = true
 ignore_scripts_warning = true
-",
+project_dirs = ["."]
+"#,
         );
     }
 
@@ -193,6 +194,8 @@ ignore_scripts_warning = true
 fn detect_python() {
     let result = std::process::Command::new("python3")
         .args([
+            "-I",
+            "-S",
             "-c",
             "import site; print('\\n'.join(site.getsitepackages()))",
         ])
@@ -236,17 +239,11 @@ fn detect_npm(dir: &Path) {
 
 /// Detect nono (sandbox tool) and display version if found.
 fn detect_nono() {
-    let result = std::process::Command::new("which").arg("nono").output();
-
     #[allow(clippy::print_stdout)]
     {
-        match result {
-            Ok(output) if output.status.success() => {
-                let path = String::from_utf8_lossy(&output.stdout);
-                let path = path.trim();
-
-                // Try to get version
-                let version = std::process::Command::new("nono")
+        match crate::commands::find_in_path("nono") {
+            Some(path) => {
+                let version = std::process::Command::new(&path)
                     .arg("--version")
                     .output()
                     .ok()
@@ -254,12 +251,12 @@ fn detect_nono() {
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
                 match version {
-                    Some(v) => println!("nono: {v} ({path})"),
-                    None => println!("nono: found at {path}"),
+                    Some(v) => println!("nono: {v} ({})", path.display()),
+                    None => println!("nono: found at {}", path.display()),
                 }
             }
-            _ => {
-                println!("nono: not found (sandbox not available)");
+            None => {
+                println!("nono: not found (optional — install https://nono.sh for OS sandboxing)");
             }
         }
         println!();
@@ -268,9 +265,8 @@ fn detect_nono() {
 
 /// Detect Claude Code by checking for `~/.claude/` directory.
 fn detect_claude_code() {
-    let has_claude = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .is_some_and(|home| home.join(".claude").is_dir());
+    let has_claude =
+        crate::commands::user_home_dir().is_some_and(|home| home.join(".claude").is_dir());
 
     #[allow(clippy::print_stdout)]
     {
@@ -488,7 +484,7 @@ mod tests {
     fn init_shell_powershell_outputs_hook() {
         let shell = parse_shell("powershell").expect("should parse powershell");
         let hook = shell::generate_shell_hook(shell);
-        assert!(hook.contains("Start-Process"));
+        assert!(hook.contains("sanctum daemon start"));
         assert!(hook.contains("SANCTUM_ACTIVE"));
     }
 

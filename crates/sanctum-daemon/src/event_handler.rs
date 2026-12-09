@@ -25,18 +25,24 @@ const MAX_PTH_READ_SIZE: u64 = 1_048_576;
 
 /// Read a file with a bounded size limit, avoiding TOCTOU races.
 ///
-/// Opens the file and reads up to `max_size + 1` bytes via `Read::take()`.
-/// Returns `Ok(None)` if the file exceeds `max_size` bytes, `Ok(Some(content))`
-/// on success, or `Err` on I/O failure.
-fn bounded_read_file(path: &Path, max_size: u64) -> Result<Option<String>, std::io::Error> {
-    let file = std::fs::File::open(path)?;
-    let mut reader = file.take(max_size + 1);
+/// Returns `Ok(None)` if the file exceeds `max_size` bytes, `Ok(Some((raw_bytes, utf8_lossy)))`
+/// on success, or `Err` on I/O failure. Returning raw bytes ensures `content_hash(&raw_bytes)`
+/// matches the exact bytes hashed by `Quarantine::restore()` even for non-UTF-8 files.
+fn bounded_read_file(
+    path: &Path,
+    max_size: u64,
+) -> Result<Option<(Vec<u8>, String)>, std::io::Error> {
+    // Python follows links when loading these files. Inspect their regular-file
+    // target and let quarantine replace the original link when action is needed.
+    let file = sanctum_sentinel::open_regular_file(&path.canonicalize()?)?;
+    let mut reader = file.take(max_size.saturating_add(1));
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf)?;
     if buf.len() as u64 > max_size {
         return Ok(None);
     }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    let lossy = String::from_utf8_lossy(&buf).into_owned();
+    Ok(Some((buf, lossy)))
 }
 
 /// Check whether a path refers to a `sitecustomize.py` or `usercustomize.py` file.
@@ -65,7 +71,7 @@ pub fn handle_watch_event(
     match event.kind {
         WatchEventKind::Created | WatchEventKind::Modified => {
             if is_site_customize_file(&event.path) {
-                handle_site_customize_event(event, audit_path);
+                handle_site_customize_event(event, quarantine, config, audit_path);
             } else {
                 handle_pth_event(event, quarantine, config, audit_path);
             }
@@ -80,16 +86,52 @@ pub fn handle_watch_event(
 ///
 /// Performs a bounded read of the file, scans for critical keywords, and emits
 /// a `ThreatEvent` if suspicious patterns are found.
-fn handle_site_customize_event(event: &WatchEvent, audit_path: &Path) {
+#[allow(clippy::too_many_lines)]
+fn handle_site_customize_event(
+    event: &WatchEvent,
+    quarantine: &Quarantine,
+    config: &SanctumConfig,
+    audit_path: &Path,
+) {
     tracing::info!(path = %event.path.display(), "detected sitecustomize/usercustomize change");
 
-    let content = match bounded_read_file(&event.path, MAX_PTH_READ_SIZE) {
-        Ok(Some(c)) => c,
+    let (raw_bytes, content) = match bounded_read_file(&event.path, MAX_PTH_READ_SIZE) {
+        Ok(Some(pair)) => pair,
         Ok(None) => {
-            tracing::warn!(
+            tracing::error!(
                 path = %event.path.display(),
-                "sitecustomize file too large to analyse (max {MAX_PTH_READ_SIZE} bytes)"
+                "sitecustomize file exceeds max analysis size ({MAX_PTH_READ_SIZE} bytes) — treating as suspicious (fail-closed)"
             );
+            let mut action_taken = sanctum_types::threat::Action::Alerted;
+            if config.fail_mode.on_oversized_file == sanctum_types::config::PolicyAction::Quarantine
+                && config.sentinel.pth_response == sanctum_types::config::PthResponse::Quarantine
+            {
+                let metadata = QuarantineMetadata {
+                    original_path: event.path.clone(),
+                    content_hash: String::from("oversized"),
+                    creator_pid: None,
+                    reason: format!("Oversized sitecustomize.py (>{MAX_PTH_READ_SIZE} bytes)"),
+                    quarantined_at: time::OffsetDateTime::now_utc(),
+                };
+                if quarantine.quarantine_file(&event.path, &metadata).is_ok() {
+                    action_taken = sanctum_types::threat::Action::Quarantined;
+                }
+            }
+            let threat_event = sanctum_types::threat::ThreatEvent {
+                timestamp: time::OffsetDateTime::now_utc(),
+                level: sanctum_types::threat::ThreatLevel::Critical,
+                category: sanctum_types::threat::ThreatCategory::SiteCustomize,
+                description: format!(
+                    "Oversized sitecustomize/usercustomize file (>{MAX_PTH_READ_SIZE} bytes): {}",
+                    event.path.display()
+                ),
+                source_path: event.path.clone(),
+                creator_pid: None,
+                creator_exe: None,
+                action_taken,
+            };
+            sanctum_notify::notify_threat(&threat_event);
+            audit::append_audit_event(&threat_event, audit_path);
             return;
         }
         Err(e) => {
@@ -98,7 +140,10 @@ fn handle_site_customize_event(event: &WatchEvent, audit_path: &Path) {
         }
     };
 
-    // Scan for critical keywords
+    // Analyse through the full PTH analyser pipeline (CR normalization, invisible-char
+    // stripping, NFKC homoglyphs, whitespace-before-`(`, all Python execution sinks).
+    let hash = content_hash(&raw_bytes);
+    let analysis = analyse_pth_file_with_custom_allowlist(&content, "sitecustomize", &hash, None);
     let lower_content = content.to_lowercase();
     let found_keywords: Vec<&str> = CRITICAL_KEYWORDS
         .iter()
@@ -106,7 +151,6 @@ fn handle_site_customize_event(event: &WatchEvent, audit_path: &Path) {
         .copied()
         .collect();
 
-    // Best-effort process lineage
     let (creator_pid, creator_exe) =
         try_find_creator_pid(&event.path).map_or((None, None), |pid| {
             match ProcessLineage::trace(pid, &SystemProcSource) {
@@ -122,7 +166,8 @@ fn handle_site_customize_event(event: &WatchEvent, audit_path: &Path) {
             }
         });
 
-    if found_keywords.is_empty() {
+    let is_critical = analysis.verdict == FileVerdict::Critical || !found_keywords.is_empty();
+    if !is_critical {
         tracing::info!(
             path = %event.path.display(),
             "sitecustomize file appears benign"
@@ -130,27 +175,46 @@ fn handle_site_customize_event(event: &WatchEvent, audit_path: &Path) {
         return;
     }
 
-    tracing::warn!(
-        path = %event.path.display(),
-        keywords = ?found_keywords,
-        "suspicious keywords found in sitecustomize file"
-    );
-
-    let threat_event = sanctum_types::threat::ThreatEvent {
-        timestamp: chrono::Utc::now(),
-        level: sanctum_types::threat::ThreatLevel::Warning,
-        category: sanctum_types::threat::ThreatCategory::SiteCustomize,
-        description: format!(
+    let reason = if found_keywords.is_empty() {
+        format!(
+            "Malicious Python execution detected in {}",
+            event.path.display()
+        )
+    } else {
+        format!(
             "Suspicious keywords in {}: {}",
             event.path.display(),
-            found_keywords.join(", "),
-        ),
+            found_keywords.join(", ")
+        )
+    };
+
+    let mut action_taken = sanctum_types::threat::Action::Alerted;
+    if config.sentinel.pth_response == sanctum_types::config::PthResponse::Quarantine {
+        let metadata = QuarantineMetadata {
+            original_path: event.path.clone(),
+            content_hash: hash,
+            creator_pid,
+            reason: reason.clone(),
+            quarantined_at: time::OffsetDateTime::now_utc(),
+        };
+        if quarantine.quarantine_file(&event.path, &metadata).is_ok() {
+            action_taken = sanctum_types::threat::Action::Quarantined;
+        }
+    }
+
+    let threat_event = sanctum_types::threat::ThreatEvent {
+        timestamp: time::OffsetDateTime::now_utc(),
+        level: sanctum_types::threat::ThreatLevel::Critical,
+        category: sanctum_types::threat::ThreatCategory::SiteCustomize,
+        description: reason,
         source_path: event.path.clone(),
         creator_pid,
         creator_exe,
-        action_taken: sanctum_types::threat::Action::Alerted,
+        action_taken,
     };
-    sanctum_notify::notify_threat(&threat_event);
+    if config.sentinel.pth_response != sanctum_types::config::PthResponse::Log {
+        sanctum_notify::notify_threat(&threat_event);
+    }
     audit::append_audit_event(&threat_event, audit_path);
 }
 
@@ -163,16 +227,46 @@ fn handle_pth_event(
 ) {
     tracing::info!(path = %event.path.display(), "detected .pth file change");
 
-    // Perform a single bounded read to avoid TOCTOU: instead of checking
-    // metadata then reading, we open the file and use `Read::take()` to
-    // limit the number of bytes consumed in one atomic operation.
-    let content = match bounded_read_file(&event.path, MAX_PTH_READ_SIZE) {
-        Ok(Some(c)) => c,
+    let (raw_bytes, content) = match bounded_read_file(&event.path, MAX_PTH_READ_SIZE) {
+        Ok(Some(pair)) => pair,
         Ok(None) => {
-            tracing::warn!(
+            // Fail-closed: padding a `.pth` file >1 MB must NOT bypass analysis!
+            tracing::error!(
                 path = %event.path.display(),
-                "file too large to analyse (max {MAX_PTH_READ_SIZE} bytes)"
+                "oversized .pth file (>{MAX_PTH_READ_SIZE} bytes) — treating as Critical threat (fail-closed)"
             );
+            let mut action_taken = sanctum_types::threat::Action::Alerted;
+            if config.fail_mode.on_oversized_file == sanctum_types::config::PolicyAction::Quarantine
+                && config.sentinel.pth_response == sanctum_types::config::PthResponse::Quarantine
+            {
+                let metadata = QuarantineMetadata {
+                    original_path: event.path.clone(),
+                    content_hash: String::from("oversized"),
+                    creator_pid: None,
+                    reason: format!("Oversized .pth file (>{MAX_PTH_READ_SIZE} bytes)"),
+                    quarantined_at: time::OffsetDateTime::now_utc(),
+                };
+                if quarantine.quarantine_file(&event.path, &metadata).is_ok() {
+                    action_taken = sanctum_types::threat::Action::Quarantined;
+                }
+            }
+            let threat_event = sanctum_types::threat::ThreatEvent {
+                timestamp: time::OffsetDateTime::now_utc(),
+                level: sanctum_types::threat::ThreatLevel::Critical,
+                category: sanctum_types::threat::ThreatCategory::PthInjection,
+                description: format!(
+                    "Oversized .pth file (>{MAX_PTH_READ_SIZE} bytes, possible evasion padding): {}",
+                    event.path.display()
+                ),
+                source_path: event.path.clone(),
+                creator_pid: None,
+                creator_exe: None,
+                action_taken,
+            };
+            if config.sentinel.pth_response != sanctum_types::config::PthResponse::Log {
+                sanctum_notify::notify_threat(&threat_event);
+            }
+            audit::append_audit_event(&threat_event, audit_path);
             return;
         }
         Err(e) => {
@@ -188,7 +282,7 @@ fn handle_pth_event(
         .and_then(|s| s.to_str())
         .unwrap_or("unknown");
 
-    let hash = content_hash(content.as_bytes());
+    let hash = content_hash(&raw_bytes);
     // Merge user-configured pth_allowlist with the built-in defaults
     let custom_allowlist = if config.sentinel.pth_allowlist.is_empty() {
         None
@@ -264,7 +358,7 @@ pub fn handle_credential_event(
             );
 
             let threat_event = sanctum_types::threat::ThreatEvent {
-                timestamp: chrono::Utc::now(),
+                timestamp: time::OffsetDateTime::now_utc(),
                 level: sanctum_types::threat::ThreatLevel::Warning,
                 category: sanctum_types::threat::ThreatCategory::CredentialAccess,
                 description: format!(
@@ -281,10 +375,21 @@ pub fn handle_credential_event(
             audit::append_audit_event(&threat_event, audit_path);
         }
         sanctum_sentinel::credentials::CredentialEvent::Modified { path } => {
-            tracing::info!(
+            tracing::warn!(
                 path = %path.display(),
                 "credential file modified"
             );
+            let threat_event = sanctum_types::threat::ThreatEvent {
+                timestamp: time::OffsetDateTime::now_utc(),
+                level: sanctum_types::threat::ThreatLevel::Warning,
+                category: sanctum_types::threat::ThreatCategory::CredentialAccess,
+                description: format!("Credential file modified: {}", path.display()),
+                source_path: path.clone(),
+                creator_pid: None,
+                creator_exe: None,
+                action_taken: sanctum_types::threat::Action::Logged,
+            };
+            audit::append_audit_event(&threat_event, audit_path);
         }
     }
 }
@@ -322,7 +427,7 @@ pub fn handle_network_event(event: &sanctum_sentinel::network::NetworkEvent, aud
 
             emit_threat(
                 &sanctum_types::threat::ThreatEvent {
-                    timestamp: chrono::Utc::now(),
+                    timestamp: time::OffsetDateTime::now_utc(),
                     level: sanctum_types::threat::ThreatLevel::Warning,
                     category: sanctum_types::threat::ThreatCategory::NetworkAnomaly,
                     description: format!(
@@ -349,7 +454,7 @@ pub fn handle_network_event(event: &sanctum_sentinel::network::NetworkEvent, aud
 
             emit_threat(
                 &sanctum_types::threat::ThreatEvent {
-                    timestamp: chrono::Utc::now(),
+                    timestamp: time::OffsetDateTime::now_utc(),
                     level: sanctum_types::threat::ThreatLevel::Critical,
                     category: sanctum_types::threat::ThreatCategory::NetworkAnomaly,
                     description: format!(
@@ -385,7 +490,7 @@ pub fn handle_network_event(event: &sanctum_sentinel::network::NetworkEvent, aud
 
             emit_threat(
                 &sanctum_types::threat::ThreatEvent {
-                    timestamp: chrono::Utc::now(),
+                    timestamp: time::OffsetDateTime::now_utc(),
                     level,
                     category: sanctum_types::threat::ThreatCategory::DataExfiltration,
                     description: format!(
@@ -404,11 +509,16 @@ pub fn handle_network_event(event: &sanctum_sentinel::network::NetworkEvent, aud
 
 /// Handle a batch of npm package scan results from the `NpmWatcher`.
 ///
-/// Scans each package directory using `scan_package()` and emits threat events
-/// for critical findings. Non-critical findings are logged at info level.
-pub fn handle_npm_scan_results(package_dirs: &[std::path::PathBuf], audit_path: &Path) {
+/// Scans each package directory using `scan_package_with_allowlist()` and emits
+/// threat events for critical and high/medium findings.
+pub fn handle_npm_scan_results(
+    package_dirs: &[std::path::PathBuf],
+    audit_path: &Path,
+    allowlist: &[String],
+) {
     for package_dir in package_dirs {
-        let result = sanctum_sentinel::npm::scanner::scan_package(package_dir);
+        let result =
+            sanctum_sentinel::npm::scanner::scan_package_with_allowlist(package_dir, allowlist);
 
         for warning in &result.warnings {
             tracing::info!(
@@ -439,7 +549,7 @@ pub fn handle_npm_scan_results(package_dirs: &[std::path::PathBuf], audit_path: 
                 );
 
                 let threat_event = sanctum_types::threat::ThreatEvent {
-                    timestamp: chrono::Utc::now(),
+                    timestamp: time::OffsetDateTime::now_utc(),
                     level: sanctum_types::threat::ThreatLevel::Critical,
                     category: sanctum_types::threat::ThreatCategory::NpmLifecycleAttack,
                     description,
@@ -460,7 +570,7 @@ pub fn handle_npm_scan_results(package_dirs: &[std::path::PathBuf], audit_path: 
                     "suspicious npm package detected"
                 );
                 let threat_event = sanctum_types::threat::ThreatEvent {
-                    timestamp: chrono::Utc::now(),
+                    timestamp: time::OffsetDateTime::now_utc(),
                     level: sanctum_types::threat::ThreatLevel::Warning,
                     category: sanctum_types::threat::ThreatCategory::NpmLifecycleAttack,
                     description: format!(
@@ -499,7 +609,7 @@ fn handle_safe_verdict(ctx: &VerdictContext<'_>, escalate_for_lineage: bool) {
             "safe .pth file created during suspicious Python startup"
         );
         let threat_event = sanctum_types::threat::ThreatEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: time::OffsetDateTime::now_utc(),
             level: sanctum_types::threat::ThreatLevel::Warning,
             category: sanctum_types::threat::ThreatCategory::PthInjection,
             description: format!(
@@ -539,7 +649,7 @@ fn handle_warning_verdict(
     );
     // For warning-level findings, notify but don't quarantine
     let threat_event = sanctum_types::threat::ThreatEvent {
-        timestamp: chrono::Utc::now(),
+        timestamp: time::OffsetDateTime::now_utc(),
         level,
         category: sanctum_types::threat::ThreatCategory::PthInjection,
         description: format!("Suspicious import found in {}", ctx.event.path.display()),
@@ -581,7 +691,7 @@ fn handle_critical_verdict(
                     .cloned()
                     .collect::<Vec<_>>()
                     .join(", "),
-                quarantined_at: chrono::Utc::now(),
+                quarantined_at: time::OffsetDateTime::now_utc(),
             };
 
             let (action_taken, description) =
@@ -617,7 +727,7 @@ fn handle_critical_verdict(
                 };
 
             let threat_event = sanctum_types::threat::ThreatEvent {
-                timestamp: chrono::Utc::now(),
+                timestamp: time::OffsetDateTime::now_utc(),
                 level: sanctum_types::threat::ThreatLevel::Critical,
                 category: sanctum_types::threat::ThreatCategory::PthInjection,
                 description,
@@ -631,7 +741,7 @@ fn handle_critical_verdict(
         }
         sanctum_types::config::PthResponse::Alert => {
             let threat_event = sanctum_types::threat::ThreatEvent {
-                timestamp: chrono::Utc::now(),
+                timestamp: time::OffsetDateTime::now_utc(),
                 level: sanctum_types::threat::ThreatLevel::Critical,
                 category: sanctum_types::threat::ThreatCategory::PthInjection,
                 description: format!("Malicious .pth file detected: {}", ctx.event.path.display()),
@@ -650,7 +760,7 @@ fn handle_critical_verdict(
                 "malicious .pth detected (log-only mode)"
             );
             let threat_event = sanctum_types::threat::ThreatEvent {
-                timestamp: chrono::Utc::now(),
+                timestamp: time::OffsetDateTime::now_utc(),
                 level: sanctum_types::threat::ThreatLevel::Critical,
                 category: sanctum_types::threat::ThreatCategory::PthInjection,
                 description: format!(
@@ -662,7 +772,7 @@ fn handle_critical_verdict(
                 creator_exe: ctx.creator_exe.clone(),
                 action_taken: sanctum_types::threat::Action::Logged,
             };
-            sanctum_notify::notify_threat(&threat_event);
+            // PthResponse::Log is log-only — do NOT spam desktop notifications.
             audit::append_audit_event(&threat_event, ctx.audit_path);
         }
     }
@@ -700,7 +810,9 @@ fn linux_find_creator_pid(path: &Path) -> Option<u32> {
 
     for entry in proc_entries.flatten() {
         let pid_str = entry.file_name();
-        let pid_str = pid_str.to_str()?;
+        let Some(pid_str) = pid_str.to_str() else {
+            continue;
+        };
         let pid: u32 = match pid_str.parse() {
             Ok(p) => p,
             Err(_) => continue,
@@ -781,7 +893,7 @@ mod tests {
         assert!(result.is_ok());
         let inner = result.ok();
         assert!(inner.is_some());
-        let content = inner.and_then(|o| o);
+        let content = inner.and_then(|o| o).map(|(_raw, s)| s);
         assert_eq!(content.as_deref(), Some("hello world"));
     }
 
@@ -806,7 +918,7 @@ mod tests {
         // Limit is 10 bytes, file is exactly 10 bytes — should succeed
         let result = bounded_read_file(&path, 10);
         assert!(result.is_ok());
-        let content = result.ok().and_then(|o| o);
+        let content = result.ok().and_then(|o| o).map(|(_raw, s)| s);
         assert!(content.is_some());
         assert_eq!(content.as_ref().map(String::len), Some(10));
     }
@@ -976,8 +1088,8 @@ mod tests {
             "audit log should contain SiteCustomize for suspicious sitecustomize.py, got: {audit_contents}"
         );
         assert!(
-            audit_contents.contains("Alerted"),
-            "audit log should record action as Alerted, got: {audit_contents}"
+            audit_contents.contains("Quarantined"),
+            "audit log should record action as Quarantined under default PthResponse::Quarantine, got: {audit_contents}"
         );
     }
 
@@ -1097,7 +1209,7 @@ mod tests {
         )
         .expect("write package.json");
 
-        handle_npm_scan_results(&[pkg_dir], &audit_path);
+        handle_npm_scan_results(&[pkg_dir], &audit_path, &[]);
 
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap_or_default();
         assert!(
@@ -1128,7 +1240,7 @@ mod tests {
         )
         .expect("write package.json");
 
-        handle_npm_scan_results(&[pkg_dir], &audit_path);
+        handle_npm_scan_results(&[pkg_dir], &audit_path, &[]);
 
         // Low-risk should not create an audit entry
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap_or_default();

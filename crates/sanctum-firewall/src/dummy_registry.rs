@@ -7,9 +7,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 
 /// Marker that proves a registered dummy value is intentionally test data.
 pub const DUMMY_SECRET_MARKER: &str = "SANCTUM_DUMMY_SECRET";
@@ -34,7 +34,8 @@ pub struct DummySecretEntry {
     /// Require an explicit marker in the path or content.
     pub require_marker: bool,
     /// Creation timestamp.
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 /// In-memory dummy registry.
@@ -103,7 +104,7 @@ impl DummyRegistry {
             label: label.to_owned(),
             allowed_paths,
             require_marker,
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         };
         self.entries.push(entry.clone());
         Ok(entry)
@@ -158,7 +159,7 @@ impl DummyRegistry {
             label: label.to_owned(),
             allowed_paths,
             require_marker,
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         };
         self.entries.push(entry.clone());
         Ok(entry)
@@ -169,9 +170,14 @@ impl DummyRegistry {
     /// Returns the number of removed entries.
     pub fn revoke(&mut self, label: Option<&str>, hash_prefix: Option<&str>) -> usize {
         let before = self.entries.len();
+        let valid_label = label.filter(|s| !s.is_empty());
+        let valid_prefix = hash_prefix.filter(|s| !s.is_empty());
+        if valid_label.is_none() && valid_prefix.is_none() {
+            return 0;
+        }
         self.entries.retain(|entry| {
-            let label_match = label.is_some_and(|needle| entry.label == needle);
-            let hash_match = hash_prefix.is_some_and(|needle| entry.hash.starts_with(needle));
+            let label_match = valid_label.is_some_and(|needle| entry.label == needle);
+            let hash_match = valid_prefix.is_some_and(|needle| entry.hash.starts_with(needle));
             !(label_match || hash_match)
         });
         before.saturating_sub(self.entries.len())
@@ -369,9 +375,20 @@ fn is_valid_hash(value: &str) -> bool {
 }
 
 fn path_matches_pattern(pattern: &str, path: &str) -> bool {
-    let normalised_pattern = pattern.replace('\\', "/");
-    let normalised_path = path.replace('\\', "/");
-    wildcard_match(&normalised_pattern, &normalised_path)
+    let normalised_pattern = pattern.replace('\\', "/").to_lowercase();
+    let normalised_path = path.replace('\\', "/").to_lowercase();
+    if wildcard_match(&normalised_pattern, &normalised_path) {
+        return true;
+    }
+    // If pattern is relative (e.g. `tests/**`) while the harness passes an absolute path
+    // (`/Users/me/repo/tests/foo.rs`), match relative to CWD or any `/<pattern>` suffix!
+    if !normalised_pattern.starts_with('/') && normalised_path.starts_with('/') {
+        let anchored = format!("*/{normalised_pattern}");
+        if wildcard_match(&anchored, &normalised_path) {
+            return true;
+        }
+    }
+    false
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
@@ -517,7 +534,7 @@ mod tests {
                 label: format!("label-{idx}"),
                 allowed_paths: vec!["tests/**".to_owned()],
                 require_marker: true,
-                created_at: Utc::now(),
+                created_at: OffsetDateTime::now_utc(),
             })
             .collect();
         let registry = DummyRegistry { entries };

@@ -40,17 +40,49 @@ pub enum IpcCommand {
     BudgetSet {
         session_cents: Option<u64>,
         daily_cents: Option<u64>,
+        /// Optional provider name; when `None`, updates global defaults.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
     },
-    /// Extend the current session budget for all providers.
-    BudgetExtend { additional_cents: u64 },
-    /// Reset all session budget counters.
-    BudgetReset,
+    /// Extend the current session budget for all providers (or a single provider).
+    BudgetExtend {
+        additional_cents: u64,
+        /// Optional provider name; when `None`, extends all providers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
+    /// Reset session (and optionally daily) budget counters.
+    BudgetReset {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default)]
+        daily: bool,
+    },
+    /// Check budget & model allowlist before executing an upstream LLM request.
+    CheckBudget {
+        provider: String,
+        model: Option<String>,
+        #[serde(default)]
+        estimated_cents: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_estimated_cents: Option<u64>,
+    },
     /// Record token usage for budget tracking.
     RecordUsage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage_id: Option<String>,
         provider: String,
         model: String,
         input_tokens: u64,
         output_tokens: u64,
+        #[serde(default)]
+        cache_creation_tokens: u64,
+        #[serde(default)]
+        cache_creation_1h_tokens: u64,
+        #[serde(default)]
+        cache_read_tokens: u64,
+        #[serde(default)]
+        thinking_tokens: u64,
     },
     /// Request unresolved threats from the audit log.
     ListThreats {
@@ -101,7 +133,8 @@ impl IpcCommand {
                 | Self::DeleteQuarantine { .. }
                 | Self::BudgetSet { .. }
                 | Self::BudgetExtend { .. }
-                | Self::BudgetReset
+                | Self::BudgetReset { .. }
+                | Self::CheckBudget { .. }
                 | Self::ResolveThreat { .. }
                 | Self::RecordUsage { .. }
                 | Self::DummyMint { .. }
@@ -175,6 +208,17 @@ pub enum IpcResponse {
         creator_exe: Option<String>,
         action_taken: String,
         quarantine_id: Option<String>,
+    },
+    /// Budget check verdict for the proxy.
+    BudgetCheck {
+        allowed: bool,
+        /// Whether this daemon applies a blocking monetary limit to this provider.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding_limit: Option<bool>,
+        warning: Option<String>,
+        reason: Option<String>,
+        session_spent_cents: u64,
+        daily_spent_cents: u64,
     },
     /// Registered dummy secret metadata with non-sensitive hash prefixes.
     DummyList { items: Vec<DummyListItem> },
@@ -306,10 +350,15 @@ mod tests {
     #[test]
     fn test_record_usage_command_serialises_correctly() {
         let cmd = IpcCommand::RecordUsage {
+            usage_id: None,
             provider: "anthropic".to_string(),
             model: "claude-sonnet-4-6".to_string(),
             input_tokens: 1_000_000,
             output_tokens: 500_000,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            cache_read_tokens: 0,
+            thinking_tokens: 0,
         };
 
         let json = serde_json::to_string(&cmd).expect("serialise");
@@ -321,6 +370,7 @@ mod tests {
                 model,
                 input_tokens,
                 output_tokens,
+                ..
             } => {
                 assert_eq!(provider, "anthropic");
                 assert_eq!(model, "claude-sonnet-4-6");
@@ -474,6 +524,7 @@ mod tests {
         assert!(IpcCommand::BudgetSet {
             session_cents: Some(100),
             daily_cents: None,
+            provider: None,
         }
         .requires_auth());
     }
@@ -482,13 +533,18 @@ mod tests {
     fn budget_extend_requires_auth() {
         assert!(IpcCommand::BudgetExtend {
             additional_cents: 500,
+            provider: None,
         }
         .requires_auth());
     }
 
     #[test]
     fn budget_reset_requires_auth() {
-        assert!(IpcCommand::BudgetReset.requires_auth());
+        assert!(IpcCommand::BudgetReset {
+            provider: None,
+            daily: false,
+        }
+        .requires_auth());
     }
 
     #[test]
@@ -504,10 +560,15 @@ mod tests {
     #[test]
     fn record_usage_requires_auth() {
         assert!(IpcCommand::RecordUsage {
+            usage_id: None,
             provider: "anthropic".to_string(),
             model: "claude".to_string(),
             input_tokens: 100,
             output_tokens: 50,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            cache_read_tokens: 0,
+            thinking_tokens: 0,
         }
         .requires_auth());
     }
@@ -644,10 +705,15 @@ mod tests {
     fn ipc_message_with_record_usage_and_auth_token_roundtrips() {
         let msg = IpcMessage {
             command: IpcCommand::RecordUsage {
+                usage_id: None,
                 provider: "anthropic".to_string(),
                 model: "claude-sonnet-4-6".to_string(),
                 input_tokens: 1000,
                 output_tokens: 500,
+                cache_creation_tokens: 0,
+                cache_creation_1h_tokens: 0,
+                cache_read_tokens: 0,
+                thinking_tokens: 0,
             },
             auth_token: Some("token123".to_string()),
         };

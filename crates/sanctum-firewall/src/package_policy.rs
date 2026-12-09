@@ -4,12 +4,12 @@
 //! ecosystem parsers and registry checker can be unit-tested without live
 //! network access.
 
-#[cfg(not(test))]
 use std::time::Duration;
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
+use sanctum_types::config::{FailModeConfig, PackagesPolicyConfig, PolicyAction};
 
 /// Npm/JS package manager configuration for hook behaviour.
 #[derive(Debug, Clone)]
@@ -274,6 +274,8 @@ pub enum PackageCheckResult {
     Exists,
     /// Package does NOT exist on the registry.
     NotFound,
+    /// The registry did not answer within the configured timeout.
+    TimedOut,
     /// The check could not be completed.
     CheckFailed(String),
 }
@@ -314,19 +316,31 @@ pub trait PackageChecker {
 /// Cross-platform HTTP package checker.
 #[derive(Debug, Clone, Copy)]
 pub struct HttpPackageChecker {
-    timeout_secs: u64,
+    timeout: Duration,
+    cache_ttl: Duration,
 }
 
 impl HttpPackageChecker {
     #[must_use]
     pub const fn new(timeout_secs: u64) -> Self {
-        Self { timeout_secs }
+        Self {
+            timeout: Duration::from_secs(timeout_secs),
+            cache_ttl: Duration::from_secs(300),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_options(timeout_ms: u64, cache_ttl_secs: u64) -> Self {
+        Self {
+            timeout: Duration::from_millis(timeout_ms),
+            cache_ttl: Duration::from_secs(cache_ttl_secs),
+        }
     }
 }
 
 impl PackageChecker for HttpPackageChecker {
     fn check(&self, name: &str, registry: &Registry) -> PackageCheckResult {
-        check_package_exists_with_timeout(name, registry, self.timeout_secs)
+        check_package_exists_with_timeout(name, registry, self.timeout, self.cache_ttl)
     }
 }
 
@@ -334,10 +348,23 @@ impl PackageChecker for HttpPackageChecker {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PackagePolicyOutcome {
     pub warnings: Vec<String>,
+    pub ask: Option<String>,
     pub block: Option<String>,
 }
 
 impl PackagePolicyOutcome {
+    fn apply_action(&mut self, action: PolicyAction, message: String) {
+        match action {
+            PolicyAction::Redact | PolicyAction::Block | PolicyAction::Quarantine => {
+                self.block = Some(message);
+            }
+            PolicyAction::Ask => self.ask = Some(message),
+            PolicyAction::Warn => self.warnings.push(message),
+            PolicyAction::Log => tracing::info!("{message}"),
+            PolicyAction::Allow => {}
+        }
+    }
+
     fn allow() -> Self {
         Self::default()
     }
@@ -345,14 +372,8 @@ impl PackagePolicyOutcome {
     const fn block(message: String) -> Self {
         Self {
             warnings: Vec::new(),
+            ask: None,
             block: Some(message),
-        }
-    }
-
-    const fn warn(warnings: Vec<String>) -> Self {
-        Self {
-            warnings,
-            block: None,
         }
     }
 }
@@ -509,65 +530,19 @@ pub(crate) fn extract_all_packages(command: &str) -> Vec<(String, Registry)> {
 }
 
 fn extract_packages_from_fragment(fragment: &str) -> Vec<(String, Registry)> {
+    // Parse with the POSIX shell AST parser first so `sudo`, `ENV=1`, `/usr/bin/pip3`,
+    // double spaces, quoted packages, comments, and toolchain flags (`cargo +nightly`)
+    // cannot bypass package extraction!
+    let parsed_cmds = crate::policy_engine::parse_shell_commands(fragment);
+    if let Some(cmd) = parsed_cmds.first() {
+        let extracted = extract_packages_from_parsed(cmd);
+        if !extracted.is_empty() {
+            return extracted;
+        }
+    }
+
     let normalised = fragment.replace('\t', " ");
     let trimmed = normalised.trim();
-
-    let npm_prefixes: &[&str] = &[
-        "npm install ",
-        "npm i ",
-        "npm ci ",
-        "pnpm install ",
-        "pnpm add ",
-        "pnpm i ",
-        "yarn add ",
-        "bun install ",
-        "bun add ",
-        "bun i ",
-    ];
-    for prefix in npm_prefixes {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            if *prefix == "npm ci " {
-                return Vec::new();
-            }
-            return parse_package_args(rest, &Registry::Npm);
-        }
-    }
-
-    if trimmed == "npm ci" {
-        return Vec::new();
-    }
-
-    if let Some(rest) = trimmed.strip_prefix("npx ") {
-        return extract_npx_package(rest);
-    }
-
-    let pip_prefixes: &[&str] = &["pip install ", "pip3 install ", "uv pip install "];
-    for prefix in pip_prefixes {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return parse_package_args(rest, &Registry::PyPI);
-        }
-    }
-
-    let go_prefixes: &[&str] = &["go get ", "go install "];
-    for prefix in go_prefixes {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return parse_go_module_args(rest);
-        }
-    }
-
-    let cargo_prefixes: &[&str] = &["cargo add ", "cargo install "];
-    for prefix in cargo_prefixes {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return parse_cargo_args(rest);
-        }
-    }
-
-    let homebrew_prefixes: &[&str] = &["brew install ", "brew reinstall ", "brew upgrade "];
-    for prefix in homebrew_prefixes {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return parse_homebrew_args(rest);
-        }
-    }
 
     if let Some(pkg) = parse_dotnet_add_package(trimmed) {
         return vec![(pkg, Registry::NuGet)];
@@ -589,6 +564,154 @@ fn extract_packages_from_fragment(fragment: &str) -> Vec<(String, Registry)> {
     }
 
     Vec::new()
+}
+
+fn first_non_flag_pos(slice: &[String]) -> Option<(usize, &str)> {
+    let mut i = 0;
+    while i < slice.len() {
+        let a = slice[i].as_str();
+        if a.starts_with('+') {
+            // cargo toolchain selector e.g. `+nightly`
+            i += 1;
+            continue;
+        }
+        if matches!(
+            a,
+            "--prefix" | "-C" | "--cwd" | "--registry" | "--config" | "--context" | "--cache"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some((i, a));
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
+fn extract_packages_from_parsed(
+    cmd: &crate::policy_engine::ParsedCommand,
+) -> Vec<(String, Registry)> {
+    let args = &cmd.args;
+
+    match cmd.name.as_str() {
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            if let Some((idx, sub)) = first_non_flag_pos(args) {
+                if matches!(sub, "install" | "i" | "add") {
+                    let rest = args[idx + 1..].join(" ");
+                    return parse_package_args(&rest, &Registry::Npm);
+                }
+                if sub == "dlx" || sub == "exec" {
+                    let rest = args[idx + 1..].join(" ");
+                    return extract_npx_package(&rest);
+                }
+                if sub == "global" && args.get(idx + 1).map(String::as_str) == Some("add") {
+                    let rest = args[idx + 2..].join(" ");
+                    return parse_package_args(&rest, &Registry::Npm);
+                }
+            }
+            Vec::new()
+        }
+        "npx" | "pnpx" | "bunx" => extract_npx_package(&args.join(" ")),
+        "pip" | "pip3" | "pip3.10" | "pip3.11" | "pip3.12" | "pip3.13" => {
+            if let Some((idx, sub)) = first_non_flag_pos(args) {
+                if sub == "install" {
+                    let rest = args[idx + 1..].join(" ");
+                    return parse_package_args(&rest, &Registry::PyPI);
+                }
+            }
+            Vec::new()
+        }
+        "python" | "python3" | "python3.10" | "python3.11" | "python3.12" | "python3.13" => {
+            // `python3 -m pip install <pkgs>`
+            if let Some(m_pos) = args.iter().position(|a| a == "-m") {
+                if args.get(m_pos + 1).map(String::as_str) == Some("pip") {
+                    if let Some((rel, sub)) = first_non_flag_pos(&args[m_pos + 2..]) {
+                        if sub == "install" {
+                            let rest = args[m_pos + 2 + rel + 1..].join(" ");
+                            return parse_package_args(&rest, &Registry::PyPI);
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        }
+        "uv" => {
+            if let Some((idx, sub)) = first_non_flag_pos(args) {
+                if sub == "add" {
+                    let rest = args[idx + 1..].join(" ");
+                    return parse_package_args(&rest, &Registry::PyPI);
+                }
+                if sub == "pip" && args.get(idx + 1).map(String::as_str) == Some("install") {
+                    let rest = args[idx + 2..].join(" ");
+                    return parse_package_args(&rest, &Registry::PyPI);
+                }
+                if sub == "tool"
+                    && matches!(
+                        args.get(idx + 1).map(String::as_str),
+                        Some("install" | "run")
+                    )
+                {
+                    let rest = args[idx + 2..].join(" ");
+                    return parse_package_args(&rest, &Registry::PyPI);
+                }
+            }
+            Vec::new()
+        }
+        "uvx" => parse_package_args(&args.join(" "), &Registry::PyPI)
+            .into_iter()
+            .take(1)
+            .collect(),
+        "poetry" | "pdm" => {
+            if let Some((idx, sub)) = first_non_flag_pos(args) {
+                if sub == "add" {
+                    let rest = args[idx + 1..].join(" ");
+                    return parse_package_args(&rest, &Registry::PyPI);
+                }
+            }
+            Vec::new()
+        }
+        "pipx" => {
+            if let Some((idx, sub)) = first_non_flag_pos(args) {
+                if matches!(sub, "install" | "run") {
+                    let rest = args[idx + 1..].join(" ");
+                    return parse_package_args(&rest, &Registry::PyPI);
+                }
+            }
+            Vec::new()
+        }
+        "go" => {
+            if let Some((idx, sub)) = first_non_flag_pos(args) {
+                if matches!(sub, "get" | "install") {
+                    let rest = args[idx + 1..].join(" ");
+                    return parse_go_module_args(&rest);
+                }
+            }
+            Vec::new()
+        }
+        "cargo" => {
+            if let Some((idx, sub)) = first_non_flag_pos(args) {
+                if matches!(sub, "add" | "install" | "binstall") {
+                    let rest = args[idx + 1..].join(" ");
+                    return parse_cargo_args(&rest);
+                }
+            }
+            Vec::new()
+        }
+        "brew" => {
+            if let Some((idx, sub)) = first_non_flag_pos(args) {
+                if matches!(sub, "install" | "reinstall" | "upgrade") {
+                    let rest = args[idx + 1..].join(" ");
+                    return parse_homebrew_args(&rest);
+                }
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn extract_npx_package(args: &str) -> Vec<(String, Registry)> {
@@ -680,12 +803,26 @@ fn parse_package_args(args: &str, registry: &Registry) -> Vec<(String, Registry)
 }
 
 fn extract_pkg_name_from_token(token: &str) -> &str {
-    token.strip_prefix('@').map_or_else(
-        || token.find('@').map_or(token, |at_pos| &token[..at_pos]),
+    // Strip surrounding quotes if present.
+    let unquoted = token.trim_matches(|c| c == '"' || c == '\'');
+    // Strip PEP 508 version specifiers, extras, and environment markers (`==`, `>=`, `<=`,
+    // `!=`, `~=`, `>`, `<`, `;`, `[`), so `pip install evil-pkg==1.0.0` or
+    // `pip install "requests[security]>=2.31"` extracts the real package name instead of
+    // failing name validation and failing open!
+    let without_spec = unquoted
+        .find(['=', '>', '<', '!', '~', ';', '['])
+        .map_or(unquoted, |pos| &unquoted[..pos]);
+    // Strip npm/cargo `@version` suffix while keeping `@scope/name`.
+    without_spec.strip_prefix('@').map_or_else(
+        || {
+            without_spec
+                .find('@')
+                .map_or(without_spec, |at_pos| &without_spec[..at_pos])
+        },
         |after_at| {
             after_at
                 .find('@')
-                .map_or(token, |second_at| &token[..=second_at])
+                .map_or(without_spec, |second_at| &without_spec[..=second_at])
         },
     )
 }
@@ -1081,13 +1218,33 @@ fn is_valid_gradle_plugin_id(name: &str) -> bool {
 /// Check whether a package exists using the default HTTP checker.
 #[cfg(test)]
 pub(crate) fn check_package_exists(name: &str, registry: &Registry) -> PackageCheckResult {
-    check_package_exists_with_timeout(name, registry, 5)
+    HttpPackageChecker::new(5).check(name, registry)
 }
+
+#[cfg(not(test))]
+static SHARED_HTTP_CLIENT: std::sync::LazyLock<Option<reqwest::blocking::Client>> =
+    std::sync::LazyLock::new(|| {
+        reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::limited(3))
+            .user_agent("sanctum-package-policy/0.6")
+            .build()
+            .ok()
+    });
+
+#[cfg(not(test))]
+type PackageCacheMap =
+    std::collections::HashMap<(Registry, String), (std::time::Instant, PackageCheckResult)>;
+
+#[cfg(not(test))]
+static PACKAGE_CHECK_CACHE: std::sync::LazyLock<std::sync::Mutex<PackageCacheMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 fn check_package_exists_with_timeout(
     name: &str,
     registry: &Registry,
-    timeout_secs: u64,
+    timeout: Duration,
+    cache_ttl: Duration,
 ) -> PackageCheckResult {
     if let Some(error) = validate_registry_name(name, registry) {
         return PackageCheckResult::CheckFailed(error);
@@ -1095,7 +1252,7 @@ fn check_package_exists_with_timeout(
 
     #[cfg(test)]
     {
-        let _ = timeout_secs;
+        let _ = (timeout, cache_ttl);
         PackageCheckResult::CheckFailed(
             "live registry checks are disabled in unit tests".to_owned(),
         )
@@ -1103,40 +1260,59 @@ fn check_package_exists_with_timeout(
 
     #[cfg(not(test))]
     {
-        let client = match reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs))
-            .connect_timeout(Duration::from_secs(3))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("sanctum-package-policy/0.5")
-            .build()
-        {
-            Ok(client) => client,
-            Err(e) => return PackageCheckResult::CheckFailed(format!("HTTP client error: {e}")),
-        };
-
-        for url in registry_urls(name, registry) {
-            match check_url(&client, &url) {
-                PackageCheckResult::NotFound => {}
-                other => return other,
+        let cache_key = (registry.clone(), name.to_owned());
+        if let Ok(cache) = PACKAGE_CHECK_CACHE.lock() {
+            if let Some((cached_at, result)) = cache.get(&cache_key) {
+                if cached_at.elapsed() < cache_ttl {
+                    return result.clone();
+                }
             }
         }
-        PackageCheckResult::NotFound
+
+        let Some(client) = SHARED_HTTP_CLIENT.as_ref() else {
+            return PackageCheckResult::CheckFailed("HTTP client initialization failed".to_owned());
+        };
+
+        let mut final_result = PackageCheckResult::NotFound;
+        for url in registry_urls(name, registry) {
+            match check_url(client, &url, timeout) {
+                PackageCheckResult::NotFound => {}
+                other => {
+                    final_result = other;
+                    break;
+                }
+            }
+        }
+
+        if !cache_ttl.is_zero()
+            && matches!(
+                final_result,
+                PackageCheckResult::Exists | PackageCheckResult::NotFound
+            )
+        {
+            if let Ok(mut cache) = PACKAGE_CHECK_CACHE.lock() {
+                if cache.len() > 2048 {
+                    cache.clear();
+                }
+                cache.insert(cache_key, (std::time::Instant::now(), final_result.clone()));
+            }
+        }
+        final_result
     }
 }
 
 #[cfg(not(test))]
-fn check_url(client: &reqwest::blocking::Client, url: &str) -> PackageCheckResult {
-    let response = client.head(url).send().or_else(|e| {
-        if e.is_status() {
-            return Err(e);
-        }
-        client.get(url).send()
-    });
+fn check_url(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    timeout: Duration,
+) -> PackageCheckResult {
+    let response = client.head(url).timeout(timeout).send();
     match response {
         Ok(resp) => match resp.status().as_u16() {
             200 => PackageCheckResult::Exists,
             404 | 410 | 451 => PackageCheckResult::NotFound,
-            405 => match client.get(url).send() {
+            405 => match client.get(url).timeout(timeout).send() {
                 Ok(get_resp) => match get_resp.status().as_u16() {
                     200 => PackageCheckResult::Exists,
                     404 | 410 | 451 => PackageCheckResult::NotFound,
@@ -1144,15 +1320,17 @@ fn check_url(client: &reqwest::blocking::Client, url: &str) -> PackageCheckResul
                         PackageCheckResult::CheckFailed(format!("registry returned HTTP {code}"))
                     }
                 },
+                Err(e) if e.is_timeout() => PackageCheckResult::TimedOut,
                 Err(e) => PackageCheckResult::CheckFailed(format!("registry check failed: {e}")),
             },
             code => PackageCheckResult::CheckFailed(format!("registry returned HTTP {code}")),
         },
+        Err(e) if e.is_timeout() => PackageCheckResult::TimedOut,
         Err(e) => PackageCheckResult::CheckFailed(format!("registry check failed: {e}")),
     }
 }
 
-fn validate_registry_name(name: &str, registry: &Registry) -> Option<String> {
+pub(crate) fn validate_registry_name(name: &str, registry: &Registry) -> Option<String> {
     match registry {
         Registry::CratesIo => {
             (!is_valid_crate_name(name)).then(|| format!("invalid crate name: {name}"))
@@ -1203,64 +1381,464 @@ fn registry_urls(name: &str, registry: &Registry) -> Vec<String> {
     }
 }
 
-/// Package manager install command patterns for npm/pnpm/yarn/bun.
-const NPM_INSTALL_PATTERNS: &[&str] = &[
-    "npm install ",
-    "npm i ",
-    "npm ci ",
-    "npx ",
-    "pnpm install ",
-    "pnpm add ",
-    "pnpm i ",
-    "yarn add ",
-    "bun install ",
-    "bun add ",
-    "bun i ",
-];
+/// Detect whether `name` is within Levenshtein edit distance 1 of a top popular
+/// package in the same ecosystem (classic typosquatting defense).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn detect_likely_typosquat(name: &str, registry: &Registry) -> Option<&'static str> {
+    const TOP_NPM: &[&str] = &[
+        "react",
+        "lodash",
+        "axios",
+        "express",
+        "typescript",
+        "chalk",
+        "commander",
+        "dotenv",
+        "eslint",
+        "prettier",
+        "webpack",
+        "vite",
+        "next",
+        "tailwindcss",
+        "zod",
+        "prisma",
+        "mongoose",
+        "sequelize",
+        "jsonwebtoken",
+        "bcrypt",
+        "sharp",
+        "esbuild",
+        "playwright",
+        "puppeteer",
+        "svelte",
+        "angular",
+        "uuid",
+        "dayjs",
+    ];
+    const TOP_PYPI: &[&str] = &[
+        "requests",
+        "numpy",
+        "pandas",
+        "scipy",
+        "flask",
+        "django",
+        "fastapi",
+        "uvicorn",
+        "pydantic",
+        "sqlalchemy",
+        "boto3",
+        "urllib3",
+        "cryptography",
+        "pillow",
+        "pytest",
+        "torch",
+        "transformers",
+        "openai",
+        "anthropic",
+        "litellm",
+        "httpx",
+        "aiohttp",
+        "celery",
+        "redis",
+        "psycopg2",
+        "paramiko",
+    ];
+    const TOP_CARGO: &[&str] = &[
+        "serde",
+        "tokio",
+        "reqwest",
+        "clap",
+        "anyhow",
+        "thiserror",
+        "tracing",
+        "chrono",
+        "regex",
+        "rand",
+        "axum",
+        "hyper",
+        "sqlx",
+        "diesel",
+        "rayon",
+        "futures",
+        "bytes",
+        "uuid",
+        "sha2",
+        "ring",
+        "rustls",
+        "zeroize",
+    ];
+
+    let popular_list: &[&str] = match registry {
+        Registry::Npm => TOP_NPM,
+        Registry::PyPI => TOP_PYPI,
+        Registry::CratesIo => TOP_CARGO,
+        _ => return None,
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.len() < 4 {
+        return None;
+    }
+    for &popular in popular_list {
+        if lower == popular {
+            return None;
+        }
+        if popular.len() >= 4 && edit_distance_is_one(&lower, popular) {
+            return Some(popular);
+        }
+    }
+    None
+}
+
+/// Fast O(n) check for Levenshtein distance == 1 (1 insertion, 1 deletion, or 1 substitution/adjacent transposition).
+fn edit_distance_is_one(a: &str, b: &str) -> bool {
+    let ab: Vec<char> = a.chars().collect();
+    let bb: Vec<char> = b.chars().collect();
+    let len_diff = ab.len().abs_diff(bb.len());
+    if len_diff > 1 {
+        return false;
+    }
+    if ab.len() == bb.len() {
+        let mut diffs = Vec::with_capacity(2);
+        for (idx, (x, y)) in ab.iter().zip(bb.iter()).enumerate() {
+            if x != y {
+                diffs.push(idx);
+                if diffs.len() > 2 {
+                    return false;
+                }
+            }
+        }
+        return diffs.len() == 1
+            || (diffs.len() == 2
+                && diffs[1] == diffs[0] + 1
+                && ab[diffs[0]] == bb[diffs[1]]
+                && ab[diffs[1]] == bb[diffs[0]]);
+    }
+    let (shorter, longer) = if ab.len() < bb.len() {
+        (&ab, &bb)
+    } else {
+        (&bb, &ab)
+    };
+    let (mut i, mut j, mut skipped) = (0_usize, 0_usize, false);
+    while i < shorter.len() && j < longer.len() {
+        if shorter[i] == longer[j] {
+            i += 1;
+            j += 1;
+        } else if !skipped {
+            skipped = true;
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Evaluate package command policy with Policy Engine v2 fail-mode and supply-chain settings.
+///
+/// Honors [`sanctum_types::config::FailModeConfig`] and [`sanctum_types::config::PackagesPolicyConfig`]
+/// (registry errors/timeouts, missing packages, lifecycle scripts, typosquat actions,
+/// private registry routing, release-age gating, OSV malware advisories, and `RuleScope::Package` CEL rules).
+#[must_use]
+pub fn evaluate_command_policy_v2(
+    command: &str,
+    configs: &PackageManagerConfigs,
+    checker: &dyn PackageChecker,
+    check_package_existence: bool,
+    fail_mode: &sanctum_types::config::FailModeConfig,
+    pkg_policy: &sanctum_types::config::PackagesPolicyConfig,
+) -> PackagePolicyOutcome {
+    evaluate_command_with_policy(
+        command,
+        configs,
+        checker,
+        RegistryPolicy::configured(check_package_existence, fail_mode, pkg_policy),
+        pkg_policy.action_on_install_scripts,
+        pkg_policy.action_on_typosquat,
+    )
+}
+
+/// Extract version-preserving [`crate::supply_chain::PackageSpec`]s from a shell command
+/// across npm/pnpm/yarn/bun, pip/uv, cargo, and go.
+#[must_use]
+pub fn extract_command_package_specs(command: &str) -> Vec<crate::supply_chain::PackageSpec> {
+    // Use the same command/option grammar for existence and artifact inspection. Positional
+    // arguments to an executed package and flag values are not dependency names.
+    let mut result = Vec::new();
+    for parsed in crate::policy_engine::parse_shell_commands(command) {
+        for (name, ecosystem) in extract_packages_from_parsed(&parsed) {
+            let pinned = parsed.args.iter().find_map(|arg| match ecosystem {
+                Registry::Npm => {
+                    crate::supply_chain::parse_npm_spec(arg)
+                        .filter(|s| s.name == name)?
+                        .version
+                }
+                Registry::PyPI => {
+                    crate::supply_chain::parse_pip_spec(arg)
+                        .filter(|s| s.name == name)?
+                        .version
+                }
+                Registry::Go | Registry::CratesIo => arg
+                    .strip_prefix(&name)?
+                    .strip_prefix('@')
+                    .filter(|v| *v != "latest" && !v.is_empty())
+                    .map(str::to_owned),
+                _ => None,
+            });
+            let version = if ecosystem == Registry::CratesIo {
+                pinned.or_else(|| {
+                    parsed
+                        .args
+                        .windows(2)
+                        .find(|w| w[0] == "--version")
+                        .map(|w| w[1].clone())
+                })
+            } else {
+                pinned
+            };
+            if matches!(
+                ecosystem,
+                Registry::Npm | Registry::PyPI | Registry::Go | Registry::CratesIo
+            ) {
+                let spec = crate::supply_chain::PackageSpec {
+                    name,
+                    ecosystem,
+                    version,
+                    is_transitive: false,
+                };
+                if !result.contains(&spec) {
+                    result.push(spec);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn pip_requirements_entries(
+    args: &[String],
+    dir: &std::path::Path,
+) -> Result<Vec<crate::supply_chain::LockfileEntry>, String> {
+    let mut entries = Vec::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let file = if matches!(arg, "-r" | "--requirement" | "-c" | "--constraint") {
+            args.next()
+                .ok_or_else(|| format!("{arg} requires a requirements file"))?
+        } else if let Some(path) = arg
+            .strip_prefix("--requirement=")
+            .or_else(|| arg.strip_prefix("--constraint="))
+            .or_else(|| arg.strip_prefix("-r"))
+            .or_else(|| arg.strip_prefix("-c"))
+        {
+            path
+        } else {
+            continue;
+        };
+        entries.extend(crate::supply_chain::read_requirements_file(dir, file)?);
+    }
+    Ok(entries)
+}
+
+/// Evaluate artifact-level supply-chain checks for a shell command.
+///
+/// Covers OSV `MAL-*` malware advisories, release-age cooldown, yanked/deprecated
+/// versions, install-script metadata, private registry routing, `RuleScope::Package`
+/// CEL rules, and workspace transitive lockfile audits for bare install commands.
+#[must_use]
+pub fn evaluate_command_artifact_policy(
+    command: &str,
+    full_config: &sanctum_types::config::SanctumConfig,
+    workspace_dir: Option<&std::path::Path>,
+    inspector: &dyn crate::supply_chain::ArtifactInspector,
+    check_remote: bool,
+) -> PackagePolicyOutcome {
+    let mut outcome = PackagePolicyOutcome::default();
+    let specs = extract_command_package_specs(command);
+    let now = time::OffsetDateTime::now_utc();
+    let pkg_policy = &full_config.packages;
+    let fail_mode = &full_config.fail_mode;
+
+    let mut total_verdict = crate::supply_chain::SupplyChainVerdict::default();
+
+    for spec in &specs {
+        if check_remote {
+            match inspector.inspect(spec, pkg_policy) {
+                crate::supply_chain::ArtifactLookupResult::Found(meta) => {
+                    if pkg_policy.min_age_hours > 0 && meta.published_at.is_none() {
+                        outcome.apply_action(pkg_policy.action_on_new_package, format!(
+                            "{} {} lacks a registry publication timestamp for the configured release cooldown",
+                            spec.ecosystem, spec.name
+                        ));
+                    }
+                    total_verdict.merge(crate::supply_chain::evaluate_artifact_safety(
+                        spec,
+                        &meta,
+                        pkg_policy,
+                        Some(full_config),
+                        now,
+                    ));
+                }
+                other => {
+                    if let Some(finding) = crate::supply_chain::apply_lookup_failure_policy(
+                        spec, &other, fail_mode, pkg_policy,
+                    ) {
+                        total_verdict.push(finding);
+                    }
+                }
+            }
+        } else {
+            // Even when remote lookups are disabled, still evaluate `RuleScope::Package` CEL rules!
+            let synthetic = crate::supply_chain::ArtifactMetadata {
+                exists: true,
+                resolved_version: spec.version.clone(),
+                ..Default::default()
+            };
+            total_verdict.merge(crate::supply_chain::evaluate_artifact_safety(
+                spec,
+                &synthetic,
+                pkg_policy,
+                Some(full_config),
+                now,
+            ));
+        }
+    }
+
+    // For bare lockfile-driven installs (`npm install`, `npm ci`, `pip install -r ...`,
+    // `cargo fetch`), audit workspace lockfiles for transitive malware & URL hijacking!
+    for cmd in crate::policy_engine::parse_shell_commands(command) {
+        let sub = first_non_flag_pos(&cmd.args).map(|(_, sub)| sub);
+        let discovery = match (cmd.name.as_str(), sub) {
+            ("cargo", Some("fetch" | "build" | "check" | "test")) => Some("Cargo.lock"),
+            ("uv", Some("sync")) => Some("uv.lock"),
+            ("poetry", Some("install" | "sync")) => Some("poetry.lock"),
+            _ if parsed_is_npm_install(&cmd) => Some("package-lock.json"),
+            _ => None,
+        };
+        if let Some(dir) = workspace_dir {
+            let result = if let Some(filename) = discovery {
+                crate::supply_chain::discover_workspace_lockfile_entries(dir, &[filename])
+            } else if parsed_is_pip_install(&cmd) {
+                pip_requirements_entries(&cmd.args, dir)
+            } else {
+                continue;
+            };
+            let entries = match result {
+                Ok(entries) => entries,
+                Err(e) => {
+                    outcome.block = Some(format!("Incomplete dependency audit: {e}"));
+                    return outcome;
+                }
+            };
+            if !entries.is_empty() {
+                let mut lock_policy = pkg_policy.clone();
+                lock_policy.check_osv_advisories &= check_remote;
+                let lock_verdict = crate::supply_chain::audit_lockfile_entries(
+                    &entries,
+                    &lock_policy,
+                    Some(full_config),
+                    inspector,
+                    now,
+                );
+                total_verdict.merge(lock_verdict);
+            }
+        }
+    }
+
+    if let Some(first_block) = total_verdict.blocks.first() {
+        outcome.block = Some(format!("Blocked: {}", first_block.message));
+    }
+    if let Some(first_ask) = total_verdict.asks.first() {
+        outcome.ask = Some(first_ask.message.clone());
+    }
+    for warn in total_verdict.warnings {
+        outcome.warnings.push(format!("Warning: {}", warn.message));
+    }
+
+    outcome
+}
 
 pub(crate) fn is_npm_install_command(command: &str) -> bool {
-    split_shell_commands(command).iter().any(|frag| {
-        let normalised = frag.replace('\t', " ");
-        let trimmed = normalised.trim();
-        NPM_INSTALL_PATTERNS
+    crate::policy_engine::parse_shell_commands(command)
+        .iter()
+        .any(parsed_is_npm_install)
+}
+
+fn parsed_is_npm_install(cmd: &crate::policy_engine::ParsedCommand) -> bool {
+    match cmd.name.as_str() {
+        "npx" | "pnpx" | "bunx" => true,
+        "npm" | "pnpm" | "yarn" | "bun" => cmd
+            .args
             .iter()
-            .any(|pat| trimmed.starts_with(pat) || trimmed == pat.trim_end())
-    })
+            .find(|a| !a.starts_with('-'))
+            .is_some_and(|sub| {
+                matches!(
+                    sub.as_str(),
+                    "install" | "i" | "ci" | "add" | "dlx" | "exec"
+                )
+            }),
+        _ => false,
+    }
 }
 
 pub(crate) fn is_pip_install_command(command: &str) -> bool {
-    let pip_patterns: &[&str] = &["pip install ", "pip3 install ", "uv pip install "];
-    split_shell_commands(command).iter().any(|frag| {
-        let normalised = frag.replace('\t', " ");
-        let trimmed = normalised.trim();
-        pip_patterns
-            .iter()
-            .any(|pat| trimmed.starts_with(pat) || trimmed == pat.trim_end())
-    })
+    crate::policy_engine::parse_shell_commands(command)
+        .iter()
+        .any(parsed_is_pip_install)
 }
 
-const GO_INSTALL_PATTERNS: &[&str] = &["go get ", "go install "];
+fn parsed_is_pip_install(cmd: &crate::policy_engine::ParsedCommand) -> bool {
+    match cmd.name.as_str() {
+        "pip" | "pip3" | "pip3.10" | "pip3.11" | "pip3.12" | "pip3.13" => cmd
+            .args
+            .iter()
+            .find(|a| !a.starts_with('-'))
+            .is_some_and(|sub| sub == "install"),
+        "python" | "python3" | "python3.10" | "python3.11" | "python3.12" | "python3.13" => cmd
+            .args
+            .windows(3)
+            .any(|w| w[0] == "-m" && w[1] == "pip" && w[2] == "install"),
+        "uv" => {
+            cmd.args
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .is_some_and(|sub| sub == "add" || sub == "pip" || sub == "tool")
+                && (cmd.args.iter().any(|a| a == "install" || a == "add"))
+        }
+        "poetry" | "pdm" => cmd
+            .args
+            .iter()
+            .find(|a| !a.starts_with('-'))
+            .is_some_and(|sub| sub == "add"),
+        "pipx" | "uvx" => true,
+        _ => false,
+    }
+}
 
 pub(crate) fn is_go_install_command(command: &str) -> bool {
-    split_shell_commands(command).iter().any(|frag| {
-        let normalised = frag.replace('\t', " ");
-        let trimmed = normalised.trim();
-        GO_INSTALL_PATTERNS
-            .iter()
-            .any(|pat| trimmed.starts_with(pat) || trimmed == pat.trim_end())
-    })
+    crate::policy_engine::parse_shell_commands(command)
+        .iter()
+        .any(|cmd| {
+            cmd.name == "go"
+                && cmd
+                    .args
+                    .iter()
+                    .find(|a| !a.starts_with('-'))
+                    .is_some_and(|sub| matches!(sub.as_str(), "get" | "install"))
+        })
 }
 
-const CARGO_ADD_INSTALL_PATTERNS: &[&str] = &["cargo add ", "cargo install "];
-
 pub(crate) fn is_cargo_add_or_install_command(command: &str) -> bool {
-    split_shell_commands(command).iter().any(|frag| {
-        let normalised = frag.replace('\t', " ");
-        let trimmed = normalised.trim();
-        CARGO_ADD_INSTALL_PATTERNS
-            .iter()
-            .any(|pat| trimmed.starts_with(pat) || trimmed == pat.trim_end())
-    })
+    crate::policy_engine::parse_shell_commands(command)
+        .iter()
+        .any(|cmd| {
+            cmd.name == "cargo"
+                && cmd
+                    .args
+                    .iter()
+                    .find(|a| !a.starts_with('-') && !a.starts_with('+'))
+                    .is_some_and(|sub| matches!(sub.as_str(), "add" | "install" | "binstall"))
+        })
 }
 
 const HOMEBREW_COMMAND_PATTERNS: &[&str] = &[
@@ -1475,13 +2053,98 @@ fn extract_nuget_sources(command: &str) -> Vec<String> {
     sources
 }
 
+/// Apply the caller's registry error policy consistently to shell commands and manifests.
+#[derive(Clone, Copy)]
+struct RegistryPolicy<'a> {
+    check: bool,
+    missing: PolicyAction,
+    timeout: PolicyAction,
+    error: PolicyAction,
+    private_registries: &'a [sanctum_types::config::PrivateRegistryConfig],
+}
+
+impl<'a> RegistryPolicy<'a> {
+    const fn legacy(check: bool) -> Self {
+        Self {
+            check,
+            missing: PolicyAction::Block,
+            timeout: PolicyAction::Warn,
+            error: PolicyAction::Warn,
+            private_registries: &[],
+        }
+    }
+
+    fn configured(check: bool, fail: &FailModeConfig, pkg: &'a PackagesPolicyConfig) -> Self {
+        Self {
+            check,
+            missing: pkg.action_on_missing_package,
+            timeout: fail.on_registry_timeout,
+            error: fail.on_registry_error,
+            private_registries: &pkg.private_registries,
+        }
+    }
+
+    fn verify(
+        self,
+        outcome: &mut PackagePolicyOutcome,
+        name: &str,
+        registry: &Registry,
+        checker: &dyn PackageChecker,
+    ) {
+        if !self.check {
+            return;
+        }
+        // Packages routed to a configured private registry are verified directly against
+        // that private registry by `supply_chain::LiveArtifactInspector` (never leaked to public registries).
+        if crate::supply_chain::resolve_private_registry(name, registry, self.private_registries)
+            .is_some()
+        {
+            return;
+        }
+        match checker.check(name, registry) {
+            PackageCheckResult::Exists => {}
+            PackageCheckResult::NotFound => {
+                outcome.apply_action(self.missing, package_not_found_message(name, registry));
+            }
+            PackageCheckResult::TimedOut => outcome.apply_action(
+                self.timeout,
+                format!(
+                    "Could not verify package '{name}' on {registry}: registry request timed out"
+                ),
+            ),
+            PackageCheckResult::CheckFailed(reason) => outcome.apply_action(
+                self.error,
+                format!("Could not verify package '{name}' on {registry}: {reason}"),
+            ),
+        }
+    }
+}
+
 /// Evaluate package-manager policy for a shell command.
-#[allow(clippy::too_many_lines)]
 pub fn evaluate_command_policy(
     command: &str,
     configs: &PackageManagerConfigs,
     checker: &dyn PackageChecker,
     check_package_existence: bool,
+) -> PackagePolicyOutcome {
+    evaluate_command_with_policy(
+        command,
+        configs,
+        checker,
+        RegistryPolicy::legacy(check_package_existence),
+        PolicyAction::Allow,
+        PolicyAction::Warn,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn evaluate_command_with_policy(
+    command: &str,
+    configs: &PackageManagerConfigs,
+    checker: &dyn PackageChecker,
+    registry_policy: RegistryPolicy<'_>,
+    on_scripts: PolicyAction,
+    on_typosquat: PolicyAction,
 ) -> PackagePolicyOutcome {
     let normalised = command.replace('\t', " ");
     let is_npm_install = is_npm_install_command(command);
@@ -1493,10 +2156,27 @@ pub fn evaluate_command_policy(
     let is_maven = is_maven_command(command);
     let is_gradle = is_gradle_resolve_command(command);
 
-    if is_npm_install
-        && configs.npm.ignore_scripts_required
-        && !normalised.contains("--ignore-scripts")
-    {
+    let parsed_cmds = crate::policy_engine::parse_shell_commands(command);
+
+    // Check `--ignore-scripts` per npm install subcommand (blocks `# --ignore-scripts`
+    // and `--ignore-scripts=false` comment/flag bypasses!).
+    let npm_missing_ignore_scripts = parsed_cmds.iter().any(|cmd| {
+        let options: Vec<_> = cmd
+            .args
+            .iter()
+            .map(String::as_str)
+            .take_while(|a| *a != "--")
+            .collect();
+        parsed_is_npm_install(cmd)
+            && (!options
+                .iter()
+                .any(|a| matches!(*a, "--ignore-scripts" | "--ignore-scripts=true"))
+                || options.iter().any(|a| {
+                    *a == "--no-ignore-scripts"
+                        || (a.starts_with("--ignore-scripts=") && *a != "--ignore-scripts=true")
+                }))
+    });
+    if npm_missing_ignore_scripts && configs.npm.ignore_scripts_required {
         return PackagePolicyOutcome::block(
             "Blocked: npm install without --ignore-scripts is not permitted by policy\n\
              To proceed: add --ignore-scripts to the command, or disable \
@@ -1505,11 +2185,29 @@ pub fn evaluate_command_policy(
         );
     }
 
-    if is_pip_install
-        && configs.pip.require_binary_only
-        && !normalised.contains("--only-binary :all:")
-        && !normalised.contains("--only-binary=:all:")
-    {
+    // Check `--only-binary :all:` per pip install subcommand (blocks compound command spoofing!).
+    let pip_missing_only_binary = parsed_cmds.iter().any(|cmd| {
+        let options: Vec<_> = cmd
+            .args
+            .iter()
+            .map(String::as_str)
+            .take_while(|a| *a != "--")
+            .collect();
+        parsed_is_pip_install(cmd)
+            && ((!options.contains(&"--only-binary=:all:")
+                && !options
+                    .windows(2)
+                    .any(|args| args == ["--only-binary", ":all:"]))
+                || options.iter().any(|a| {
+                    *a == "--no-binary"
+                        || a.starts_with("--no-binary=")
+                        || (a.starts_with("--only-binary=") && *a != "--only-binary=:all:")
+                })
+                || options
+                    .windows(2)
+                    .any(|args| args[0] == "--only-binary" && args[1] != ":all:"))
+    });
+    if pip_missing_only_binary && configs.pip.require_binary_only {
         return PackagePolicyOutcome::block(
             "Blocked: pip install without --only-binary :all: allows setup.py code execution \
              (source distributions can run arbitrary code during install, similar to npm postinstall scripts)\n\
@@ -1519,7 +2217,16 @@ pub fn evaluate_command_policy(
         );
     }
 
-    let mut warnings = Vec::new();
+    let mut outcome = PackagePolicyOutcome::allow();
+    if npm_missing_ignore_scripts {
+        outcome.apply_action(
+            on_scripts,
+            "npm installation permits lifecycle scripts".to_owned(),
+        );
+        if outcome.block.is_some() {
+            return outcome;
+        }
+    }
     let packages = extract_all_packages(command);
 
     if is_npm_install
@@ -1534,28 +2241,15 @@ pub fn evaluate_command_policy(
             if is_allowlisted(name, registry, configs) {
                 continue;
             }
-            if !check_package_existence {
-                continue;
-            }
-            match checker.check(name, registry) {
-                PackageCheckResult::Exists => {}
-                PackageCheckResult::NotFound => {
-                    return PackagePolicyOutcome::block(package_not_found_message(name, registry));
-                }
-                PackageCheckResult::CheckFailed(reason) => {
-                    warnings.push(format!(
-                        "Could not verify package '{name}' on {registry}: {reason}. \
-                         Install will proceed, but package legitimacy is unconfirmed. \
-                         If this persists, check your internet connection or adjust \
-                         package_check_timeout_ms in your Sanctum config."
-                    ));
-                }
+            registry_policy.verify(&mut outcome, name, registry, checker);
+            if outcome.block.is_some() {
+                return outcome;
             }
         }
     }
 
     if is_homebrew {
-        add_homebrew_warnings(command, &normalised, configs, &mut warnings);
+        add_homebrew_warnings(command, &normalised, configs, &mut outcome.warnings);
         if configs.homebrew.block_external_formula_installs {
             let external_refs = extract_homebrew_external_formula_refs(command);
             if !external_refs.is_empty() {
@@ -1569,19 +2263,44 @@ pub fn evaluate_command_policy(
     }
 
     if is_nuget {
-        add_nuget_source_warnings(command, configs, &mut warnings);
+        add_nuget_source_warnings(command, configs, &mut outcome.warnings);
     }
 
     if configs.nuget.warn_implicit_restore && is_dotnet_implicit_restore_command(command) {
-        warnings.push(
+        outcome.warnings.push(
             "Warning: dotnet/msbuild command may restore NuGet packages implicitly. \
              Prefer an explicit audited restore step on sensitive machines."
                 .to_owned(),
         );
     }
 
+    if is_maven
+        && configs.maven.warn_wrapper_download
+        && parsed_cmds
+            .iter()
+            .any(|cmd| cmd.name == "mvnw" || cmd.name == "mvnw.cmd")
+    {
+        outcome.warnings.push(
+            "Warning: Maven wrapper (`mvnw`) may download the Maven distribution from an external URL. \
+             Verify `.mvn/wrapper/maven-wrapper.properties` before running."
+                .to_owned(),
+        );
+    }
+
+    // Typosquatting heuristic (Levenshtein distance == 1 against high-value popular packages).
+    for (name, registry) in &packages {
+        if !is_allowlisted(name, registry, configs) {
+            if let Some(popular) = detect_likely_typosquat(name, registry) {
+                outcome.apply_action(on_typosquat, format!(
+                    "Warning: package '{name}' on {registry} looks like a typosquat of popular package '{popular}'. \
+                     Verify the spelling carefully before installing."
+                ));
+            }
+        }
+    }
+
     if is_gradle {
-        warnings.push(
+        outcome.warnings.push(
             "Warning: Gradle command may resolve dependencies/plugins without per-package verification. \
              Review build.gradle(.kts), plugin repositories, and lockfiles before running."
                 .to_owned(),
@@ -1593,7 +2312,7 @@ pub fn evaluate_command_policy(
         && !packages.is_empty()
         && !normalised.contains("--ignore-scripts")
     {
-        warnings.push(
+        outcome.warnings.push(
             "Tip: consider using --ignore-scripts to prevent lifecycle script execution".to_owned(),
         );
     }
@@ -1604,18 +2323,14 @@ pub fn evaluate_command_policy(
         && !normalised.contains("--only-binary=:all:")
         && !packages.is_empty()
     {
-        warnings.push(
+        outcome.warnings.push(
             "Tip: consider --only-binary :all: to prevent setup.py execution during install. \
              Source distributions can execute arbitrary code (like npm postinstall scripts)."
                 .to_owned(),
         );
     }
 
-    if warnings.is_empty() {
-        PackagePolicyOutcome::allow()
-    } else {
-        PackagePolicyOutcome::warn(warnings)
-    }
+    outcome
 }
 
 fn is_allowlisted(name: &str, registry: &Registry, configs: &PackageManagerConfigs) -> bool {
@@ -1822,12 +2537,45 @@ pub fn evaluate_project_file_policy(
     checker: &dyn PackageChecker,
     check_package_existence: bool,
 ) -> PackagePolicyOutcome {
+    evaluate_manifest(
+        file_path,
+        content,
+        configs,
+        checker,
+        RegistryPolicy::legacy(check_package_existence),
+    )
+}
+
+pub(crate) fn evaluate_project_file_policy_v2(
+    file_path: &str,
+    content: &str,
+    configs: &PackageManagerConfigs,
+    checker: &dyn PackageChecker,
+    check_package_existence: bool,
+    policy: &sanctum_types::config::SanctumConfig,
+) -> PackagePolicyOutcome {
+    evaluate_manifest(
+        file_path,
+        content,
+        configs,
+        checker,
+        RegistryPolicy::configured(check_package_existence, &policy.fail_mode, &policy.packages),
+    )
+}
+
+fn evaluate_manifest(
+    file_path: &str,
+    content: &str,
+    configs: &PackageManagerConfigs,
+    checker: &dyn PackageChecker,
+    policy: RegistryPolicy<'_>,
+) -> PackagePolicyOutcome {
     let lower = file_path.to_ascii_lowercase();
     if lower.ends_with("pom.xml") {
-        return evaluate_pom_xml(content, configs, checker, check_package_existence);
+        return evaluate_pom_xml(content, configs, checker, policy);
     }
     if lower.ends_with("build.gradle") || lower.ends_with("build.gradle.kts") {
-        return evaluate_gradle_file(content, configs, checker, check_package_existence);
+        return evaluate_gradle_file(content, configs, checker, policy);
     }
     PackagePolicyOutcome::allow()
 }
@@ -1836,7 +2584,7 @@ fn evaluate_pom_xml(
     content: &str,
     configs: &PackageManagerConfigs,
     checker: &dyn PackageChecker,
-    check_package_existence: bool,
+    policy: RegistryPolicy<'_>,
 ) -> PackagePolicyOutcome {
     let parsed = parse_pom_xml(content);
     let mut warnings = Vec::new();
@@ -1855,28 +2603,24 @@ fn evaluate_pom_xml(
         }
     }
 
-    let dependency_outcome = evaluate_declared_packages(
+    let mut dependency_outcome = evaluate_declared_packages(
         parsed
             .dependencies
             .into_iter()
             .map(|coord| (coord, Registry::MavenCentral)),
         configs,
         checker,
-        check_package_existence,
+        policy,
     );
-    if dependency_outcome.block.is_some() {
-        return dependency_outcome;
-    }
-    warnings.extend(dependency_outcome.warnings);
-
-    PackagePolicyOutcome::warn(warnings)
+    dependency_outcome.warnings.extend(warnings);
+    dependency_outcome
 }
 
 fn evaluate_gradle_file(
     content: &str,
     configs: &PackageManagerConfigs,
     checker: &dyn PackageChecker,
-    check_package_existence: bool,
+    policy: RegistryPolicy<'_>,
 ) -> PackagePolicyOutcome {
     let parsed = parse_gradle_content(content);
     let mut warnings = Vec::new();
@@ -1904,7 +2648,7 @@ fn evaluate_gradle_file(
         }
     }
 
-    let dependency_outcome = evaluate_declared_packages(
+    let mut dependency_outcome = evaluate_declared_packages(
         parsed
             .dependencies
             .into_iter()
@@ -1917,42 +2661,31 @@ fn evaluate_gradle_file(
             ),
         configs,
         checker,
-        check_package_existence,
+        policy,
     );
-    if dependency_outcome.block.is_some() {
-        return dependency_outcome;
-    }
-    warnings.extend(dependency_outcome.warnings);
-
-    PackagePolicyOutcome::warn(warnings)
+    dependency_outcome.warnings.extend(warnings);
+    dependency_outcome
 }
 
 fn evaluate_declared_packages<I>(
     packages: I,
     configs: &PackageManagerConfigs,
     checker: &dyn PackageChecker,
-    check_package_existence: bool,
+    policy: RegistryPolicy<'_>,
 ) -> PackagePolicyOutcome
 where
     I: IntoIterator<Item = (String, Registry)>,
 {
-    let mut warnings = Vec::new();
+    let mut outcome = PackagePolicyOutcome::allow();
     for (name, registry) in packages {
-        if is_allowlisted(&name, &registry, configs) || !check_package_existence {
-            continue;
-        }
-        match checker.check(&name, &registry) {
-            PackageCheckResult::Exists => {}
-            PackageCheckResult::NotFound => {
-                return PackagePolicyOutcome::block(package_not_found_message(&name, &registry));
+        if !is_allowlisted(&name, &registry, configs) {
+            policy.verify(&mut outcome, &name, &registry, checker);
+            if outcome.block.is_some() {
+                break;
             }
-            PackageCheckResult::CheckFailed(reason) => warnings.push(format!(
-                "Could not verify package '{name}' on {registry}: {reason}. \
-                 Dependency legitimacy is unconfirmed."
-            )),
         }
     }
-    PackagePolicyOutcome::warn(warnings)
+    outcome
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -2175,6 +2908,42 @@ mod tests {
         assert!(is_valid_maven_coordinate("com.google.guava:guava"));
         assert!(!is_valid_maven_coordinate("guava"));
         assert!(!is_valid_maven_coordinate("com.google:../evil"));
+    }
+
+    #[test]
+    fn configured_registry_failures_apply_to_commands_and_manifests() {
+        let name = "com.acme:example";
+        let mut settings = sanctum_types::config::SanctumConfig::default();
+        settings.fail_mode.on_registry_timeout = PolicyAction::Ask;
+        settings.fail_mode.on_registry_error = PolicyAction::Block;
+        settings.packages.action_on_missing_package = PolicyAction::Warn;
+        let configs = PackageManagerConfigs::default();
+        for (result, action) in [
+            (PackageCheckResult::TimedOut, PolicyAction::Ask),
+            (
+                PackageCheckResult::CheckFailed("service unavailable".into()),
+                PolicyAction::Block,
+            ),
+            (PackageCheckResult::NotFound, PolicyAction::Warn),
+        ] {
+            let checker = MockPackageChecker::default().with(name, Registry::MavenCentral, result);
+            let command = evaluate_command_policy_v2(
+                "mvn dependency:get -Dartifact=com.acme:example:1.0",
+                &configs,
+                &checker,
+                true,
+                &settings.fail_mode,
+                &settings.packages,
+            );
+            let manifest = evaluate_project_file_policy_v2("pom.xml",
+                "<project><dependencies><dependency><groupId>com.acme</groupId><artifactId>example</artifactId></dependency></dependencies></project>",
+                &configs, &checker, true, &settings);
+            for outcome in [command, manifest] {
+                assert_eq!(outcome.block.is_some(), action == PolicyAction::Block);
+                assert_eq!(outcome.ask.is_some(), action == PolicyAction::Ask);
+                assert_eq!(!outcome.warnings.is_empty(), action == PolicyAction::Warn);
+            }
+        }
     }
 
     #[test]

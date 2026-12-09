@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::threat::ThreatEvent;
+use crate::threat::{ThreatEvent, ThreatLevel};
 
 /// Maximum audit log file size before rotation (50 MB).
 const MAX_AUDIT_LOG_BYTES: u64 = 50 * 1024 * 1024;
@@ -32,19 +32,25 @@ static AUDIT_WINDOW_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Check whether the audit write rate limit is exceeded.
 ///
-/// Uses a simple per-second sliding window. Returns `true` if the event
-/// should be dropped.
-fn should_throttle_audit() -> bool {
+/// Uses a per-second window with compare-exchange reset. `Critical` events
+/// always bypass rate-limiting so an attacker cannot flood low-severity events
+/// to blind the audit log to critical threats.
+fn should_throttle_audit(level: ThreatLevel) -> bool {
+    if level == ThreatLevel::Critical {
+        return false;
+    }
+
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
 
     let window_start = AUDIT_WINDOW_START.load(Ordering::Acquire);
-    if now_secs != window_start {
-        // New second — reset counter. Race is benign (worst case: one
-        // extra event slips through).
-        AUDIT_WINDOW_START.store(now_secs, Ordering::Release);
+    if now_secs != window_start
+        && AUDIT_WINDOW_START
+            .compare_exchange(window_start, now_secs, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
         AUDIT_WINDOW_COUNT.store(1, Ordering::Release);
         return false;
     }
@@ -57,31 +63,28 @@ fn should_throttle_audit() -> bool {
 ///
 /// Creates the parent directory and file if they don't exist.
 /// Sets file permissions to 0o600 on Unix.
-/// Rotates the log file if it exceeds `MAX_AUDIT_LOG_BYTES`.
-/// Rate-limited to [`MAX_AUDIT_EVENTS_PER_SEC`] events per second.
+/// Rotates the log file if it exceeds `MAX_AUDIT_LOG_BYTES` under a lockfile.
+/// Rate-limited to [`MAX_AUDIT_EVENTS_PER_SEC`] non-critical events per second
+/// (`Critical` events are never dropped).
 ///
 /// **Errors are swallowed**: failures are logged via `tracing::warn` but
 /// never propagated. This ensures audit logging cannot crash the daemon
 /// or cause a hook to change its allow/block decision.
 pub fn append_audit_event(event: &ThreatEvent, audit_path: &Path) {
-    if should_throttle_audit() {
-        tracing::warn!("audit log write rate limit exceeded, dropping event");
+    if should_throttle_audit(event.level) {
+        tracing::warn!("audit log write rate limit exceeded, dropping non-critical event");
         return;
     }
-    if let Err(e) = maybe_rotate(audit_path) {
-        tracing::warn!("failed to rotate audit log: {e}");
-    }
-    if let Err(e) = append_audit_event_inner(event, audit_path) {
+    if let Err(e) = try_append_audit_event(event, audit_path) {
         tracing::warn!("failed to write audit log entry: {e}");
     }
 }
 
 /// Try to append a threat event, returning any error for the caller to handle.
 ///
-/// This is the fallible counterpart of [`append_audit_event`]. Use this when
-/// you need to know whether the write succeeded (e.g., in tests or when the
-/// caller has its own error-handling strategy). In production hook/daemon code,
-/// prefer [`append_audit_event`] which swallows errors.
+/// Acquires an exclusive advisory lock on a sibling `.lock` file around the
+/// rotation + append sequence so concurrent daemon/hook writers cannot race
+/// and destroy rotated history or interleave lines larger than `PIPE_BUF`.
 ///
 /// # Errors
 ///
@@ -91,20 +94,49 @@ pub fn try_append_audit_event(
     event: &ThreatEvent,
     audit_path: &Path,
 ) -> Result<(), std::io::Error> {
-    maybe_rotate(audit_path)?;
-    append_audit_event_inner(event, audit_path)
+    if let Some(parent) = audit_path.parent() {
+        if let Some(grandparent) = parent.parent() {
+            fs::create_dir_all(grandparent)?;
+        }
+        crate::fs_safety::ensure_secure_dir(parent)?;
+    }
+
+    let lock_file = open_audit_lock(audit_path)?;
+    lock_file.lock()?;
+    let result = (|| {
+        maybe_rotate(audit_path)?;
+        append_audit_event_inner(event, audit_path)
+    })();
+    // Lock is released when `lock_file` drops.
+    drop(lock_file);
+    result
+}
+
+/// Open (or create) the sibling advisory lockfile for an audit/resolution log.
+fn open_audit_lock(log_path: &Path) -> Result<fs::File, std::io::Error> {
+    let mut lock_os = log_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_os);
+    crate::fs_safety::safe_append_open(&lock_path)
 }
 
 /// Rotate the audit log if it exceeds the size threshold.
 ///
-/// Renames the current log to `audit.log.1` (removing any existing `.1` file),
-/// so that subsequent writes go to a fresh `audit.log`.
+/// Must be called while holding the sibling `.lock` file. Rejects symlinks via
+/// `symlink_metadata` before renaming.
 fn maybe_rotate(audit_path: &Path) -> Result<(), std::io::Error> {
-    let metadata = match fs::metadata(audit_path) {
+    let metadata = match fs::symlink_metadata(audit_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+
+    if metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to rotate symlinked audit log",
+        ));
+    }
 
     if metadata.len() < MAX_AUDIT_LOG_BYTES {
         return Ok(());
@@ -120,6 +152,22 @@ fn maybe_rotate(audit_path: &Path) -> Result<(), std::io::Error> {
     tracing::info!("rotated audit log (exceeded {} bytes)", MAX_AUDIT_LOG_BYTES);
 
     Ok(())
+}
+
+/// Return both rotated (`.1`, older) and current log paths in chronological order.
+#[must_use]
+pub fn log_paths_chronological(log_path: &Path) -> Vec<std::path::PathBuf> {
+    let mut rotated_os = log_path.as_os_str().to_os_string();
+    rotated_os.push(".1");
+    let rotated_path = std::path::PathBuf::from(rotated_os);
+    let mut paths = Vec::with_capacity(2);
+    if rotated_path.exists() {
+        paths.push(rotated_path);
+    }
+    if log_path.exists() {
+        paths.push(log_path.to_path_buf());
+    }
+    paths
 }
 
 fn append_audit_event_inner(event: &ThreatEvent, audit_path: &Path) -> Result<(), std::io::Error> {
@@ -156,7 +204,7 @@ mod tests {
 
     fn make_test_event() -> ThreatEvent {
         ThreatEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: time::OffsetDateTime::now_utc(),
             level: ThreatLevel::Critical,
             category: ThreatCategory::PthInjection,
             description: "test threat".to_string(),
@@ -380,7 +428,7 @@ mod tests {
 
         for cat in &categories {
             let event = ThreatEvent {
-                timestamp: chrono::Utc::now(),
+                timestamp: time::OffsetDateTime::now_utc(),
                 level: ThreatLevel::Warning,
                 category: *cat,
                 description: format!("{cat:?} test"),

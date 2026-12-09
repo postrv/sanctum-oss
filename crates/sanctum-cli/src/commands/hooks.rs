@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sanctum_types::errors::CliError;
 
@@ -17,13 +17,20 @@ pub fn run(action: &HooksAction) -> Result<(), CliError> {
 }
 
 /// Tools `sanctum hooks install` understands, in install order for `all`.
-pub const SUPPORTED_TOOLS: &[&str] = &["claude", "grok", "cursor"];
+pub const SUPPORTED_TOOLS: &[&str] = &[
+    "claude", "grok", "cursor", "codex", "gemini", "windsurf", "opencode", "cline",
+];
 
 fn install_hooks(tool: &str) -> Result<(), CliError> {
     match tool {
         "claude" => install_claude_hooks(),
         "grok" => install_grok_hooks(),
         "cursor" => install_cursor_hooks(),
+        "codex" => install_client_hooks("codex", ".codex", "hooks.json"),
+        "gemini" => install_client_hooks("gemini", ".gemini", "settings.json"),
+        "windsurf" => install_windsurf_hooks(),
+        "opencode" => super::agent_adapters::install_opencode(),
+        "cline" => super::agent_adapters::install_cline(),
         "all" => SUPPORTED_TOOLS.iter().try_for_each(|t| install_hooks(t)),
         other => Err(CliError::InvalidArgs(unknown_tool_message(other))),
     }
@@ -34,6 +41,11 @@ fn remove_hooks(tool: &str) -> Result<(), CliError> {
         "claude" => remove_claude_hooks(),
         "grok" => remove_grok_hooks(),
         "cursor" => remove_cursor_hooks(),
+        "codex" => remove_generic_agent_hooks("Codex CLI", ".codex", "hooks.json"),
+        "gemini" => remove_generic_agent_hooks("Gemini CLI", ".gemini", "settings.json"),
+        "windsurf" => remove_generic_agent_hooks("Windsurf", ".codeium/windsurf", "hooks.json"),
+        "opencode" => super::agent_adapters::remove_opencode(),
+        "cline" => super::agent_adapters::remove_cline(),
         "all" => SUPPORTED_TOOLS.iter().try_for_each(|t| remove_hooks(t)),
         other => Err(CliError::InvalidArgs(unknown_tool_message(other))),
     }
@@ -46,9 +58,40 @@ fn unknown_tool_message(other: &str) -> String {
     )
 }
 
-/// The home directory of an agent, e.g. `~/.claude`.
+/// Resolve the sanctum hook command string. Uses the running binary's absolute path
+/// when available in production (prevents exit-127 fail-open in GUI apps with restricted PATH),
+/// and `"sanctum"` in unit tests for deterministic assertions.
+fn hook_command(action: &str) -> String {
+    #[cfg(test)]
+    {
+        format!("sanctum hook {action}")
+    }
+    #[cfg(not(test))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(path) = exe.to_str() {
+                #[cfg(unix)]
+                if let Ok(quoted) = shlex::try_quote(path) {
+                    return format!("{quoted} hook {action}");
+                }
+                #[cfg(windows)]
+                return format!("\"{path}\" hook {action}");
+            }
+        }
+        format!("sanctum hook {action}")
+    }
+}
+
+/// The home directory of an agent, e.g. `~/.claude` (cross-platform: `HOME` or `USERPROFILE`).
 fn agent_home(dir_name: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    if dir_name == ".codex" {
+        if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
     Some(home.join(dir_name))
 }
 
@@ -69,7 +112,7 @@ fn build_hooks_json() -> serde_json::Value {
                 "hooks": [
                     {
                         "type": "command",
-                        "command": "sanctum hook pre-bash"
+                        "command": hook_command("pre-bash")
                     }
                 ]
             },
@@ -78,16 +121,16 @@ fn build_hooks_json() -> serde_json::Value {
                 "hooks": [
                     {
                         "type": "command",
-                        "command": "sanctum hook pre-write"
+                        "command": hook_command("pre-write")
                     }
                 ]
             },
             {
-                "matcher": "Read",
+                "matcher": "Read|Grep|Glob",
                 "hooks": [
                     {
                         "type": "command",
-                        "command": "sanctum hook pre-read"
+                        "command": hook_command("pre-read")
                     }
                 ]
             },
@@ -96,7 +139,7 @@ fn build_hooks_json() -> serde_json::Value {
                 "hooks": [
                     {
                         "type": "command",
-                        "command": "sanctum hook pre-mcp"
+                        "command": hook_command("pre-mcp")
                     }
                 ]
             }
@@ -107,7 +150,16 @@ fn build_hooks_json() -> serde_json::Value {
                 "hooks": [
                     {
                         "type": "command",
-                        "command": "sanctum hook post-bash"
+                        "command": hook_command("post-bash")
+                    }
+                ]
+            },
+            {
+                "matcher": "mcp__.*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": hook_command("post-mcp")
                     }
                 ]
             }
@@ -115,25 +167,67 @@ fn build_hooks_json() -> serde_json::Value {
     })
 }
 
-/// Returns true if a matcher group contains a Sanctum hook command.
-fn is_sanctum_entry(entry: &serde_json::Value) -> bool {
-    // Check nested format: entry.hooks[*].command contains "sanctum hook"
-    if let Some(hooks_arr) = entry.get("hooks").and_then(|h| h.as_array()) {
-        for hook in hooks_arr {
-            if let Some(cmd) = hook.get("command").and_then(|c| c.as_str()) {
-                if cmd.contains("sanctum hook") {
-                    return true;
-                }
-            }
-        }
-    }
-    // Check flat format: entry.command contains "sanctum hook"
+fn is_sanctum_command(command: &str) -> bool {
+    // Match the executable and arguments we register, including installations
+    // whose executable path needs shell quoting. Leave composed user commands alone.
+    let Some(words) = shlex::split(command) else {
+        return false;
+    };
+    let [binary, hook, action, rest @ ..] = words.as_slice() else {
+        return false;
+    };
+    matches!(
+        binary.rsplit(['/', '\\']).next(),
+        Some("sanctum" | "sanctum.exe")
+    ) && hook == "hook"
+        && matches!(
+            action.as_str(),
+            "pre-bash"
+                | "pre-patch"
+                | "pre-read"
+                | "pre-write"
+                | "pre-mcp"
+                | "post-bash"
+                | "post-mcp"
+        )
+        && (rest.is_empty()
+            || matches!(rest, [flag, client] if flag == "--harness" && SUPPORTED_TOOLS.contains(&client.as_str())))
+}
+
+/// Strip ONLY Sanctum hook handlers from a matcher group, preserving co-located user hooks!
+/// Returns `None` if the matcher group has no non-Sanctum hooks remaining.
+fn strip_sanctum_from_entry(entry: &serde_json::Value) -> Option<serde_json::Value> {
     if let Some(cmd) = entry.get("command").and_then(|c| c.as_str()) {
-        if cmd.contains("sanctum hook") {
-            return true;
+        if is_sanctum_command(cmd) {
+            return None;
         }
     }
-    false
+    if let Some(hooks_arr) = entry.get("hooks").and_then(|h| h.as_array()) {
+        let kept: Vec<serde_json::Value> = hooks_arr
+            .iter()
+            .filter(|h| {
+                !h.get("command")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(is_sanctum_command)
+            })
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            return None;
+        }
+        let mut updated = entry.clone();
+        if let Some(obj) = updated.as_object_mut() {
+            obj.insert("hooks".to_owned(), serde_json::Value::Array(kept));
+        }
+        return Some(updated);
+    }
+    Some(entry.clone())
+}
+
+/// Returns true if a matcher group contains a Sanctum hook command.
+#[cfg(test)]
+fn is_sanctum_entry(entry: &serde_json::Value) -> bool {
+    strip_sanctum_from_entry(entry).is_none()
 }
 
 /// Merge new Sanctum hooks into existing hooks, preserving non-Sanctum entries.
@@ -159,16 +253,11 @@ fn merge_hooks(existing: &serde_json::Value, new_hooks: &serde_json::Value) -> s
             continue;
         };
 
-        // Get existing entries for this hook type, filtering out old Sanctum ones
+        // Get existing entries for this hook type, stripping ONLY Sanctum hooks while preserving co-located user hooks!
         let mut merged: Vec<serde_json::Value> = result
             .get(hook_type)
             .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter(|entry| !is_sanctum_entry(entry))
-                    .cloned()
-                    .collect()
-            })
+            .map(|arr| arr.iter().filter_map(strip_sanctum_from_entry).collect())
             .unwrap_or_default();
 
         // Append new Sanctum entries
@@ -188,40 +277,11 @@ fn install_claude_hooks() -> Result<(), CliError> {
 
     let settings_path = hooks_dir.join("settings.json");
 
-    // Read existing settings or create new
-    let mut settings: serde_json::Value = if settings_path.exists() {
-        let content = fs::read_to_string(&settings_path)?;
-        serde_json::from_str(&content).map_err(|e| {
-            CliError::InvalidArgs(format!(
-                "Failed to parse Claude Code settings.json: {e}. \
-                 Please fix the file manually or back it up before retrying."
-            ))
-        })?
-    } else {
-        serde_json::json!({})
-    };
-
-    // Merge Sanctum hook configuration with any existing hooks
     let new_hooks = build_hooks_json();
-    if let Some(existing_hooks) = settings.get("hooks").cloned() {
-        settings["hooks"] = merge_hooks(&existing_hooks, &new_hooks);
-    } else {
-        settings["hooks"] = new_hooks;
-    }
+    let mut settings = read_settings(&settings_path, &new_hooks)?;
+    settings["hooks"] = merge_hooks(&settings["hooks"], &new_hooks);
 
-    let json_str = serde_json::to_string_pretty(&settings)
-        .map_err(|e| CliError::InvalidArgs(format!("Failed to serialize settings: {e}")))?;
-    // Atomic write: write to temp file, sync, then rename into place
-    let tmp_path = settings_path.with_extension("tmp");
-    {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(json_str.as_bytes())?;
-        file.sync_all()?;
-    }
-    if let Err(e) = fs::rename(&tmp_path, &settings_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
+    write_json_atomically(&settings_path, &settings)?;
 
     #[allow(clippy::print_stdout)]
     {
@@ -259,7 +319,7 @@ fn remove_claude_hooks() -> Result<(), CliError> {
         let keys: Vec<String> = hooks.keys().cloned().collect();
         for key in keys {
             if let Some(arr) = hooks.get_mut(&key).and_then(|v| v.as_array_mut()) {
-                arr.retain(|entry| !is_sanctum_entry(entry));
+                *arr = arr.iter().filter_map(strip_sanctum_from_entry).collect();
             }
         }
         // Remove empty hook type arrays
@@ -279,19 +339,7 @@ fn remove_claude_hooks() -> Result<(), CliError> {
         }
     }
 
-    let json_str = serde_json::to_string_pretty(&settings)
-        .map_err(|e| CliError::InvalidArgs(format!("Failed to serialize settings: {e}")))?;
-    // Atomic write: write to temp file, sync, then rename into place
-    let tmp_path = settings_path.with_extension("tmp");
-    {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(json_str.as_bytes())?;
-        file.sync_all()?;
-    }
-    if let Err(e) = fs::rename(&tmp_path, &settings_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
+    write_json_atomically(&settings_path, &settings)?;
 
     #[allow(clippy::print_stdout)]
     {
@@ -300,18 +348,28 @@ fn remove_claude_hooks() -> Result<(), CliError> {
     Ok(())
 }
 
-/// Write JSON to `path` atomically, creating parent directories.
-fn write_json_atomically(path: &std::path::Path, value: &serde_json::Value) -> Result<(), CliError> {
+/// Write JSON to `path` atomically with symlink protection and owner-only permissions.
+fn write_json_atomically(
+    path: &std::path::Path,
+    value: &serde_json::Value,
+) -> Result<(), CliError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json_str = serde_json::to_string_pretty(value)
+    let mut json_str = serde_json::to_string_pretty(value)
         .map_err(|e| CliError::InvalidArgs(format!("Failed to serialize hooks: {e}")))?;
-    let tmp_path = path.with_extension("tmp");
+    json_str.push('\n');
+    let nonce =
+        sanctum_types::auth::generate_token().unwrap_or_else(|_| std::process::id().to_string());
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("hooks"),
+        &nonce[..12.min(nonce.len())]
+    );
+    let tmp_path = path.with_file_name(tmp_name);
     {
-        let mut file = fs::File::create(&tmp_path)?;
+        let mut file = sanctum_types::fs_safety::safe_create_exclusive(&tmp_path)?;
         file.write_all(json_str.as_bytes())?;
-        file.write_all(b"\n")?;
         file.sync_all()?;
     }
     if let Err(e) = fs::rename(&tmp_path, path) {
@@ -332,7 +390,7 @@ fn build_grok_hooks_json() -> serde_json::Value {
     let handler = |action: &str| {
         serde_json::json!([{
             "type": "command",
-            "command": format!("sanctum hook {action}"),
+            "command": hook_command(action),
             "timeout": 10
         }])
     };
@@ -373,19 +431,19 @@ fn build_grok_hooks_json() -> serde_json::Value {
 /// the write check rides on `preToolUse` filtered to the `Write` tool — the
 /// only place in Cursor where a dangerous write can still be stopped.
 fn build_cursor_hooks_json() -> serde_json::Value {
-    let handler = |action: &str| {
-        serde_json::json!([{ "command": format!("sanctum hook {action}") }])
-    };
+    let handler = |action: &str| serde_json::json!([{ "command": hook_command(action) }]);
     serde_json::json!({
         "version": 1,
         "hooks": {
             "beforeShellExecution": handler("pre-bash"),
             "afterShellExecution": handler("post-bash"),
             "beforeReadFile": handler("pre-read"),
+            "beforeTabFileRead": handler("pre-read"),
             "beforeMCPExecution": handler("pre-mcp"),
+            "afterMCPExecution": handler("post-bash"),
             "preToolUse": [{
-                "matcher": "Write",
-                "command": "sanctum hook pre-write"
+                "matcher": "Write|Edit|StrReplace|MultiEdit|Delete|EditNotebook",
+                "command": hook_command("pre-write")
             }]
         }
     })
@@ -396,7 +454,153 @@ fn is_sanctum_command_entry(entry: &serde_json::Value) -> bool {
     entry
         .get("command")
         .and_then(|c| c.as_str())
-        .is_some_and(|cmd| cmd.contains("sanctum hook"))
+        .is_some_and(is_sanctum_command)
+}
+
+fn build_client_hooks(client: &str) -> serde_json::Value {
+    let matcher = |tools: &str, action: &str| {
+        serde_json::json!({"matcher": tools, "hooks": [{
+            "type": "command", "command": hook_command(&format!("{action} --harness {client}"))
+        }]})
+    };
+    if client == "gemini" {
+        serde_json::json!({
+            "BeforeTool": [
+                matcher("^run_shell_command$", "pre-bash"),
+                matcher("^read_file$", "pre-read"),
+                matcher("^(write_file|replace)$", "pre-write"),
+                matcher("^mcp_", "pre-mcp")
+            ],
+            "AfterTool": [matcher("^run_shell_command$", "post-bash")]
+        })
+    } else {
+        serde_json::json!({
+            "PreToolUse": [
+                matcher("^Bash$", "pre-bash"),
+                matcher("^apply_patch$", "pre-patch"),
+                matcher("^mcp__", "pre-mcp")
+            ],
+            "PostToolUse": [matcher("^Bash$", "post-bash")]
+        })
+    }
+}
+
+fn read_settings(
+    path: &Path,
+    registration: &serde_json::Value,
+) -> Result<serde_json::Value, CliError> {
+    let content = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(serde_json::json!({})),
+        Err(e) => return Err(e.into()),
+    };
+    let settings: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+        CliError::InvalidArgs(format!("invalid settings in {}: {e}", path.display()))
+    })?;
+    let invalid_hooks = settings.get("hooks").is_some_and(|hooks| {
+        !hooks.is_object()
+            || registration.as_object().is_some_and(|events| {
+                events
+                    .keys()
+                    .any(|event| hooks.get(event).is_some_and(|v| !v.is_array()))
+            })
+    });
+    if !settings.is_object() || invalid_hooks {
+        return Err(CliError::InvalidArgs(format!(
+            "invalid hook configuration in {}",
+            path.display()
+        )));
+    }
+    Ok(settings)
+}
+
+fn install_client_hooks(client: &str, dir_name: &str, file_name: &str) -> Result<(), CliError> {
+    let path = agent_home(dir_name)
+        .ok_or_else(|| CliError::InvalidArgs("could not determine home directory".to_owned()))?
+        .join(file_name);
+    let hooks = build_client_hooks(client);
+    let mut settings = read_settings(&path, &hooks)?;
+    settings["hooks"] = merge_hooks(&settings["hooks"], &hooks);
+    write_json_atomically(&path, &settings)?;
+    #[allow(clippy::print_stdout)]
+    {
+        println!("Installed {client} hook definitions in {}", path.display());
+        if client == "codex" {
+            println!("Review and trust the hook definitions in Codex before using them.");
+        }
+    }
+    Ok(())
+}
+
+fn remove_generic_agent_hooks(
+    display_name: &str,
+    dir_name: &str,
+    file_name: &str,
+) -> Result<(), CliError> {
+    let path = agent_home(dir_name)
+        .ok_or_else(|| CliError::InvalidArgs("could not determine HOME directory".to_string()))?
+        .join(file_name);
+
+    if !path.exists() {
+        #[allow(clippy::print_stdout)]
+        {
+            println!("No {display_name} hooks found.");
+        }
+        return Ok(());
+    }
+    let content = fs::read_to_string(&path)?;
+    let mut payload: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| CliError::InvalidArgs(format!("Failed to parse {}: {e}", path.display())))?;
+    if let Some(hooks) = payload.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+        for arr in hooks.values_mut().filter_map(|v| v.as_array_mut()) {
+            *arr = arr.iter().filter_map(strip_sanctum_from_entry).collect();
+        }
+    }
+    write_json_atomically(&path, &payload)?;
+    #[allow(clippy::print_stdout)]
+    {
+        println!("{display_name} hooks removed.");
+    }
+    Ok(())
+}
+
+fn build_windsurf_hooks() -> serde_json::Value {
+    serde_json::json!({
+        "hooks": {
+            "pre_run_command": [{ "command": hook_command("pre-bash") }],
+            "post_run_command": [{ "command": hook_command("post-bash") }],
+            "pre_read_code": [{ "command": hook_command("pre-read") }],
+            "pre_write_code": [{ "command": hook_command("pre-write") }],
+            "pre_mcp_tool_use": [{ "command": hook_command("pre-mcp") }]
+        }
+    })
+}
+
+fn install_windsurf_hooks() -> Result<(), CliError> {
+    let path = agent_home(".codeium")
+        .ok_or_else(|| CliError::InvalidArgs("could not determine HOME directory".to_string()))?
+        .join("windsurf")
+        .join("hooks.json");
+
+    let windsurf_hooks = build_windsurf_hooks();
+    let merged = if path.exists() {
+        let mut existing = read_settings(&path, &windsurf_hooks["hooks"])?;
+        let existing_hooks = existing
+            .get("hooks")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        existing["hooks"] = merge_cursor_hooks(&existing_hooks, &windsurf_hooks["hooks"]);
+        existing
+    } else {
+        windsurf_hooks
+    };
+    write_json_atomically(&path, &merged)?;
+    #[allow(clippy::print_stdout)]
+    {
+        println!("Windsurf hooks installed.");
+        println!("  Location: {}", path.display());
+    }
+    Ok(())
 }
 
 fn install_grok_hooks() -> Result<(), CliError> {
@@ -441,15 +645,11 @@ fn install_cursor_hooks() -> Result<(), CliError> {
 
     let new_hooks = build_cursor_hooks_json();
     let merged = if path.exists() {
-        let content = fs::read_to_string(&path)?;
-        let existing: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
-            CliError::InvalidArgs(format!(
-                "Failed to parse Cursor hooks.json: {e}. \
-                 Please fix the file manually or back it up before retrying."
-            ))
-        })?;
+        let existing = read_settings(&path, &new_hooks["hooks"])?;
         let mut merged = existing.clone();
-        merged["version"] = new_hooks["version"].clone();
+        if merged.get("version").is_none() {
+            merged["version"] = new_hooks["version"].clone();
+        }
         let existing_hooks = existing
             .get("hooks")
             .cloned()
@@ -503,6 +703,52 @@ fn merge_cursor_hooks(
         result[event] = serde_json::Value::Array(merged);
     }
     result
+}
+
+/// Check that each expected event still invokes the registered handler.
+pub(super) fn registration_present(client: &str) -> bool {
+    let (dir, file, expected) = match client {
+        "claude" => (".claude", "settings.json", build_hooks_json()),
+        "grok" => (
+            ".grok",
+            "hooks/sanctum.json",
+            build_grok_hooks_json()["hooks"].clone(),
+        ),
+        "cursor" => (
+            ".cursor",
+            "hooks.json",
+            build_cursor_hooks_json()["hooks"].clone(),
+        ),
+        "gemini" => (".gemini", "settings.json", build_client_hooks(client)),
+        "codex" => (".codex", "hooks.json", build_client_hooks(client)),
+        "windsurf" => (
+            ".codeium/windsurf",
+            "hooks.json",
+            build_windsurf_hooks()["hooks"].clone(),
+        ),
+        _ => return false,
+    };
+    let Some(path) = agent_home(dir).map(|dir| dir.join(file)) else {
+        return false;
+    };
+    let Ok(settings) = read_settings(&path, &expected) else {
+        return false;
+    };
+    contains_registration(&settings["hooks"], &expected)
+}
+
+fn contains_registration(actual: &serde_json::Value, expected: &serde_json::Value) -> bool {
+    match expected {
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .all(|(k, v)| actual.get(k).is_some_and(|a| contains_registration(a, v))),
+        serde_json::Value::Array(items) => actual.as_array().is_some_and(|arr| {
+            items
+                .iter()
+                .all(|v| arr.iter().any(|a| contains_registration(a, v)))
+        }),
+        value => actual == value,
+    }
 }
 
 fn remove_cursor_hooks() -> Result<(), CliError> {
@@ -580,8 +826,8 @@ mod tests {
         assert_eq!(write_hooks[0]["type"], "command");
         assert_eq!(write_hooks[0]["command"], "sanctum hook pre-write");
 
-        // Read hook
-        assert_eq!(pre_arr[2]["matcher"], "Read");
+        // Read|Grep|Glob hook
+        assert_eq!(pre_arr[2]["matcher"], "Read|Grep|Glob");
         let read_hooks = pre_arr[2]["hooks"].as_array().expect("hooks array");
         assert_eq!(read_hooks.len(), 1);
         assert_eq!(read_hooks[0]["type"], "command");
@@ -594,16 +840,22 @@ mod tests {
         assert_eq!(mcp_hooks[0]["type"], "command");
         assert_eq!(mcp_hooks[0]["command"], "sanctum hook pre-mcp");
 
-        // Check PostToolUse
+        // Check PostToolUse (post-bash + post-mcp)
         let post = hooks.get("PostToolUse").expect("should have PostToolUse");
         let post_arr = post.as_array().expect("PostToolUse should be array");
-        assert_eq!(post_arr.len(), 1);
+        assert_eq!(post_arr.len(), 2);
 
         assert_eq!(post_arr[0]["matcher"], "Bash");
         let post_bash_hooks = post_arr[0]["hooks"].as_array().expect("hooks array");
         assert_eq!(post_bash_hooks.len(), 1);
         assert_eq!(post_bash_hooks[0]["type"], "command");
         assert_eq!(post_bash_hooks[0]["command"], "sanctum hook post-bash");
+
+        assert_eq!(post_arr[1]["matcher"], "mcp__.*");
+        let post_mcp_hooks = post_arr[1]["hooks"].as_array().expect("hooks array");
+        assert_eq!(post_mcp_hooks.len(), 1);
+        assert_eq!(post_mcp_hooks[0]["type"], "command");
+        assert_eq!(post_mcp_hooks[0]["command"], "sanctum hook post-mcp");
     }
 
     #[test]
@@ -677,9 +929,11 @@ mod tests {
             .as_array()
             .expect("PostToolUse should be array");
 
-        assert_eq!(post.len(), 1);
+        assert_eq!(post.len(), 2);
         assert_eq!(post[0]["hooks"][0]["command"], "sanctum hook post-bash");
         assert_eq!(post[0]["hooks"][0]["type"], "command");
+        assert_eq!(post[1]["hooks"][0]["command"], "sanctum hook post-mcp");
+        assert_eq!(post[1]["matcher"], "mcp__.*");
     }
 
     #[test]
@@ -754,8 +1008,8 @@ mod tests {
         assert_eq!(pre[0]["hooks"][0]["command"], "my-custom-linter check");
 
         let post = merged["PostToolUse"].as_array().expect("PostToolUse array");
-        // Custom formatter + 1 sanctum hook = 2
-        assert_eq!(post.len(), 2);
+        // Custom formatter + 2 sanctum hooks (post-bash + post-mcp) = 3
+        assert_eq!(post.len(), 3);
         assert_eq!(post[0]["hooks"][0]["command"], "my-formatter format");
     }
 
@@ -925,7 +1179,10 @@ mod tests {
         let pre_tool = hooks["hooks"]["preToolUse"]
             .as_array()
             .expect("preToolUse array");
-        assert_eq!(pre_tool[0]["matcher"], "Write");
+        assert_eq!(
+            pre_tool[0]["matcher"],
+            "Write|Edit|StrReplace|MultiEdit|Delete|EditNotebook"
+        );
         assert_eq!(pre_tool[0]["command"], "sanctum hook pre-write");
     }
 

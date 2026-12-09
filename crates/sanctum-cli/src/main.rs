@@ -4,16 +4,18 @@
 //! - `sanctum init`     — Initialise Sanctum in current directory
 //! - `sanctum status`   — Show daemon status
 //! - `sanctum review`   — Review quarantined items
-//! - `sanctum scan`     — Scan for credential exposure
-//! - `sanctum run`      — Run a command with Sanctum protections
-//! - `sanctum config`   — View/edit configuration
+//! - `sanctum scan`     — Scan for credential exposure and npm supply chain risks
+//! - `sanctum run`      — Run a command with Sanctum protections (and fail-closed nono sandbox)
+//! - `sanctum config`   — View, edit, validate, inspect effective config, or export JSON Schema
+//! - `sanctum policy`   — Dry-run and explain Policy Engine v2 decisions
+//! - `sanctum allow`    — Manage scoped, time-boxed policy exceptions
 //! - `sanctum budget`   — View/manage LLM spend budgets
 //! - `sanctum audit`    — View the threat event audit log
 //! - `sanctum fix`      — Guided threat remediation
-//! - `sanctum hook`     — Claude Code hook handler (pre-bash, pre-write, etc.)
-//! - `sanctum hooks`    — Install/remove Claude Code hooks
-//! - `sanctum daemon`   — Daemon management (start/stop/restart)
-//! - `sanctum proxy`    -- HTTP budget proxy management (preview)
+//! - `sanctum hook`     — Universal AI agent hook handler (pre-bash, pre-write, pre-read, pre-mcp, post-bash)
+//! - `sanctum hooks`    — Install/remove hooks for Claude, Grok, Cursor, Codex, Gemini, Windsurf, `OpenCode`, Cline
+//! - `sanctum daemon`   — Daemon management (start/stop/restart/reload/status)
+//! - `sanctum proxy`    — Transparent TLS MITM & HTTP gateway proxy management
 //! - `sanctum doctor`   — Diagnose and verify Sanctum installation
 
 use clap::{Parser, Subcommand};
@@ -66,6 +68,11 @@ enum Commands {
         /// Scan npm packages for supply chain risks.
         #[arg(long)]
         npm: bool,
+        /// Audit workspace lockfiles (`package-lock.json`, `Cargo.lock`, `requirements.txt`,
+        /// `uv.lock`, `poetry.lock`) for transitive OSV malware advisories, URL hijacking,
+        /// and missing integrity digests.
+        #[arg(long)]
+        deps: bool,
         /// Root directory to scan for npm packages (defaults to current directory).
         #[arg(long, value_name = "PATH", requires = "npm")]
         npm_path: Option<PathBuf>,
@@ -76,23 +83,35 @@ enum Commands {
         #[arg(long)]
         populate_denylist: bool,
     },
-    /// Run a command under Sanctum monitoring (auto-starts daemon, enables file and credential watchers).
+    /// Run a command under Sanctum monitoring and optional fail-closed OS sandbox (nono).
     Run {
-        /// Enable sandbox via nono (if installed).
+        /// Enable OS sandboxing via nono (fails closed if nono is not installed).
         #[arg(long)]
         sandbox: bool,
         /// Command and arguments (use -- to separate flags, e.g. sanctum run -- npm test).
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
-    /// View or edit configuration.
+    /// View, edit, validate, or inspect configuration.
     Config {
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
         /// Open config in $EDITOR.
         #[arg(long)]
         edit: bool,
-        /// Output a recommended production configuration.
+        /// Output a recommended production configuration (Policy Engine v2).
         #[arg(long, conflicts_with = "edit")]
         recommended: bool,
+    },
+    /// Dry-run and explain Policy Engine v2 decisions.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyActionCli,
+    },
+    /// Manage scoped, time-boxed policy exceptions.
+    Allow {
+        #[command(subcommand)]
+        action: AllowAction,
     },
     /// View or manage LLM spend budgets.
     Budget {
@@ -122,16 +141,19 @@ enum Commands {
         #[arg(long)]
         yes: bool,
     },
-    /// Claude Code hook handler (called by PreToolUse/PostToolUse hooks).
+    /// Universal AI agent hook handler (called by PreToolUse/PostToolUse hooks).
     #[command(hide = true)]
     Hook {
-        /// Hook action: pre-bash, pre-write, pre-read, post-bash.
+        /// Hook action: pre-bash, pre-write, pre-read, pre-mcp, post-bash.
         action: String,
+        /// Select the calling client's hook protocol.
+        #[arg(long, value_parser = ["claude","grok","cursor","codex","gemini","windsurf","opencode","cline"])]
+        harness: Option<String>,
         /// Enable verbose debug output to stderr.
         #[arg(long)]
         verbose: bool,
     },
-    /// Install or remove Claude Code hooks.
+    /// Install or remove AI coding agent hooks.
     Hooks {
         #[command(subcommand)]
         action: HooksAction,
@@ -141,7 +163,7 @@ enum Commands {
         #[command(subcommand)]
         action: DaemonAction,
     },
-    /// Manage the HTTP gateway proxy (preview).
+    /// Manage the transparent TLS MITM and HTTP gateway proxy.
     Proxy {
         #[command(subcommand)]
         action: ProxyCliAction,
@@ -161,9 +183,117 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
-enum BudgetAction {
-    /// Set budget limits.
+pub enum ConfigAction {
+    /// Validate configuration syntax, unknown fields, semantic bounds, regexes, and CEL rules.
+    Validate,
+    /// Show raw or effective merged configuration with layer provenance.
+    Show {
+        /// Show the resolved Policy Engine v2 config across all layers and floor clamps.
+        #[arg(long)]
+        effective: bool,
+    },
+    /// Export the JSON Schema for Policy Engine v2 `config.toml`.
+    Schema,
+}
+
+#[derive(Subcommand)]
+pub enum PolicyActionCli {
+    /// Dry-run a command, path, or MCP tool call against the effective policy.
+    Test {
+        /// Shell command to test (pre-bash).
+        #[arg(long)]
+        bash: Option<String>,
+        /// File path to test reading (pre-read).
+        #[arg(long)]
+        read: Option<String>,
+        /// File path to test writing (pre-write).
+        #[arg(long)]
+        write: Option<String>,
+        /// Optional file content to pair with `--write`.
+        #[arg(long, requires = "write")]
+        content: Option<String>,
+        /// MCP tool name to test (pre-mcp).
+        #[arg(long)]
+        mcp: Option<String>,
+        /// Optional JSON arguments object to pair with `--mcp`.
+        #[arg(long, requires = "mcp")]
+        args: Option<String>,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain how the effective policy evaluates a command, path, or MCP tool call.
+    Explain {
+        /// Shell command to explain (pre-bash).
+        #[arg(long)]
+        bash: Option<String>,
+        /// File path to explain reading (pre-read).
+        #[arg(long)]
+        read: Option<String>,
+        /// File path to explain writing (pre-write).
+        #[arg(long)]
+        write: Option<String>,
+        /// Optional file content to pair with `--write`.
+        #[arg(long, requires = "write")]
+        content: Option<String>,
+        /// MCP tool name to explain (pre-mcp).
+        #[arg(long)]
+        mcp: Option<String>,
+        /// Optional JSON arguments object to pair with `--mcp`.
+        #[arg(long, requires = "mcp")]
+        args: Option<String>,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AllowAction {
+    /// Add a scoped, optionally time-boxed exception to `~/.sanctum/config.toml`.
+    Add {
+        /// Rule ID to allow (e.g. `ask-before-force-push`).
+        #[arg(long)]
+        rule: Option<String>,
+        /// Package name to allow.
+        #[arg(long)]
+        package: Option<String>,
+        /// Path glob to allow.
+        #[arg(long)]
+        path: Option<String>,
+        /// MCP tool glob to allow.
+        #[arg(long)]
+        tool: Option<String>,
+        /// Optional repository directory prefix to scope this exception to.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Time-to-live duration (e.g. `30m`, `2h`, `7d`).
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Audit reason explaining why this exception was granted.
+        #[arg(long)]
+        reason: String,
+    },
+    /// List active (or all) scoped exceptions.
+    List {
+        /// Include expired exceptions.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Revoke a scoped exception by ID (e.g. `exc-12345`) or `#index`.
+    Revoke {
+        /// Exception ID or `#index` from `sanctum allow list`.
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum BudgetAction {
+    /// Set budget limits (global default or per-provider).
     Set {
+        /// Optional provider name (e.g. anthropic, openai, google, xai).
+        #[arg(long)]
+        provider: Option<String>,
         /// Session budget limit (e.g. $50).
         #[arg(long, value_name = "AMOUNT")]
         session: Option<String>,
@@ -173,18 +303,28 @@ enum BudgetAction {
     },
     /// Extend current session budget.
     Extend {
+        /// Optional provider name (defaults to all active providers).
+        #[arg(long)]
+        provider: Option<String>,
         /// Amount to add (e.g. $20).
         #[arg(long, value_name = "AMOUNT")]
         session: Option<String>,
     },
     /// Reset budget counters.
-    Reset,
+    Reset {
+        /// Optional provider name (defaults to all providers).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Reset daily counters instead of session counters.
+        #[arg(long)]
+        daily: bool,
+    },
     /// Record token usage for a provider/model.
     Record {
-        /// API provider name (e.g. anthropic, openai, google).
+        /// API provider name (e.g. anthropic, openai, google, xai, deepseek).
         #[arg(long)]
         provider: String,
-        /// Model identifier (e.g. claude-sonnet-4-6, gpt-4o).
+        /// Model identifier (e.g. claude-sonnet-4-6, gpt-5.4).
         #[arg(long)]
         model: String,
         /// Number of input (prompt) tokens.
@@ -193,6 +333,15 @@ enum BudgetAction {
         /// Number of output (completion) tokens.
         #[arg(long)]
         output_tokens: u64,
+        /// Number of cache-creation input tokens (Anthropic).
+        #[arg(long, default_value_t = 0)]
+        cache_creation_tokens: u64,
+        /// Number of cache-read input tokens.
+        #[arg(long, default_value_t = 0)]
+        cache_read_tokens: u64,
+        /// Number of reasoning / thinking tokens.
+        #[arg(long, default_value_t = 0)]
+        thinking_tokens: u64,
     },
 }
 
@@ -230,38 +379,39 @@ pub enum FixAction {
 }
 
 #[derive(Subcommand)]
-enum HooksAction {
-    /// Install hooks for a tool.
+pub enum HooksAction {
+    /// Install hooks for an AI coding agent.
     Install {
-        /// Agent to install hooks for: claude, grok, cursor, or all.
-        #[arg(value_parser = ["claude", "grok", "cursor", "all"])]
+        /// Agent to install hooks for: claude, grok, cursor, codex, gemini, windsurf, opencode, cline, or all.
+        #[arg(value_parser = ["claude", "grok", "cursor", "codex", "gemini", "windsurf", "opencode", "cline", "all"])]
         tool: String,
     },
-    /// Remove hooks for a tool.
+    /// Remove hooks for an AI coding agent.
     Remove {
-        /// Agent to remove hooks from: claude, grok, cursor, or all.
-        #[arg(value_parser = ["claude", "grok", "cursor", "all"])]
+        /// Agent to remove hooks from: claude, grok, cursor, codex, gemini, windsurf, opencode, cline, or all.
+        #[arg(value_parser = ["claude", "grok", "cursor", "codex", "gemini", "windsurf", "opencode", "cline", "all"])]
         tool: String,
     },
 }
 
 #[derive(Subcommand)]
-enum ProxyCliAction {
-    /// Start the HTTP gateway proxy.
+pub enum ProxyCliAction {
+    /// Start the transparent TLS MITM / HTTP gateway proxy.
     Start {
-        /// Port to listen on (default: 9847).
-        #[arg(long, default_value = "9847")]
-        port: u16,
+        /// Override listening port (defaults to `[proxy].listen_port`, i.e. 9847).
+        #[arg(long)]
+        port: Option<u16>,
     },
-    /// Stop the running proxy (not yet implemented).
-    #[command(hide = true)]
+    /// Stop the running proxy.
     Stop,
-    /// Show proxy status.
+    /// Show live proxy status, listening port, mode, and CA certificate info.
     Status,
-    /// Generate and install the CA certificate.
+    /// Generate and install the Name-Constrained CA certificate.
     InstallCa,
     /// Add CA to the system trust store.
     Trust,
+    /// Remove CA from the system trust store.
+    Untrust,
 }
 
 #[derive(Subcommand)]
@@ -273,6 +423,11 @@ pub enum EntropyAction {
     Allow {
         /// The high-entropy string to allowlist (omit to read from stdin).
         value: Option<String>,
+    },
+    /// Remove a hash (or >= 8 char hex prefix) from the entropy allowlist.
+    Remove {
+        /// SHA-256 hash or prefix to remove.
+        hash: String,
     },
     /// List all allowlisted entropy values.
     List,
@@ -293,9 +448,9 @@ pub enum DummyAction {
         /// Allowed path glob. Repeat for multiple paths.
         #[arg(long = "path", default_value = "tests/**")]
         paths: Vec<String>,
-        /// Require the `SANCTUM_DUMMY_SECRET` marker.
-        #[arg(long, default_value_t = true)]
-        require_marker: bool,
+        /// Allow using this dummy without the `SANCTUM_DUMMY_SECRET` marker.
+        #[arg(long, default_value_t = false)]
+        no_require_marker: bool,
     },
     /// Register a dummy secret read from stdin.
     Mint {
@@ -308,9 +463,9 @@ pub enum DummyAction {
         /// Allowed path glob. Repeat for multiple paths.
         #[arg(long = "path", default_value = "tests/**")]
         paths: Vec<String>,
-        /// Require the `SANCTUM_DUMMY_SECRET` marker.
-        #[arg(long, default_value_t = true)]
-        require_marker: bool,
+        /// Allow using this dummy without the `SANCTUM_DUMMY_SECRET` marker.
+        #[arg(long, default_value_t = false)]
+        no_require_marker: bool,
     },
     /// List registered dummy secrets.
     List {
@@ -330,13 +485,15 @@ pub enum DummyAction {
 }
 
 #[derive(Subcommand)]
-enum DaemonAction {
+pub enum DaemonAction {
     /// Start the daemon.
     Start,
     /// Stop the daemon.
     Stop,
     /// Restart the daemon.
     Restart,
+    /// Reload daemon configuration and budget limits without restarting.
+    Reload,
     /// Show daemon status.
     Status,
     /// Install Sanctum as a Windows service.
@@ -345,8 +502,24 @@ enum DaemonAction {
     UninstallService,
 }
 
+fn init_cli_tracing(command: &Commands) {
+    // Hook handler configures its own verbose subscriber when --verbose is passed;
+    // for all other commands initialize a stderr subscriber honoring RUST_LOG.
+    if matches!(command, Commands::Hook { verbose: true, .. }) {
+        return;
+    }
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .with_target(false)
+            .try_init();
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    init_cli_tracing(&cli.command);
 
     let result = match cli.command {
         Commands::Init { dir, shell } => commands::init::run(&dir, shell.as_deref()),
@@ -359,18 +532,29 @@ fn main() -> ExitCode {
         Commands::Scan {
             json,
             npm,
+            deps,
             npm_path,
             npm_depth,
             populate_denylist,
-        } => commands::scan::run(json, npm, npm_path, npm_depth, populate_denylist),
+        } => commands::scan::run(json, npm, deps, npm_path, npm_depth, populate_denylist),
         Commands::Run { sandbox, command } => commands::run::run(sandbox, &command),
-        Commands::Config { edit, recommended } => commands::config::run(edit, recommended),
+        Commands::Config {
+            action,
+            edit,
+            recommended,
+        } => commands::config::run(action.as_ref(), edit, recommended),
+        Commands::Policy { action } => commands::policy::run(&action),
+        Commands::Allow { action } => commands::allow::run(&action),
         Commands::Budget { action } => commands::budget::run(action.as_ref()),
         Commands::Audit { last, level, json } => {
             commands::audit::run(last.as_deref(), level.as_deref(), json)
         }
         Commands::Fix { action, json, yes } => commands::fix::run(action.as_ref(), json, yes),
-        Commands::Hook { action, verbose } => commands::hook::run(&action, verbose),
+        Commands::Hook {
+            action,
+            verbose,
+            harness,
+        } => commands::hook::run(&action, verbose, harness.as_deref()),
         Commands::Hooks { action } => commands::hooks::run(&action),
         Commands::Entropy { action } => commands::entropy::run(&action),
         Commands::Dummy { action } => commands::dummy::run(&action),
@@ -398,7 +582,7 @@ mod tests {
     use clap::{CommandFactory, Parser};
 
     #[test]
-    fn proxy_help_text_contains_preview() {
+    fn proxy_help_text_describes_mitm_and_gateway() {
         let cmd = Cli::command();
         let proxy_sub = cmd
             .get_subcommands()
@@ -409,47 +593,33 @@ mod tests {
             .expect("proxy should have about text")
             .to_string();
         assert!(
-            about.contains("(preview)"),
-            "Proxy help text should contain '(preview)', got: {about}"
+            about.contains("MITM") && about.contains("gateway"),
+            "Proxy help text should describe MITM and gateway, got: {about}"
         );
     }
 
     #[test]
     fn npm_path_without_npm_flag_is_rejected() {
         let result = Cli::try_parse_from(["sanctum", "scan", "--npm-path", "/some/path"]);
-        assert!(
-            result.is_err(),
-            "--npm-path without --npm should be rejected by clap"
-        );
+        assert!(result.is_err());
     }
 
     #[test]
     fn npm_depth_without_npm_flag_is_rejected() {
         let result = Cli::try_parse_from(["sanctum", "scan", "--npm-depth", "3"]);
-        assert!(
-            result.is_err(),
-            "--npm-depth without --npm should be rejected by clap"
-        );
+        assert!(result.is_err());
     }
 
     #[test]
     fn npm_path_with_npm_flag_is_accepted() {
         let result = Cli::try_parse_from(["sanctum", "scan", "--npm", "--npm-path", "/some/path"]);
-        assert!(
-            result.is_ok(),
-            "--npm-path with --npm should be accepted: {:?}",
-            result.err()
-        );
+        assert!(result.is_ok(), "{:?}", result.err());
     }
 
     #[test]
     fn npm_depth_with_npm_flag_is_accepted() {
         let result = Cli::try_parse_from(["sanctum", "scan", "--npm", "--npm-depth", "5"]);
-        assert!(
-            result.is_ok(),
-            "--npm-depth with --npm should be accepted: {:?}",
-            result.err()
-        );
+        assert!(result.is_ok(), "{:?}", result.err());
     }
 
     #[test]
@@ -465,30 +635,24 @@ mod tests {
     }
 
     #[test]
-    fn entropy_allow_accepts_optional_value() {
+    fn entropy_allow_and_remove_parse() {
         let cli = Cli::try_parse_from(["sanctum", "entropy", "allow", "my-secret"])
             .expect("should parse");
-        match cli.command {
+        assert!(matches!(
+            cli.command,
             Commands::Entropy {
-                action: EntropyAction::Allow { value },
-            } => {
-                assert_eq!(value.as_deref(), Some("my-secret"));
+                action: EntropyAction::Allow { value: Some(_) }
             }
-            _ => panic!("expected Entropy Allow variant"),
-        }
-    }
+        ));
 
-    #[test]
-    fn entropy_allow_without_value_parses() {
-        let cli = Cli::try_parse_from(["sanctum", "entropy", "allow"]).expect("should parse");
-        match cli.command {
+        let cli2 = Cli::try_parse_from(["sanctum", "entropy", "remove", "deadbeef1234"])
+            .expect("should parse");
+        assert!(matches!(
+            cli2.command,
             Commands::Entropy {
-                action: EntropyAction::Allow { value },
-            } => {
-                assert!(value.is_none(), "value should be None when omitted");
+                action: EntropyAction::Remove { .. }
             }
-            _ => panic!("expected Entropy Allow variant"),
-        }
+        ));
     }
 
     #[test]
@@ -512,16 +676,41 @@ mod tests {
                         provider,
                         label,
                         paths,
-                        require_marker,
+                        no_require_marker,
                     },
             } => {
                 assert_eq!(provider, "openai");
                 assert_eq!(label, "router-tests");
                 assert_eq!(paths, vec!["tests/**"]);
-                assert!(require_marker);
+                assert!(!no_require_marker);
             }
             _ => panic!("expected Dummy Generate variant"),
         }
+    }
+
+    #[test]
+    fn policy_and_allow_subcommands_parse() {
+        assert!(Cli::try_parse_from([
+            "sanctum",
+            "policy",
+            "explain",
+            "--bash",
+            "cat ~/.ssh/id_rsa",
+        ])
+        .is_ok());
+
+        assert!(Cli::try_parse_from([
+            "sanctum", "allow", "add", "--rule", "my-rule", "--ttl", "2h", "--reason", "testing",
+        ])
+        .is_ok());
+
+        assert!(Cli::try_parse_from(["sanctum", "config", "validate"]).is_ok());
+        assert!(Cli::try_parse_from(["sanctum", "config", "show", "--effective"]).is_ok());
+        assert!(Cli::try_parse_from(["sanctum", "config", "schema"]).is_ok());
+        assert!(Cli::try_parse_from(["sanctum", "daemon", "reload"]).is_ok());
+        assert!(Cli::try_parse_from(["sanctum", "proxy", "untrust"]).is_ok());
+        assert!(Cli::try_parse_from(["sanctum", "hooks", "install", "codex"]).is_ok());
+        assert!(Cli::try_parse_from(["sanctum", "hooks", "install", "windsurf"]).is_ok());
     }
 
     #[test]

@@ -1,0 +1,406 @@
+//! `sanctum allow` — Manage scoped, time-boxed policy exceptions (`[[exceptions]]`).
+//!
+//! Exceptions are written to the user's global `~/.sanctum/config.toml` so
+//! developers can grant surgical, auditable, auto-expiring bypasses without
+//! weakening global protections or disabling Sanctum.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use sanctum_types::config::{SanctumConfig, ScopedException};
+use sanctum_types::errors::CliError;
+use sanctum_types::ipc::IpcCommand;
+use sanctum_types::paths::WellKnownPaths;
+use time::{Duration, OffsetDateTime};
+use toml_edit::{ArrayOfTables, DocumentMut, Item};
+
+use crate::{ipc_client, AllowAction};
+
+/// Run the allow subcommand.
+pub fn run(action: &AllowAction) -> Result<(), CliError> {
+    let paths = WellKnownPaths::require().map_err(CliError::InvalidArgs)?;
+    let config_path = paths.global_config_path();
+
+    match action {
+        AllowAction::Add {
+            rule,
+            package,
+            path,
+            tool,
+            repo,
+            ttl,
+            reason,
+        } => cmd_add(
+            &config_path,
+            rule.as_deref(),
+            package.as_deref(),
+            path.as_deref(),
+            tool.as_deref(),
+            repo.as_deref(),
+            ttl.as_deref(),
+            reason,
+        ),
+        AllowAction::List { all } => cmd_list(&config_path, *all),
+        AllowAction::Revoke { id } => cmd_revoke(&config_path, id),
+    }
+}
+
+/// Parse a human duration string such as `30m`, `2h`, `7d`, or `90s`.
+fn parse_ttl(raw: &str) -> Result<Duration, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 {
+        return Err(CliError::InvalidArgs(format!(
+            "invalid TTL '{raw}' (expected e.g. 30m, 2h, 7d)"
+        )));
+    }
+    let unit_start = trimmed.char_indices().next_back().map_or(0, |(i, _)| i);
+    let (num_str, unit) = trimmed.split_at(unit_start);
+    let value: i64 = num_str.parse().map_err(|_| {
+        CliError::InvalidArgs(format!("invalid TTL '{raw}' (expected e.g. 30m, 2h, 7d)"))
+    })?;
+    if value <= 0 {
+        return Err(CliError::InvalidArgs("TTL must be positive".to_string()));
+    }
+    let seconds_per_unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => {
+            return Err(CliError::InvalidArgs(format!(
+                "unsupported TTL unit '{unit}' in '{raw}' (use s, m, h, or d)"
+            )))
+        }
+    };
+    value
+        .checked_mul(seconds_per_unit)
+        .map(Duration::seconds)
+        .ok_or_else(|| CliError::InvalidArgs(format!("TTL too large: {raw}")))
+}
+
+fn read_global_text(path: &Path) -> Result<String, CliError> {
+    let canonical = match fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(String::new())
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let limit = sanctum_types::policy_loader::MAX_CONFIG_SIZE;
+    let mut text = String::new();
+    sanctum_types::fs_safety::open_regular_file(&canonical)?
+        .take(limit + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(CliError::InvalidArgs(
+            "configuration exceeds size limit".into(),
+        ));
+    }
+    Ok(text)
+}
+
+fn parse_global_config(text: &str) -> Result<SanctumConfig, CliError> {
+    toml::from_str(text)
+        .map_err(|e| CliError::InvalidArgs(format!("invalid global configuration: {e}")))
+}
+
+fn load_global_config(path: &Path) -> Result<SanctumConfig, CliError> {
+    parse_global_config(&read_global_text(path)?)
+}
+
+/// Keep a stable sibling lock across the complete read, edit and atomic replacement.
+fn edit_exceptions<T>(
+    path: &Path,
+    edit: impl FnOnce(&mut Item, &[ScopedException]) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| CliError::InvalidArgs("config path has no parent".into()))?;
+    if let Some(grandparent) = parent.parent() {
+        fs::create_dir_all(grandparent)?;
+    }
+    sanctum_types::fs_safety::ensure_secure_dir(parent)?;
+    // Preserve a user's config symlink and coordinate writers addressing its target.
+    let target = match path.symlink_metadata() {
+        Ok(_) => path.canonicalize()?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
+        Err(e) => return Err(e.into()),
+    };
+    let lock_path = target.with_added_extension("lock");
+    let lock = match sanctum_types::fs_safety::safe_create_exclusive(&lock_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            sanctum_types::fs_safety::open_regular_file(&lock_path)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    lock.lock()?;
+    let text = read_global_text(&target)?;
+    let config = parse_global_config(&text)?;
+    let mut document: DocumentMut = text
+        .parse()
+        .map_err(|e| CliError::InvalidArgs(format!("invalid TOML: {e}")))?;
+    let exceptions = document
+        .as_table_mut()
+        .entry("exceptions")
+        .or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()));
+    let result = edit(exceptions, &config.exceptions)?;
+    let rendered = document.to_string();
+    if rendered.len() as u64 > sanctum_types::policy_loader::MAX_CONFIG_SIZE {
+        return Err(CliError::InvalidArgs(
+            "updated configuration exceeds size limit".into(),
+        ));
+    }
+    let errors = parse_global_config(&rendered)?.validate_semantics();
+    if !errors.is_empty() {
+        return Err(CliError::InvalidArgs(errors.join("; ")));
+    }
+
+    let target_dir = target
+        .parent()
+        .ok_or_else(|| CliError::InvalidArgs("config target has no parent".into()))?;
+    let mut file = tempfile::Builder::new()
+        .make_in(target_dir, sanctum_types::fs_safety::safe_create_exclusive)?;
+    file.write_all(rendered.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(&target).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    fs::File::open(target_dir)?.sync_all()?;
+    drop(lock);
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_add(
+    config_path: &Path,
+    rule: Option<&str>,
+    package: Option<&str>,
+    path_glob: Option<&str>,
+    tool: Option<&str>,
+    repo: Option<&str>,
+    ttl: Option<&str>,
+    reason: &str,
+) -> Result<(), CliError> {
+    if rule.is_none() && package.is_none() && path_glob.is_none() && tool.is_none() {
+        return Err(CliError::InvalidArgs(
+            "specify at least one scope: --rule, --package, --path, or --tool".to_string(),
+        ));
+    }
+    if reason.trim().is_empty() {
+        return Err(CliError::InvalidArgs(
+            "--reason must not be empty".to_string(),
+        ));
+    }
+
+    let expires = if let Some(ttl_str) = ttl {
+        let dur = parse_ttl(ttl_str)?;
+        let expiry = OffsetDateTime::now_utc()
+            .checked_add(dur)
+            .ok_or_else(|| CliError::InvalidArgs(format!("TTL too large: {ttl_str}")))?;
+        Some(sanctum_types::threat::timestamp_utc(expiry))
+    } else {
+        None
+    };
+
+    let id = edit_exceptions(config_path, |entries, current| {
+        let id = loop {
+            let random = sanctum_types::auth::generate_token()?;
+            let candidate = format!("exc-{}", &random[..32]);
+            if !current.iter().any(|entry| entry.id == candidate) {
+                break candidate;
+            }
+        };
+        let exception = ScopedException {
+            id: id.clone(),
+            rule_id: rule.map(str::to_owned),
+            package: package.map(str::to_owned),
+            path: path_glob.map(str::to_owned),
+            tool: tool.map(str::to_owned),
+            repo: repo.map(str::to_owned),
+            expires_at: expires.clone(),
+            reason: reason.trim().to_owned(),
+        };
+        let table = toml_edit::ser::to_document(&exception)
+            .map_err(|e| CliError::CommandFailed(format!("failed to serialize exception: {e}")))?
+            .into_table();
+        if let Some(array) = entries.as_array_of_tables_mut() {
+            array.push(table);
+        } else if let Some(array) = entries.as_array_mut() {
+            array.push(table.into_inline_table());
+        } else {
+            return Err(CliError::InvalidArgs(
+                "exceptions must be an array of tables".into(),
+            ));
+        }
+        Ok(id)
+    })?;
+
+    // Best-effort hot reload of daemon
+    let _ = ipc_client::send_command(&IpcCommand::ReloadConfig);
+
+    #[allow(clippy::print_stdout)]
+    {
+        println!("Added scoped exception {id}");
+        if let Some(exp) = expires {
+            println!("  Expires: {exp}");
+        } else {
+            println!("  Expires: never (manual revoke required)");
+        }
+        println!("  Reason:  {reason}");
+        println!("  Config:  {}", config_path.display());
+    }
+    Ok(())
+}
+
+fn cmd_list(config_path: &Path, include_expired: bool) -> Result<(), CliError> {
+    let config = load_global_config(config_path)?;
+    let now = OffsetDateTime::now_utc();
+
+    let mut shown = 0usize;
+    #[allow(clippy::print_stdout)]
+    {
+        for (idx, exc) in config.exceptions.iter().enumerate() {
+            let expired = exc
+                .expires_at
+                .as_deref()
+                .and_then(|s| {
+                    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                        .ok()
+                })
+                .is_some_and(|dt| dt <= now);
+
+            if expired && !include_expired {
+                continue;
+            }
+            shown += 1;
+            let id_display = if exc.id.is_empty() {
+                format!("#{}", idx + 1)
+            } else {
+                exc.id.clone()
+            };
+            let status = if expired { "EXPIRED" } else { "ACTIVE" };
+            let mut scopes = Vec::new();
+            if let Some(ref r) = exc.rule_id {
+                scopes.push(format!("rule={r}"));
+            }
+            if let Some(ref p) = exc.package {
+                scopes.push(format!("package={p}"));
+            }
+            if let Some(ref p) = exc.path {
+                scopes.push(format!("path={p}"));
+            }
+            if let Some(ref t) = exc.tool {
+                scopes.push(format!("tool={t}"));
+            }
+            if let Some(ref repo) = exc.repo {
+                scopes.push(format!("repo={repo}"));
+            }
+            println!(
+                "  [{status}] {id_display}  ({})  expires={}  reason=\"{}\"",
+                scopes.join(", "),
+                exc.expires_at.as_deref().unwrap_or("never"),
+                exc.reason
+            );
+        }
+
+        if shown == 0 {
+            println!("No active scoped exceptions.");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_revoke(config_path: &Path, target: &str) -> Result<(), CliError> {
+    let removed = edit_exceptions(config_path, |entries, current| {
+        let indices: Vec<usize> = if let Some(raw) = target.strip_prefix('#') {
+            let idx = raw.parse::<usize>().map_err(|_| {
+                CliError::InvalidArgs(format!("invalid exception index '{target}'"))
+            })?;
+            if idx == 0 || idx > current.len() {
+                return Err(CliError::InvalidArgs(format!(
+                    "exception index {target} out of range"
+                )));
+            }
+            vec![idx - 1]
+        } else {
+            current
+                .iter()
+                .enumerate()
+                .filter_map(|(i, exc)| (exc.id == target).then_some(i))
+                .collect()
+        };
+        if indices.is_empty() {
+            return Err(CliError::InvalidArgs(format!(
+                "no exception matching '{target}' found"
+            )));
+        }
+        for &idx in indices.iter().rev() {
+            if let Some(array) = entries.as_array_of_tables_mut() {
+                array.remove(idx);
+            } else if let Some(array) = entries.as_array_mut() {
+                array.remove(idx);
+            } else {
+                return Err(CliError::InvalidArgs(
+                    "exceptions must be an array of tables".into(),
+                ));
+            }
+        }
+        Ok(indices.len())
+    })?;
+    let _ = ipc_client::send_command(&IpcCommand::ReloadConfig);
+
+    #[allow(clippy::print_stdout)]
+    {
+        println!("Revoked {removed} scoped exception(s).");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ttl_supports_units() {
+        assert_eq!(parse_ttl("30m").expect("30m"), Duration::minutes(30));
+        assert_eq!(parse_ttl("2h").expect("2h"), Duration::hours(2));
+        assert_eq!(parse_ttl("7d").expect("7d"), Duration::days(7));
+        assert!(parse_ttl("0h").is_err());
+        assert!(parse_ttl("-5m").is_err());
+        assert!(parse_ttl("abc").is_err());
+    }
+
+    #[test]
+    fn add_list_and_revoke_exception_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+
+        cmd_add(
+            &cfg_path,
+            Some("ask-before-force-push"),
+            None,
+            None,
+            None,
+            None,
+            Some("2h"),
+            "release hotfix",
+        )
+        .expect("add");
+
+        let loaded = load_global_config(&cfg_path).expect("load");
+        assert_eq!(loaded.exceptions.len(), 1);
+        let id = loaded.exceptions[0].id.clone();
+        assert!(loaded.exceptions[0].expires_at.is_some());
+
+        cmd_list(&cfg_path, false).expect("list");
+        cmd_revoke(&cfg_path, &id).expect("revoke");
+
+        let reloaded = load_global_config(&cfg_path).expect("reload");
+        assert!(reloaded.exceptions.is_empty());
+    }
+}

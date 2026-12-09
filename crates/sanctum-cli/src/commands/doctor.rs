@@ -1,9 +1,10 @@
 //! `sanctum doctor` — Validate Sanctum installation health.
 
-use sanctum_types::config::SanctumConfig;
+use sanctum_firewall::policy_engine;
 use sanctum_types::errors::CliError;
 use sanctum_types::ipc::IpcCommand;
 use sanctum_types::paths::WellKnownPaths;
+use sanctum_types::policy_loader;
 
 use crate::ipc_client;
 
@@ -40,6 +41,7 @@ impl Check {
 /// # Errors
 ///
 /// Returns `CliError::Io` if output cannot be written.
+#[allow(clippy::too_many_lines)]
 pub fn run() -> Result<(), CliError> {
     let paths = WellKnownPaths::default();
 
@@ -58,7 +60,7 @@ pub fn run() -> Result<(), CliError> {
         },
         Check {
             name: "Config",
-            result: check_config(&paths),
+            result: check_config(policy_loader::load_effective_config()),
         },
         Check {
             name: "Data directories",
@@ -81,16 +83,40 @@ pub fn run() -> Result<(), CliError> {
             result: check_node(),
         },
         Check {
+            name: "Proxy CA",
+            result: check_proxy_ca(&paths),
+        },
+        Check {
             name: "Claude hooks",
-            result: check_claude_hooks(),
+            result: check_agent_hooks("claude"),
         },
         Check {
             name: "Grok hooks",
-            result: check_agent_hooks(".grok/hooks/sanctum.json", "sanctum hooks install grok"),
+            result: check_agent_hooks("grok"),
         },
         Check {
             name: "Cursor hooks",
-            result: check_agent_hooks(".cursor/hooks.json", "sanctum hooks install cursor"),
+            result: check_agent_hooks("cursor"),
+        },
+        Check {
+            name: "Codex hooks",
+            result: check_agent_hooks("codex"),
+        },
+        Check {
+            name: "Gemini hooks",
+            result: check_agent_hooks("gemini"),
+        },
+        Check {
+            name: "Windsurf Cascade hooks",
+            result: check_agent_hooks("windsurf"),
+        },
+        Check {
+            name: "OpenCode hooks",
+            result: check_agent_hooks("opencode"),
+        },
+        Check {
+            name: "Cline hooks",
+            result: check_agent_hooks("cline"),
         },
     ];
 
@@ -127,27 +153,18 @@ pub fn run() -> Result<(), CliError> {
 
 /// Check whether the `sanctum` binary is on `PATH`.
 fn check_sanctum_binary() -> CheckResult {
-    match std::process::Command::new("which").arg("sanctum").output() {
-        Ok(output) if output.status.success() => {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            CheckResult::Pass(path)
-        }
-        _ => CheckResult::Fail("not found on PATH".to_string()),
-    }
+    crate::commands::find_in_path("sanctum").map_or_else(
+        || CheckResult::Fail("not found on PATH".to_string()),
+        |path| CheckResult::Pass(path.display().to_string()),
+    )
 }
 
 /// Check whether the `sanctum-daemon` binary is on `PATH`.
 fn check_daemon_binary() -> CheckResult {
-    match std::process::Command::new("which")
-        .arg("sanctum-daemon")
-        .output()
-    {
-        Ok(output) if output.status.success() => {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            CheckResult::Pass(path)
-        }
-        _ => CheckResult::Fail("not found on PATH".to_string()),
-    }
+    crate::commands::find_in_path("sanctum-daemon").map_or_else(
+        || CheckResult::Fail("not found on PATH".to_string()),
+        |path| CheckResult::Pass(path.display().to_string()),
+    )
 }
 
 /// Check whether the daemon is reachable via IPC.
@@ -159,23 +176,55 @@ fn check_daemon_reachable() -> CheckResult {
     }
 }
 
-/// Check for a valid configuration file.
-fn check_config(paths: &WellKnownPaths) -> CheckResult {
-    // One resolver decides where the global config lives, so a config this
-    // check calls healthy is the same file the hooks read.
-    let global_config = paths.global_config_path();
-    let config_path = global_config.exists().then_some(global_config);
+/// Check effective configuration (global + local + managed) including CEL and regex validation.
+fn check_config(config: Result<policy_loader::ResolvedConfig, String>) -> CheckResult {
+    match config {
+        Ok(resolved) => {
+            let semantic_errors = resolved.config.validate_semantics();
+            if !semantic_errors.is_empty() {
+                return CheckResult::Fail(format!(
+                    "semantic validation error: {}",
+                    semantic_errors.join("; ")
+                ));
+            }
+            let cel_errors = policy_engine::validate_all_cel_rules(&resolved.config);
+            if !cel_errors.is_empty() {
+                return CheckResult::Fail(format!("CEL rule errors: {}", cel_errors.join("; ")));
+            }
+            let layers_summary = resolved
+                .layers
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            if resolved.layers.is_empty() {
+                CheckResult::Warn("no config file found (using built-in defaults)".to_string())
+            } else if !resolved.floor_clamps.is_empty() {
+                CheckResult::Warn(format!(
+                    "{layers_summary} (with {} local security-floor clamp(s))",
+                    resolved.floor_clamps.len()
+                ))
+            } else {
+                CheckResult::Pass(layers_summary)
+            }
+        }
+        Err(e) => CheckResult::Fail(format!("configuration error: {e}")),
+    }
+}
 
-    let Some(path) = config_path else {
-        return CheckResult::Warn("no config file found (using defaults)".to_string());
-    };
-
-    match std::fs::read_to_string(&path) {
-        Ok(contents) => match toml::from_str::<SanctumConfig>(&contents) {
-            Ok(_) => CheckResult::Pass(path.display().to_string()),
-            Err(e) => CheckResult::Fail(format!("parse error in {}: {e}", path.display())),
-        },
-        Err(e) => CheckResult::Fail(format!("cannot read {}: {e}", path.display())),
+/// Check whether the proxy CA certificate and key are installed with safe permissions.
+fn check_proxy_ca(paths: &WellKnownPaths) -> CheckResult {
+    let cert_path = sanctum_proxy::ca::default_cert_path(&paths.data_dir);
+    let key_path = sanctum_proxy::ca::default_key_path(&paths.data_dir);
+    if !cert_path.exists() || !key_path.exists() {
+        return CheckResult::Warn(
+            "not installed (optional — run `sanctum proxy install-ca` for TLS MITM budget proxy)"
+                .to_string(),
+        );
+    }
+    match sanctum_proxy::ca::load_ca(&cert_path, &key_path) {
+        Ok(_) => CheckResult::Pass(cert_path.display().to_string()),
+        Err(e) => CheckResult::Fail(format!("CA load failed: {e}")),
     }
 }
 
@@ -212,17 +261,16 @@ fn check_python() -> CheckResult {
 
 /// Check whether `nono` sandbox is available.
 fn check_nono() -> CheckResult {
-    match std::process::Command::new("which").arg("nono").output() {
-        Ok(output) if output.status.success() => {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            CheckResult::Pass(path)
-        }
-        _ => CheckResult::Warn(
-            "not installed (optional \u{2014} provides filesystem sandboxing). \
-             See: https://nono.sh"
-                .to_string(),
-        ),
-    }
+    crate::commands::find_in_path("nono").map_or_else(
+        || {
+            CheckResult::Warn(
+                "not installed (optional \u{2014} provides kernel-enforced filesystem sandboxing for `sanctum run --sandbox`). \
+                 See: https://nono.sh"
+                    .to_string(),
+            )
+        },
+        |path| CheckResult::Pass(path.display().to_string()),
+    )
 }
 
 /// Check whether npm `ignore-scripts` is enabled.
@@ -263,59 +311,21 @@ fn check_node() -> CheckResult {
     }
 }
 
-/// Check whether Claude Code hooks reference Sanctum.
-fn check_claude_hooks() -> CheckResult {
-    let settings_path = match std::env::var_os("HOME") {
-        Some(home) => std::path::PathBuf::from(home).join(".claude/settings.json"),
-        None => return CheckResult::Warn("cannot determine HOME directory".to_string()),
+fn check_agent_hooks(client: &str) -> CheckResult {
+    let registered = match client {
+        "opencode" => super::agent_adapters::opencode_installed(),
+        "cline" => super::agent_adapters::cline_installed(),
+        _ => super::hooks::registration_present(client),
     };
-
-    if !settings_path.exists() {
-        return CheckResult::Warn("not installed (~/.claude/settings.json not found)".to_string());
+    if registered {
+        CheckResult::Pass(
+            "hook definitions present (client enablement requires a live check)".to_owned(),
+        )
+    } else {
+        CheckResult::Warn(format!(
+            "missing or outdated hook definitions — run: sanctum hooks install {client}"
+        ))
     }
-
-    std::fs::read_to_string(&settings_path).map_or_else(
-        |_| CheckResult::Warn("cannot read ~/.claude/settings.json".to_string()),
-        |contents| {
-            if contents.contains("sanctum") {
-                CheckResult::Pass("installed".to_string())
-            } else {
-                CheckResult::Warn(
-                    "not installed (settings.json exists but does not reference sanctum)"
-                        .to_string(),
-                )
-            }
-        },
-    )
-}
-
-/// Check that an agent's hook file exists and invokes Sanctum.
-///
-/// Every agent on the machine needs its own hook registration: an installation
-/// that covers only Claude Code leaves Grok and Cursor running unguarded on the
-/// same repositories, which is exactly the gap this check makes visible.
-fn check_agent_hooks(relative_path: &str, install_hint: &str) -> CheckResult {
-    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
-        return CheckResult::Warn("cannot determine HOME directory".to_string());
-    };
-    let path = home.join(relative_path);
-
-    if !path.exists() {
-        return CheckResult::Warn(format!("not installed — run: {install_hint}"));
-    }
-
-    std::fs::read_to_string(&path).map_or_else(
-        |_| CheckResult::Warn(format!("cannot read ~/{relative_path}")),
-        |contents| {
-            if contents.contains("sanctum hook") {
-                CheckResult::Pass("installed".to_string())
-            } else {
-                CheckResult::Warn(format!(
-                    "~/{relative_path} exists but does not reference sanctum — run: {install_hint}"
-                ))
-            }
-        },
-    )
 }
 
 #[cfg(test)]
@@ -353,17 +363,12 @@ mod tests {
         let config_file = dir.path().join("config.toml");
         std::fs::write(&config_file, "[sentinel]\nwatch_pth = true\n").expect("write config");
 
-        let paths = WellKnownPaths {
-            ssh_dir: dir.path().join(".ssh"),
-            data_dir: dir.path().to_path_buf(),
-            config_dir: dir.path().to_path_buf(),
-            quarantine_dir: dir.path().join("quarantine"),
-            log_dir: dir.path().join("logs"),
-            pid_file: dir.path().join("sanctum.pid"),
-            socket_path: dir.path().join("sanctum.sock"),
-        };
-
-        let result = check_config(&paths);
+        let result = check_config(policy_loader::load_effective_config_from(
+            None,
+            Some(&config_file),
+            None,
+            Some(dir.path()),
+        ));
         assert!(
             matches!(&result, CheckResult::Pass(p) if p.contains("config.toml")),
             "expected Pass containing config.toml, got {result:?}"

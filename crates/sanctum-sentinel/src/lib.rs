@@ -21,3 +21,5 @@ pub mod network;
 pub mod npm;
 pub mod pth;
 pub mod watcher;
+
+pub use sanctum_types::fs_safety::open_regular_file;

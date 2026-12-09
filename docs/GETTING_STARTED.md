@@ -1,6 +1,6 @@
 # Getting Started with Sanctum
 
-Get from zero to a fully protected AI coding session in under 5 minutes.
+Install Sanctum, connect your coding agent, and verify which controls are active in your workspace.
 
 ## Prerequisites
 
@@ -14,7 +14,7 @@ Get from zero to a fully protected AI coding session in under 5 minutes.
 ```bash
 git clone https://github.com/postrv/sanctum-oss
 cd sanctum-oss
-cargo build --release
+cargo build --locked --release
 # Copy both binaries to your PATH:
 sudo cp target/release/sanctum target/release/sanctum-daemon /usr/local/bin/
 ```
@@ -25,7 +25,7 @@ sudo cp target/release/sanctum target/release/sanctum-daemon /usr/local/bin/
 curl -fsSL https://raw.githubusercontent.com/postrv/sanctum-oss/main/scripts/install.sh | sh
 ```
 
-The installer verifies SHA-256 checksums and, if [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) is available, Sigstore signatures. See [SECURITY.md](SECURITY.md) for details.
+The installer requires cosign by default and verifies the signed release manifest before installing both binaries. See [SECURITY.md](SECURITY.md) for details.
 
 ### Verify
 
@@ -104,16 +104,18 @@ View your current configuration:
 sanctum config
 ```
 
-Generate an opinionated production configuration:
+Print the recommended configuration for review:
 
 ```bash
-sanctum config --recommended > .sanctum/config.toml
+sanctum config --recommended
 ```
 
-Edit configuration in your preferred editor:
+Use the global configuration for trusted settings. Project-local policy can tighten the effective policy. Edit your configuration and check its effective values with:
 
 ```bash
 sanctum config --edit
+sanctum config validate
+sanctum config show --effective
 ```
 
 ## Common commands
@@ -126,7 +128,7 @@ sanctum config --edit
 | `sanctum audit --last 24h` | View recent threat events |
 | `sanctum fix list` | List unresolved threats |
 | `sanctum budget set --daily "$100"` | Set daily spend limit |
-| `sanctum run --sandbox -- claude` | Run Claude with full protections |
+| `sanctum run --sandbox -- claude` | Launch Claude inside the configured OS sandbox |
 
 ## Troubleshooting
 

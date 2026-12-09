@@ -1,6 +1,6 @@
 # Production readiness review
 
-**9 December 2026 · v0.6.0 release candidate.** The public candidate at `1c39532` differs from the hosted-tested commit `bd82497` only in this report. The local follow-up changes Grok and IDE hooks, exception locking, daemon startup and Ubuntu sandbox qualification. Native Windows results for those changes are pending.
+**9 December 2026 · v0.6.0 release candidate.** Hosted native Windows and Ubuntu 24.04 checks passed at `5511075` ([run `48425794901`](https://github.com/postrv/sanctum-oss/actions/runs/48425794901)). The latest commit differs from `5511075` only in this report. Public release still requires merging to `main` and running the tagged `v0.6.0` Sigstore signing/upgrade release workflow (plus optional live GUI checks in Cursor, Cline, legacy Windsurf, and Windows Grok).
 
 ## Competitive comparison
 
@@ -42,9 +42,9 @@ Sanctum serves developers who want checkout-level OS isolation, tool hooks, pack
 
 | Check | Result and revision |
 |---|---|
-| Rust workspace | At `bd82497`, Rust 1.94.0 passed 2,149 tests on ARM64 macOS, 2,150 on hosted x86_64 Linux (`ubuntu-24.04`), and 2,085 on hosted x86_64 Windows (`windows-latest`), including ignored tests on macOS and Linux. Formatting and strict workspace Clippy passed. |
-| Windows | [Candidate run `48409124654`](https://github.com/postrv/sanctum-oss/actions/runs/48409124654) passed all 2,085 native `x86_64-pc-windows-msvc` tests in 2m 40s, including `windows_file_permissions` native NTFS DACL readback, CA/PID/exception storage, and 8-way concurrent `sanctum allow` edits using read+append `LockFileEx` locks. |
-| Isolation | Pinned nono 0.81.0 passed local Seatbelt and hosted `ubuntu-24.04` Landlock tests (run `48409124654`, 2m 06s), including policy-checked TLS mediation, disallowed-host rejection and Linux direct-gateway refusal. That hosted run temporarily disabled Ubuntu’s host-wide AppArmor user-namespace restriction. The latest local workflow exercises a per-binary profile. |
+| Rust workspace | At `5511075`, Rust 1.94.0 passed 2,159 tests on ARM64 macOS, 2,160 on hosted x86_64 Linux (`ubuntu-24.04`), and 2,093 on hosted x86_64 Windows (`windows-latest`), including ignored tests on macOS and Linux. Formatting and strict workspace Clippy passed. |
+| Windows | [Candidate run `48425794901`](https://github.com/postrv/sanctum-oss/actions/runs/48425794901) passed all 2,093 native `x86_64-pc-windows-msvc` tests on `5511075` in 4m 20s, including `windows_file_permissions` native NTFS DACL readback, `open_lock_file` / `prepare_config_dir` reparse-point and concurrent `LockFileEx` tests, and the Windows PowerShell Grok missing-binary fail-closed regression. |
+| Isolation | Pinned nono 0.81.0 passed local macOS Seatbelt and hosted `ubuntu-24.04` Landlock tests ([run `48425794901`](https://github.com/postrv/sanctum-oss/actions/runs/48425794901), 1m 54s) using `--hosted-apparmor` with a scoped per-binary AppArmor profile while host `kernel.apparmor_restrict_unprivileged_userns` remained `1` throughout, covering policy-checked TLS mediation, disallowed-host rejection, and Linux direct-gateway refusal. |
 | Model checking and stress tests | All 13 bounded Kani harnesses, six Loom models and nine properties at 10,000 cases each passed. A development-mode AddressSanitizer fuzz run exercised the changed startup-file parser 127,501 times in 31 seconds. |
 | Release inputs | Cargo Deny passed. The locked fuzz manifest resolved. Actionlint, installer ShellCheck and installer fixtures passed. The release workflow’s pinned CycloneDX 0.5.10 produced inventories with 309 CLI and 278 daemon components across targets. |
 
@@ -93,9 +93,8 @@ The Google `gemini-2.5-pro*` and `gemini-3*-pro*` tables apply tiered prompt-tok
 
 ## Remaining release-candidate qualification gates
 
-1. **Qualify the candidate revision on hosted runners.** The bounded job exercises native Windows locking and the Ubuntu runner’s scoped AppArmor profile. Record the results against the revision intended for release. Each of its two jobs has a 25-minute timeout.
-2. **Qualify client-specific claims.** Cursor, Cline and legacy Windsurf have compiled-hook fixture coverage. Before certifying those editors, observe their allow, deny and approval-required behavior in live sessions. For Cursor, also check the next model request for a benign and a flagged MCP result. For Grok on Windows, check normal and missing-executable behavior in the native client.
-3. **Run the tagged release workflow after release approval.** The `v0.6.0` tag launches the full matrix, Kani, reproducible builds, all five release targets and kernel sandbox tests. The workflow signs the binaries and SBOMs with Sigstore OIDC and verifies the signed `v0.5.0` → `v0.6.0` → `v0.5.0` upgrade and rollback before publishing.
+1. **Optional live client smoke checks.** Cursor, Cline and legacy Windsurf have compiled-hook fixture coverage, and five CLI clients passed live sessions. Before certifying those editors or native Windows Grok, observe their allow, deny and approval-required behavior in live sessions (and check Cursor's next model request for benign vs flagged MCP results).
+2. **Merge and run the tagged `v0.6.0` release workflow after release approval.** Merge `codex/release-0.6.0` into `main` and push the `v0.6.0` tag to launch the full matrix, Kani, reproducible builds, all five release targets and kernel sandbox tests. The workflow signs the binaries and SBOMs with Sigstore OIDC and verifies the signed `v0.5.0` → `v0.6.0` → `v0.5.0` upgrade and rollback before publishing.
 
 ## Evidence required for billing and competitive claims
 

@@ -498,6 +498,15 @@ fn e2e_nested_invocation_layers_parent_and_child_restrictions() {
 
 #[test]
 fn concurrent_exception_edits_preserve_admin_changes_and_comments() {
+    // NTFS replacement failures depend on when competing processes open the
+    // destination. Exercise fresh lock creation and replacement in each round.
+    let rounds = if cfg!(windows) { 24 } else { 1 };
+    for _ in 0..rounds {
+        check_concurrent_exception_edits();
+    }
+}
+
+fn check_concurrent_exception_edits() {
     use std::collections::HashSet;
     use std::sync::Barrier;
     let home = TempDir::new().expect("home");

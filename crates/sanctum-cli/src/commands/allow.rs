@@ -79,6 +79,18 @@ fn parse_ttl(raw: &str) -> Result<Duration, CliError> {
         .ok_or_else(|| CliError::InvalidArgs(format!("TTL too large: {raw}")))
 }
 
+fn io_context<'a>(
+    operation: &'static str,
+    path: &'a Path,
+) -> impl FnOnce(io::Error) -> io::Error + 'a {
+    move |error| {
+        io::Error::new(
+            error.kind(),
+            format!("{operation} {}: {error}", path.display()),
+        )
+    }
+}
+
 fn read_global_text(path: &Path) -> Result<String, CliError> {
     let canonical = match fs::canonicalize(path) {
         Ok(path) => path,
@@ -88,13 +100,15 @@ fn read_global_text(path: &Path) -> Result<String, CliError> {
         {
             return Ok(String::new())
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(io_context("resolve config", path)(e).into()),
     };
     let limit = sanctum_types::policy_loader::MAX_CONFIG_SIZE;
     let mut text = String::new();
-    sanctum_types::fs_safety::open_regular_file(&canonical)?
+    sanctum_types::fs_safety::open_regular_file(&canonical)
+        .map_err(io_context("open config", &canonical))?
         .take(limit + 1)
-        .read_to_string(&mut text)?;
+        .read_to_string(&mut text)
+        .map_err(io_context("read config", &canonical))?;
     if text.len() as u64 > limit {
         return Err(CliError::InvalidArgs(
             "configuration exceeds size limit".into(),
@@ -140,18 +154,23 @@ fn edit_exceptions<T>(
     let parent = path
         .parent()
         .ok_or_else(|| CliError::InvalidArgs("config path has no parent".into()))?;
-    prepare_config_dir(parent)?;
+    prepare_config_dir(parent).map_err(io_context("prepare config directory", parent))?;
     // Preserve a user's config symlink and coordinate writers addressing its target.
     let target = match path.symlink_metadata() {
-        Ok(_) => path.canonicalize()?,
+        Ok(_) => path
+            .canonicalize()
+            .map_err(io_context("resolve config", path))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(io_context("inspect config", path)(e).into()),
     };
     let lock_path = target.with_added_extension("lock");
-    let lock = sanctum_types::fs_safety::open_lock_file(&lock_path)?;
-    lock.lock()?;
+    let lock = sanctum_types::fs_safety::open_lock_file(&lock_path)
+        .map_err(io_context("open config lock", &lock_path))?;
+    lock.lock()
+        .map_err(io_context("acquire config lock", &lock_path))?;
     #[cfg(windows)]
-    sanctum_types::fs_safety::ensure_secure_dir(parent)?;
+    sanctum_types::fs_safety::ensure_secure_dir(parent)
+        .map_err(io_context("secure config directory", parent))?;
     let text = read_global_text(&target)?;
     let config = parse_global_config(&text)?;
     let mut document: DocumentMut = text
@@ -177,10 +196,18 @@ fn edit_exceptions<T>(
         .parent()
         .ok_or_else(|| CliError::InvalidArgs("config target has no parent".into()))?;
     let mut file = tempfile::Builder::new()
-        .make_in(target_dir, sanctum_types::fs_safety::safe_create_exclusive)?;
-    file.write_all(rendered.as_bytes())?;
-    file.as_file().sync_all()?;
-    file.persist(&target).map_err(|e| e.error)?;
+        .make_in(target_dir, sanctum_types::fs_safety::safe_create_exclusive)
+        .map_err(io_context("create replacement config in", target_dir))?;
+    file.write_all(rendered.as_bytes())
+        .map_err(io_context("write replacement config", file.path()))?;
+    file.as_file()
+        .sync_all()
+        .map_err(io_context("sync replacement config", file.path()))?;
+    // Rust's Windows rename supports replacing a file held by a share-delete
+    // reader. tempfile's persist uses only the older MoveFileExW operation.
+    fs::rename(file.path(), &target).map_err(io_context("replace config", &target))?;
+    file.disable_cleanup(true);
+    drop(file);
     #[cfg(unix)]
     fs::File::open(target_dir)?.sync_all()?;
     drop(lock);
@@ -427,6 +454,33 @@ mod tests {
         assert!(fs::read_to_string(&target)
             .unwrap()
             .starts_with("# managed config"));
+    }
+
+    #[test]
+    fn edit_replaces_config_while_a_reader_holds_the_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# workstation config\n";
+        fs::write(&path, original).unwrap();
+        // Ordinary Rust file opens on Windows permit delete sharing.
+        let mut reader = fs::File::open(&path).unwrap();
+        cmd_add(
+            &path,
+            Some("review"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            "reviewed",
+        )
+        .expect("atomically replace the config with a reader still open");
+        let mut old_contents = String::new();
+        reader.read_to_string(&mut old_contents).unwrap();
+        assert_eq!(old_contents, original);
+        let new_config = load_global_config(&path).unwrap();
+        assert_eq!(new_config.exceptions.len(), 1);
+        assert_eq!(new_config.exceptions[0].reason, "reviewed");
     }
 
     #[test]

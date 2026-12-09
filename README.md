@@ -107,7 +107,7 @@ sanctum hooks install claude
 
 Claude Code, Grok CLI, Cursor and legacy Windsurf Cascade use their client-specific hook definitions. Codex loads its user hooks after trust review. Gemini CLI uses `BeforeTool` and `AfterTool` in its settings. OpenCode uses the v2 plugin interface. The Cline adapter targets the VS Code extension on Unix and requires hooks to be enabled in Cline. The events each client exposes determine which operations Sanctum sees. `sanctum doctor` checks local registration files. Confirm a policy decision in the client when rolling out or upgrading it.
 
-The handlers check supported shell commands, file operations and MCP calls. MCP rules cover tool names, arguments, paths and CEL expressions. `mcp.scan_outputs_for_injection` can replace a flagged MCP result before the next model request in Claude Code and Grok CLI. The tool has already run at that point. `mcp.pin_schemas = true` fails policy validation because the hooks do not observe tool schemas.
+The handlers check supported shell commands, file operations and MCP calls. MCP rules cover tool names, arguments, paths and CEL expressions. In live Claude Code and Grok CLI sessions, `mcp.scan_outputs_for_injection` replaced flagged MCP results before the next model request. The Cursor adapter emits a replacement on MCP `postToolUse`, verified with compiled-hook fixtures. Legacy Windsurf post hooks can report a finding after execution. All post hooks run after the tool has acted. `mcp.pin_schemas = true` fails policy validation because the hooks do not observe tool schemas.
 
 The policy loader combines managed policy, user settings, trusted repository overrides and local restrictions. `sanctum config show --effective` lists the contributing layers.
 

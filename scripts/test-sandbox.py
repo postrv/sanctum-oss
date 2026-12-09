@@ -1,7 +1,9 @@
 """Exercise the shipped CLI and daemon with the pinned nono kernel backend."""
 
 import argparse
+from contextlib import contextmanager, ExitStack
 import hashlib
+import io
 import os
 import platform
 from pathlib import Path
@@ -21,25 +23,65 @@ DIGESTS = {
 }
 
 
-def stage_nono(archive, tools):
+def verified_nono(archive):
     system = (platform.system(), platform.machine())
     if system not in DIGESTS:
         raise RuntimeError(f"No pinned nono release for {system}")
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != DIGESTS[system]:
+    data = archive.read_bytes()
+    if hashlib.sha256(data).hexdigest() != DIGESTS[system]:
         raise RuntimeError(f"Incorrect SHA256 for the nono v0.81.0 {system} archive")
-    tools.mkdir(mode=0o700)
-    with tarfile.open(archive, "r:gz") as bundle:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as bundle:
         member = bundle.getmember("nono")
         if not member.isfile():
             raise RuntimeError("Expected a regular nono executable in release archive")
-        with bundle.extractfile(member) as source, (tools / "nono").open("xb") as dest:
-            shutil.copyfileobj(source, dest)
-    (tools / "nono").chmod(0o700)
+        with bundle.extractfile(member) as source:
+            return source.read()
 
 
-def smoke(binary, archive, root):
-    home, work, tools = (root / name for name in ("home", "workspace", "tools"))
-    stage_nono(archive, tools)
+@contextmanager
+def stage_nono(archive, root, hosted_apparmor):
+    executable = verified_nono(archive)
+    if not hosted_apparmor:
+        tools = root / "tools"
+        tools.mkdir(mode=0o700)
+        (tools / "nono").write_bytes(executable)
+        (tools / "nono").chmod(0o700)
+        yield tools
+        return
+
+    if platform.system() != "Linux" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise RuntimeError("--hosted-apparmor requires a GitHub-hosted Linux runner")
+    restriction = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+    if restriction.read_text().strip() != "1":
+        raise RuntimeError("Ubuntu AppArmor user-namespace restrictions must be enabled for this check")
+
+    def sudo(*args, **kwargs):
+        return subprocess.run(["/usr/bin/sudo", "-n", *args], check=True, **kwargs)
+
+    # The profile attachment must never name an executable the runner can replace.
+    # Use nono v0.81.0's documented userns profile for this root-owned path only.
+    with ExitStack() as cleanup:
+        tools = Path(sudo("/usr/bin/mktemp", "-d", "/usr/lib/sanctum-ci-nono.XXXXXXXX",
+                          capture_output=True, text=True).stdout.strip())
+        cleanup.callback(sudo, "/usr/bin/rmdir", "--", tools)
+        binary = tools / "nono"
+        cleanup.callback(sudo, "/usr/bin/rm", "-f", "--", binary)
+        sudo("/usr/bin/tee", "--", binary, input=executable, stdout=subprocess.DEVNULL)
+        profile = (
+            "abi <abi/4.0>,\n"
+            f"profile {tools.name} {binary} flags=(unconfined) {{\n  userns,\n}}\n"
+        ).encode()
+        parser = "/usr/sbin/apparmor_parser"
+        sudo(parser, "--skip-cache", "--add", input=profile)
+        cleanup.callback(sudo, parser, "--skip-cache", "--remove", input=profile)
+        sudo("/usr/bin/chmod", "0755", binary, tools)
+        print(f"Loaded AppArmor profile {tools.name} for {binary} with host userns restrictions enabled",
+              flush=True)
+        yield tools
+
+
+def smoke(binary, tools, root):
+    home, work = (root / name for name in ("home", "workspace"))
     (home / ".sanctum").mkdir(parents=True)
     (home / ".sanctum/config.toml").write_text('[fail_mode]\non_daemon_unavailable = "block"\n')
     work.mkdir()
@@ -169,6 +211,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin_dir", type=Path, help="directory containing sanctum and sanctum-daemon")
     parser.add_argument("nono_archive", type=Path, help="nono v0.81.0 archive for this host")
+    parser.add_argument("--hosted-apparmor", action="store_true",
+                        help="qualify the root-owned nono executable with Ubuntu's per-program userns profile")
     args = parser.parse_args()
     for name in ("sanctum", "sanctum-daemon"):
         if not os.access(args.bin_dir / name, os.X_OK):
@@ -177,7 +221,9 @@ def main():
     # sibling outside those trees, and the Darwin daemon's socket path short.
     parent = "/Users/Shared" if platform.system() == "Darwin" else os.environ["RUNNER_TEMP"]
     with tempfile.TemporaryDirectory(prefix="sc-", dir=parent) as directory:
-        smoke((args.bin_dir / "sanctum").resolve(), args.nono_archive, Path(directory).resolve())
+        root = Path(directory).resolve()
+        with stage_nono(args.nono_archive, root, args.hosted_apparmor) as tools:
+            smoke((args.bin_dir / "sanctum").resolve(), tools, root)
 
 
 if __name__ == "__main__":

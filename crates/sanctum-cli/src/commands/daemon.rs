@@ -125,30 +125,21 @@ fn reload_daemon() -> Result<(), CliError> {
     }
 }
 
+#[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    #[cfg(unix)]
-    {
-        let Ok(raw_pid) = i32::try_from(pid) else {
-            return false;
-        };
-        matches!(
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw_pid), None),
-            Ok(()) | Err(nix::errno::Errno::EPERM)
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    matches!(
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw_pid), None),
+        Ok(()) | Err(nix::errno::Errno::EPERM)
+    )
 }
 
 fn start_daemon() -> Result<(), CliError> {
-    let paths = WellKnownPaths::default();
-
     // Check if already running via IPC
     if let Ok(IpcResponse::Status { .. }) = ipc_client::send_command(&IpcCommand::Status) {
         #[allow(clippy::print_stdout)]
@@ -157,18 +148,20 @@ fn start_daemon() -> Result<(), CliError> {
         }
         return Ok(());
     }
-    // Check PID file before unlinking any socket so transient IPC errors never
-    // destroy a live daemon's socket.
-    if let Ok(Some(pid)) = read_pid_file(&paths) {
-        if is_pid_alive(pid) {
-            return Err(CliError::CommandFailed(format!(
-                "daemon appears to be running (PID {pid}) but did not answer IPC status"
-            )));
+    #[cfg(unix)]
+    {
+        let paths = WellKnownPaths::default();
+        // Check the PID before unlinking a Unix socket after a transient IPC error.
+        if let Ok(Some(pid)) = read_pid_file(&paths) {
+            if is_pid_alive(pid) {
+                return Err(CliError::CommandFailed(format!(
+                    "daemon appears to be running (PID {pid}) but did not answer IPC status"
+                )));
+            }
         }
-    }
-    if paths.socket_path.exists() {
-        // Verified stale socket — clean it up
-        let _ = std::fs::remove_file(&paths.socket_path);
+        if paths.socket_path.exists() {
+            let _ = std::fs::remove_file(&paths.socket_path);
+        }
     }
 
     // Spawn the daemon as a background process

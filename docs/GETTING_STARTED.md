@@ -85,9 +85,9 @@ This configures your installed coding agents — Claude Code (`~/.claude/setting
 - **pre-read**: blocks reading of sensitive files (SSH keys, `.env`, etc.)
 - **pre-mcp**: audits MCP tool calls against policy rules
 - **post-bash**: monitors command output for credential leakage
-- **post-mcp**: scans MCP tool outputs for prompt-injection attempts and leaked secrets (in Claude Code and Grok CLI when `mcp.scan_outputs_for_injection = true`)
+- **post-mcp** scans MCP results for configured injection and credential checks. Claude Code and Grok CLI support model-visible replacement. The Cursor adapter implements the desktop replacement response and has fixture coverage. Legacy Windsurf post hooks report findings.
 
-Grok CLI loads these hooks after you trust the workspace. Use `grok inspect --json` in the workspace to check active hooks.
+After upgrading, rerun `sanctum hooks install <client>` for each installed client to refresh its event registrations. Grok CLI loads these hooks after you trust the workspace. Use `grok inspect --json` in the workspace to check active hooks. Grok 1.0.70 honors the adapter’s explicit denial when the Sanctum executable is missing or exits with an error. Grok can allow a tool call when its own hook runner times out. Use the OS sandbox for operations that need enforcement independent of the client.
 
 ## Step 5: Set up `nono.sh` OS containment (macOS & Linux)
 
@@ -116,7 +116,7 @@ Sanctum delegates kernel-enforced filesystem and network isolation (macOS Seatbe
    sanctum proxy start
    ```
 
-   Then launch the client with `sanctum run --sandbox -- <cmd>`. The launcher checks the proxy's port and effective policy before starting the client. Keep the proxy running for the client’s lifetime and choose a workspace outside the Sanctum data directory. These checks assume the host user account and its control files are trusted. In MITM mode nono's session proxy forwards permitted hosts to Sanctum. The generated policy grants read access to the public CA certificate and the loaded global and managed policy files. Linux uses `--isolate net`, which requires the host to allow creation of user and network namespaces.
+   Then launch the client with `sanctum run --sandbox -- <cmd>`. The launcher checks the proxy's port and effective policy before starting the client. Keep the proxy running for the client’s lifetime and choose a workspace outside the Sanctum data directory. These checks assume the host user account and its control files are trusted. In MITM mode nono's session proxy forwards permitted hosts to Sanctum. The generated policy grants read access to the public CA certificate and the loaded global and managed policy files. Linux uses `--isolate net`, which requires user and network namespace creation. Ubuntu 24.04 may require an AppArmor profile for the installed nono executable. [nono namespace setup](https://nono.sh/docs/cli/features/namespace-isolation)
 
    The default MITM domain list includes built-in exact provider names and configured custom hosts. Set `sandbox.allow_network_hosts = ["api.anthropic.com"]` to supply an explicit list. Include the actual hostname for regional cloud endpoints. A sandboxed launch in `both` mode uses the MITM route unless the direct registry listener is enabled.
 

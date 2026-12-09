@@ -135,6 +135,11 @@ fn current_user_sid() -> io::Result<String> {
     sid.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+/// Check the final path component before using it as private storage.
+///
+/// # Errors
+///
+/// Returns an error if the metadata cannot be read or identifies a reparse point.
 #[cfg(windows)]
 pub fn reject_reparse_point(path: &Path) -> io::Result<()> {
     use std::os::windows::fs::MetadataExt;

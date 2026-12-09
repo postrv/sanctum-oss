@@ -10,7 +10,7 @@
 //! - `0` — Allow, Warn, or Ask (Ask/Warn/Allow JSON emitted to stdout where supported).
 //! - `2` — Block (fail-closed on any parse/config/IO error).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sanctum_firewall::hooks::claude;
 use sanctum_firewall::hooks::harness::{normalise_payload, Harness};
@@ -27,8 +27,18 @@ use sanctum_types::policy_loader;
 use sanctum_types::threat::{Action, ThreatCategory, ThreatEvent, ThreatLevel};
 
 /// Write the harness's stdout decision object, if it reads one.
-fn emit_decision_json(harness: Harness, decision: HookDecision, message: Option<&str>) {
-    if let Some(json) = harness.decision_json(decision, message) {
+fn emit_decision_json(
+    harness: Harness,
+    action: &str,
+    decision: HookDecision,
+    message: Option<&str>,
+) {
+    let reply = if harness == Harness::Cursor && action == "post-mcp" {
+        Some("{}".to_owned())
+    } else {
+        harness.decision_json(decision, message)
+    };
+    if let Some(json) = reply {
         #[allow(clippy::print_stdout)]
         {
             println!("{json}");
@@ -36,10 +46,26 @@ fn emit_decision_json(harness: Harness, decision: HookDecision, message: Option<
     }
 }
 
-/// Claude and Grok read post-tool replacements from a successful hook reply.
+/// Clients that support replacing a completed MCP result consume a successful reply.
 fn emit_block(harness: Harness, action: &str, message: &str) -> ! {
-    if action == "post-mcp" && matches!(harness, Harness::ClaudeCode | Harness::Grok) {
+    if action == "post-mcp"
+        && matches!(
+            harness,
+            Harness::ClaudeCode | Harness::Grok | Harness::Cursor
+        )
+    {
         let text = "Sanctum withheld this MCP result.";
+        if harness == Harness::Cursor {
+            let replacement = serde_json::json!({"updated_mcp_tool_output": {
+                "content": [{"type": "text", "text": text}], "isError": true
+            }});
+            #[allow(clippy::print_stdout, clippy::print_stderr)]
+            {
+                println!("{replacement}");
+                eprintln!("sanctum: {message}");
+            }
+            std::process::exit(0);
+        }
         let (field, value) = if harness == Harness::Grok {
             // Grok renders strings verbatim, including on MCP wrapper tools.
             ("updatedToolOutput", serde_json::json!(text))
@@ -59,7 +85,7 @@ fn emit_block(harness: Harness, action: &str, message: &str) -> ! {
         }
         std::process::exit(0);
     }
-    emit_decision_json(harness, HookDecision::Block, Some(message));
+    emit_decision_json(harness, action, HookDecision::Block, Some(message));
     #[allow(clippy::print_stderr)]
     {
         eprintln!("sanctum: {message}");
@@ -347,6 +373,106 @@ fn pre_patch(input: &HookInput, configs: &PackageManagerConfigs) -> HookOutput {
     verdict
 }
 
+/// A GUI can launch the hook from its installation directory. The native
+/// event supplies the workspace used to resolve repo policy and relative paths.
+fn set_hook_workspace(
+    harness: Harness,
+    action: &str,
+    raw: &serde_json::Value,
+) -> Result<(), &'static str> {
+    let invalid = "cannot resolve hook workspace directory";
+    let cwd = match harness {
+        Harness::Windsurf => raw.pointer("/tool_info/cwd").or_else(|| raw.get("cwd")),
+        _ => raw.get("cwd"),
+    };
+    let directory = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .map(Path::new)
+            .filter(|p| p.is_absolute())
+            .and_then(|p| p.canonicalize().ok())
+            .filter(|p| p.is_dir())
+            .ok_or(invalid)
+    };
+    let mut cwd = cwd.map(directory).transpose()?;
+    if harness == Harness::Cursor {
+        if let Some(roots) = raw.get("workspace_roots") {
+            let mut roots = roots
+                .as_array()
+                .ok_or(invalid)?
+                .iter()
+                .map(directory)
+                .collect::<Result<Vec<_>, _>>()?;
+            roots.sort();
+            roots.dedup();
+            match roots.as_slice() {
+                [root] => {
+                    if cwd.as_ref().is_some_and(|dir| !dir.starts_with(root)) {
+                        return Err("hook working directory lies outside the reported workspace");
+                    }
+                    cwd = cwd.or_else(|| Some(root.clone()));
+                }
+                [] if cwd.is_some() => {}
+                _ => {
+                    // File operations can identify the target root even when
+                    // the IDE launches the hook outside a multiroot window.
+                    let file = match action {
+                        "pre-read" => raw["file_path"].as_str(),
+                        "pre-write" => raw
+                            .get("tool_input")
+                            .map(claude::tool_input_file_path)
+                            .filter(|s| !s.is_empty()),
+                        _ => None,
+                    };
+                    let root_of = |p: &Path| {
+                        roots
+                            .iter()
+                            .filter(|r| p.starts_with(r))
+                            .max_by_key(|r| r.components().count())
+                    };
+                    let active = cwd.as_deref().and_then(root_of);
+                    if cwd.is_some() && active.is_none() {
+                        return Err(invalid);
+                    }
+                    if let Some(file) = file {
+                        let file = Path::new(file);
+                        let file = if file.is_absolute() {
+                            file.to_owned()
+                        } else {
+                            cwd.as_deref().ok_or(invalid)?.join(file)
+                        };
+                        // For a new file the parent must identify the root.
+                        let target = file
+                            .canonicalize()
+                            .or_else(|_| {
+                                file.parent()
+                                    .ok_or(std::io::ErrorKind::NotFound)?
+                                    .canonicalize()
+                            })
+                            .map_err(|_| invalid)?;
+                        let root = root_of(&target).ok_or(invalid)?;
+                        if active.is_some_and(|r| r != root) {
+                            return Err("hook working directory and target file belong to different workspaces");
+                        }
+                        cwd = cwd.or_else(|| Some(root.clone()));
+                    } else if active.is_none() {
+                        return Err(
+                            "cannot select a single policy workspace for this Cursor event",
+                        );
+                    }
+                }
+            }
+        }
+        if cwd.is_none() {
+            return Err(invalid);
+        }
+    }
+    if let Some(dir) = cwd {
+        std::env::set_current_dir(dir).map_err(|_| invalid)?;
+    }
+    Ok(())
+}
+
 /// Run a hook action.
 ///
 /// `action` is one of `pre-bash`, `pre-write`, `pre-read`, `pre-mcp`, or `post-bash`.
@@ -410,22 +536,16 @@ fn run_inner(action: &str, verbose: bool, client: Option<&str>) -> Result<(), (H
     {
         emit_block(harness, action, "cannot evaluate truncated Grok tool input");
     }
-    // Hook executables can start in the client's launch directory. Resolve policy
-    // and relative paths from the workspace reported by the native event.
-    let event_cwd = raw.get("cwd").or_else(|| match harness {
-        Harness::Cursor => raw
-            .get("workspace_roots")
-            .and_then(serde_json::Value::as_array)
-            .filter(|roots| roots.len() == 1)
-            .and_then(|roots| roots.first()),
-        Harness::Windsurf => raw.pointer("/tool_info/cwd"),
-        _ => None,
-    });
-    if let Some(cwd) = event_cwd {
-        let path = cwd.as_str().map(std::path::Path::new);
-        if !path.is_some_and(|p| p.is_absolute() && std::env::set_current_dir(p).is_ok()) {
-            emit_block(harness, action, "cannot resolve hook workspace directory");
-        }
+    let cursor_ask_supported = matches!(
+        raw.get("hook_event_name")
+            .and_then(serde_json::Value::as_str),
+        Some("beforeShellExecution" | "beforeMCPExecution")
+    );
+    let observation_only = action == "post-mcp"
+        && (harness == Harness::Windsurf
+            || (harness == Harness::Cursor && raw["hook_event_name"] == "afterMCPExecution"));
+    if let Err(message) = set_hook_workspace(harness, action, &raw) {
+        emit_block(harness, action, message);
     }
 
     let mut input: HookInput = match serde_json::from_value(normalise_payload(harness, raw)) {
@@ -453,6 +573,7 @@ fn run_inner(action: &str, verbose: bool, client: Option<&str>) -> Result<(), (H
         }),
         "pre-read" | "pre-write" => !claude::tool_input_file_path(&input.tool_input).is_empty(),
         "pre-mcp" => !input.tool_name.trim().is_empty() && input.tool_input.is_object(),
+        "post-mcp" if harness == Harness::Cursor => !input.tool_response.is_null(),
         _ => true,
     };
     if !usable {
@@ -510,7 +631,7 @@ fn run_inner(action: &str, verbose: bool, client: Option<&str>) -> Result<(), (H
         None
     };
 
-    let output: HookOutput = match action {
+    let mut output: HookOutput = match action {
         "pre-bash" => claude::pre_bash_with_configs(&input, &pkg_configs),
         "pre-patch" => pre_patch(&input, &pkg_configs),
         "pre-write" => claude::pre_write_with_configs(&input, &pkg_configs),
@@ -572,6 +693,17 @@ fn run_inner(action: &str, verbose: bool, client: Option<&str>) -> Result<(), (H
         }
     }
 
+    // An observational event can flag a result after execution. Its exit code
+    // cannot withhold the result, so the audit trail records an alert.
+    if observation_only && matches!(output.decision, HookDecision::Block | HookDecision::Ask) {
+        output.decision = HookDecision::Warn;
+        if let Some(message) = output.message.as_mut() {
+            *message = format!(
+                "MCP result flagged after execution: {}",
+                message.trim_start_matches("Blocked: ")
+            );
+        }
+    }
     // Record block/ask/warn decisions to the audit log (best-effort).
     if output.decision != HookDecision::Allow {
         let msg = output.message.as_deref().unwrap_or("<no message>");
@@ -579,9 +711,7 @@ fn run_inner(action: &str, verbose: bool, client: Option<&str>) -> Result<(), (H
     }
 
     match output.decision {
-        HookDecision::Allow => {
-            emit_decision_json(harness, HookDecision::Allow, None);
-        }
+        HookDecision::Allow => emit_decision_json(harness, action, HookDecision::Allow, None),
         HookDecision::Warn => {
             if action == "post-mcp" && matches!(harness, Harness::ClaudeCode | Harness::Grok) {
                 let warning = serde_json::json!({"hookSpecificOutput": {
@@ -593,7 +723,12 @@ fn run_inner(action: &str, verbose: bool, client: Option<&str>) -> Result<(), (H
                     println!("{warning}");
                 }
             } else {
-                emit_decision_json(harness, HookDecision::Warn, output.message.as_deref());
+                emit_decision_json(
+                    harness,
+                    action,
+                    HookDecision::Warn,
+                    output.message.as_deref(),
+                );
             }
             if let Some(msg) = &output.message {
                 #[allow(clippy::print_stderr)]
@@ -604,6 +739,7 @@ fn run_inner(action: &str, verbose: bool, client: Option<&str>) -> Result<(), (H
         }
         HookDecision::Ask
             if action == "post-mcp"
+                || (harness == Harness::Cursor && !cursor_ask_supported)
                 || !matches!(
                     harness,
                     Harness::ClaudeCode | Harness::Cursor | Harness::Grok
@@ -619,7 +755,12 @@ fn run_inner(action: &str, verbose: bool, client: Option<&str>) -> Result<(), (H
             );
         }
         HookDecision::Ask => {
-            emit_decision_json(harness, HookDecision::Ask, output.message.as_deref());
+            emit_decision_json(
+                harness,
+                action,
+                HookDecision::Ask,
+                output.message.as_deref(),
+            );
             if let Some(msg) = &output.message {
                 #[allow(clippy::print_stderr)]
                 {

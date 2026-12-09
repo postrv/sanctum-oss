@@ -1,3 +1,5 @@
+import { isAbsolute } from "node:path";
+
 // Cline VS Code executable hook. Decode the extension's JSON-stringified parameters.
 function decode(value) {
   if (typeof value !== "string") return value;
@@ -18,9 +20,12 @@ try {
     throw new Error("Invalid Cline tool event");
   }
   const args = Object.fromEntries(Object.entries(event.parameters).map(([k, v]) => [k, decode(v)]));
-  const cwd = Array.isArray(raw.workspaceRoots) && raw.workspaceRoots.length === 1 && typeof raw.workspaceRoots[0] === "string" && raw.workspaceRoots[0].length > 0
-    ? raw.workspaceRoots[0]
-    : process.cwd();
+  const roots = raw.workspaceRoots;
+  if (!Array.isArray(roots) || roots.length !== 1 ||
+      typeof roots[0] !== "string" || !isAbsolute(roots[0])) {
+    throw new Error("Cannot select a single policy workspace for this Cline event");
+  }
+  const cwd = roots[0];
   toolCheck("cline", event.toolName, args, cwd, __CLINE_POST__, event.result);
   process.stdout.write(JSON.stringify({cancel: false}));
 } catch (error) {

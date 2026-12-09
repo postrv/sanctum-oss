@@ -510,7 +510,7 @@ fn platform_get_process_info(pid: u32) -> Option<ProcessInfo> {
     use std::time::{Duration, Instant};
 
     /// Short TTL for the Windows process table snapshot so a single lineage
-    /// walk reuses one PowerShell invocation without caching stale PIDs forever.
+    /// walk reuses one `PowerShell` invocation without caching stale PIDs forever.
     const SNAPSHOT_TTL: Duration = Duration::from_secs(2);
     static PROCESS_CACHE: Mutex<Option<(Instant, HashMap<u32, ProcessInfo>)>> = Mutex::new(None);
 

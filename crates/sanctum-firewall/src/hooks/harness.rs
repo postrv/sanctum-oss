@@ -346,6 +346,30 @@ fn normalise_generic_tool_payload(mut raw: Value) -> Value {
     raw
 }
 
+/// Bind a native MCP method to the server reported by the client. Older hooks
+/// supply only the qualified name. A bare method cannot identify a server.
+fn native_mcp_name(server: Option<&Value>, tool: Option<&Value>) -> Option<String> {
+    let tool = tool?.as_str()?.trim();
+    if tool.is_empty() {
+        return None;
+    }
+    let (prefix, method) = crate::mcp::policy::extract_mcp_server_and_tool(tool);
+    if let Some(server) = server {
+        let server = server.as_str()?.trim();
+        if server.is_empty() || server.contains("__") {
+            return None;
+        }
+        // A name supplied by the tool must never select a different server.
+        let method = if prefix.as_deref() == Some(server) {
+            &method
+        } else {
+            tool
+        };
+        return Some(format!("mcp__{server}__{method}"));
+    }
+    prefix.map(|_| tool.to_owned())
+}
+
 /// Rebuild a Windsurf Cascade hook payload into canonical `HookInput` shape.
 fn normalise_windsurf_payload(raw: &Value) -> Value {
     let action = raw
@@ -353,22 +377,25 @@ fn normalise_windsurf_payload(raw: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("");
     let info = raw.get("tool_info").cloned().unwrap_or(Value::Null);
+    if matches!(action, "pre_mcp_tool_use" | "post_mcp_tool_use") {
+        return json!({
+            "hook_event_name": action,
+            "tool_name": native_mcp_name(info.get("mcp_server_name"), info.get("mcp_tool_name").or_else(|| info.get("tool_name"))),
+            "tool_input": info.get("mcp_tool_arguments"),
+            "tool_response": info.get("mcp_result").or_else(|| raw.get("tool_output")),
+        });
+    }
     let tool_name = match action {
         "pre_run_command" | "post_run_command" => "Bash",
         "pre_read_code" | "post_read_code" => "Read",
         "pre_write_code" | "post_write_code" => "Write",
-        "pre_mcp_tool_use" | "post_mcp_tool_use" => info
-            .get("mcp_tool_name")
-            .or_else(|| info.get("tool_name"))
-            .and_then(Value::as_str)
-            .unwrap_or(""),
         _ => "",
     };
     if tool_name.is_empty() {
         // Leave missing `tool_name` so `HookInput` deserialisation fails closed.
         return json!({ "tool_input": info });
     }
-    let mut normalised_input = info.clone();
+    let mut normalised_input = info;
     if let Some(map) = normalised_input.as_object_mut() {
         if let Some(cmd) = map.get("command_line").cloned() {
             map.entry("command").or_insert(cmd);
@@ -442,12 +469,15 @@ fn normalise_cursor_payload(raw: &Value) -> Value {
     if CURSOR_MCP_EVENTS.contains(&event.as_str()) {
         let mut obj = serde_json::Map::new();
         obj.insert("hook_event_name".to_owned(), Value::String(event));
-        if let Some(tn) = get_opt_str("tool_name") {
+        if let Some(tn) = native_mcp_name(raw.get("mcp_server_name"), raw.get("tool_name")) {
             obj.insert("tool_name".to_owned(), Value::String(tn));
         }
         obj.insert(
             "tool_input".to_owned(),
-            embedded_json(raw.get("tool_input")),
+            match raw.get("tool_input") {
+                Some(Value::String(json)) => serde_json::from_str(json).unwrap_or(Value::Null),
+                value => value.cloned().unwrap_or(Value::Null),
+            },
         );
         obj.insert(
             "tool_response".to_owned(),
@@ -463,7 +493,9 @@ fn normalise_cursor_payload(raw: &Value) -> Value {
     if let Some(obj) = normalised.as_object_mut() {
         if !obj.contains_key("tool_response") {
             if let Some(tool_output) = raw.get("tool_output") {
-                obj.insert("tool_response".to_owned(), embedded_json(Some(tool_output)));
+                if !tool_output.is_null() {
+                    obj.insert("tool_response".to_owned(), embedded_json(Some(tool_output)));
+                }
             }
         }
     }

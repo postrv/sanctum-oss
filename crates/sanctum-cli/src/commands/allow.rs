@@ -112,6 +112,26 @@ fn load_global_config(path: &Path) -> Result<SanctumConfig, CliError> {
     parse_global_config(&read_global_text(path)?)
 }
 
+fn prepare_config_dir(parent: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if parent.try_exists()? {
+        // Serialize inheritable DACL updates under the file lock. Check the
+        // existing directory before resolving or opening anything below it.
+        sanctum_types::fs_safety::reject_reparse_point(parent)?;
+        if !parent.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "expected config directory",
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(grandparent) = parent.parent() {
+        fs::create_dir_all(grandparent)?;
+    }
+    sanctum_types::fs_safety::ensure_secure_dir(parent)
+}
+
 /// Keep a stable sibling lock across the complete read, edit and atomic replacement.
 fn edit_exceptions<T>(
     path: &Path,
@@ -120,12 +140,7 @@ fn edit_exceptions<T>(
     let parent = path
         .parent()
         .ok_or_else(|| CliError::InvalidArgs("config path has no parent".into()))?;
-    if !parent.exists() {
-        if let Some(grandparent) = parent.parent() {
-            fs::create_dir_all(grandparent)?;
-        }
-        sanctum_types::fs_safety::ensure_secure_dir(parent)?;
-    }
+    prepare_config_dir(parent)?;
     // Preserve a user's config symlink and coordinate writers addressing its target.
     let target = match path.symlink_metadata() {
         Ok(_) => path.canonicalize()?,
@@ -133,10 +148,9 @@ fn edit_exceptions<T>(
         Err(e) => return Err(e.into()),
     };
     let lock_path = target.with_added_extension("lock");
-    // Open with read+append access so exclusive file locks succeed on Windows
-    // (`LockFileEx` requires write access in addition to read access).
-    let lock = sanctum_types::fs_safety::safe_append_open(&lock_path)?;
+    let lock = sanctum_types::fs_safety::open_lock_file(&lock_path)?;
     lock.lock()?;
+    #[cfg(windows)]
     sanctum_types::fs_safety::ensure_secure_dir(parent)?;
     let text = read_global_text(&target)?;
     let config = parse_global_config(&text)?;
@@ -372,6 +386,47 @@ mod tests {
         assert!(parse_ttl("0h").is_err());
         assert!(parse_ttl("-5m").is_err());
         assert!(parse_ttl("abc").is_err());
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn refuses_linked_config_directory_before_creating_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        fs::create_dir(&target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_dir(&target, &link) {
+            // Creating symlinks requires Developer Mode or a privilege.
+            assert_eq!(
+                e.raw_os_error(),
+                Some(1314),
+                "creating directory symlink: {e}"
+            );
+            return;
+        }
+        let result = edit_exceptions(&link.join("config.toml"), |_, _| Ok(()));
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn preserves_config_file_symlink_and_uses_targets_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("global.toml");
+        let link = dir.path().join("config.toml");
+        fs::write(&target, "# managed config\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        edit_exceptions(&link, |_, _| Ok(())).unwrap();
+        assert!(link.is_symlink());
+        assert!(target.with_added_extension("lock").is_file());
+        assert!(!link.with_added_extension("lock").exists());
+        assert!(fs::read_to_string(&target)
+            .unwrap()
+            .starts_with("# managed config"));
     }
 
     #[test]

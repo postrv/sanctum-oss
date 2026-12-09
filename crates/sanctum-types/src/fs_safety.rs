@@ -11,6 +11,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
+#[cfg(windows)]
+pub use crate::windows_security::reject_reparse_point;
+
 /// Open an ordinary file without following its final symlink or waiting for a
 /// named pipe. Classification uses the opened file descriptor.
 ///
@@ -18,9 +21,30 @@ use std::path::Path;
 ///
 /// Returns an I/O error if the path cannot be opened or is not a regular file.
 pub fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    open_regular_file_with(path, File::options().read(true))
+}
+
+/// Create an owner-only lock, or reopen its existing regular file without
+/// modifying it. Writers keep the same sibling lock across config replacement.
+///
+/// # Errors
+///
+/// Returns an error if the lock cannot be opened or is a special file or symlink.
+pub fn open_lock_file(path: &Path) -> io::Result<File> {
+    match safe_create_exclusive(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let mut options = File::options();
+            options.read(true);
+            #[cfg(windows)]
+            options.append(true);
+            open_regular_file_with(path, &mut options)
+        }
+        result => result,
+    }
+}
+
+fn open_regular_file_with(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     use std::io::{Error, ErrorKind};
-    let mut options = std::fs::File::options();
-    options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -388,6 +412,40 @@ pub fn ensure_secure_dir(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn reopened_lock_serializes_writers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.lock");
+        let first = open_lock_file(&path).expect("create lock");
+        first.try_lock().expect("lock new file");
+        let second = open_lock_file(&path).expect("reopen lock");
+        assert!(matches!(
+            second.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(first);
+        second.try_lock().expect("lock reopened file");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reopened_lock_requires_an_ordinary_file() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.lock");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).expect("create pipe");
+        // Keep a reader attached so a regressed append-open also returns promptly.
+        let _reader = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&path)
+            .expect("open reader");
+        assert_eq!(
+            open_lock_file(&path).expect_err("refuse pipe").kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 
     #[test]
     fn safe_append_open_creates_and_appends() {

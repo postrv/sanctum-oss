@@ -62,24 +62,26 @@ fn unknown_tool_message(other: &str) -> String {
 /// when available in production (prevents exit-127 fail-open in GUI apps with restricted PATH),
 /// and `"sanctum"` in unit tests for deterministic assertions.
 fn hook_command(action: &str) -> String {
-    #[cfg(test)]
-    {
-        format!("sanctum hook {action}")
-    }
-    #[cfg(not(test))]
-    {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(path) = exe.to_str() {
-                #[cfg(unix)]
-                if let Ok(quoted) = shlex::try_quote(path) {
-                    return format!("{quoted} hook {action}");
-                }
-                #[cfg(windows)]
-                return format!("\"{path}\" hook {action}");
-            }
+    if let Some(path) = hook_executable() {
+        #[cfg(unix)]
+        if let Ok(quoted) = shlex::try_quote(&path) {
+            return format!("{quoted} hook {action}");
         }
-        format!("sanctum hook {action}")
+        #[cfg(windows)]
+        return format!("\"{path}\" hook {action}");
     }
+    format!("sanctum hook {action}")
+}
+
+fn hook_executable() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::current_exe()
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
 }
 
 /// The home directory of an agent, e.g. `~/.claude` (cross-platform: `HOME` or `USERPROFILE`).
@@ -379,6 +381,44 @@ fn write_json_atomically(
     Ok(())
 }
 
+// Grok 1.0.70 treats ordinary command failures as an allow. Exit 2 is its
+// documented, explicit denial. Preserve successful decision JSON on stdout.
+fn grok_handler(action: &str) -> serde_json::Value {
+    #[cfg(windows)]
+    if action.starts_with("pre-") {
+        let binary = hook_executable().unwrap_or_else(|| "sanctum".to_owned());
+        return grok_windows_pre_handler(action, &binary);
+    }
+    let fallback = if action.starts_with("pre-") {
+        " || exit 2"
+    } else {
+        ""
+    };
+    let command = format!("{} --harness grok{fallback}", hook_command(action));
+    let mut entry = serde_json::json!({ "type": "command", "command": command, "timeout": 10 });
+    if action.starts_with("pre-") {
+        entry["failClosed"] = true.into();
+    }
+    serde_json::json!([entry])
+}
+
+#[cfg(any(windows, test))]
+fn grok_windows_pre_handler(action: &str, binary: &str) -> serde_json::Value {
+    // An explicit argument array selects a single shell implementation even
+    // when Grok has detected Git Bash. Keep the absolute binary path as data.
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let shell = std::path::PathBuf::from(system_root)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = format!(
+        "try {{ & $env:SANCTUM_HOOK_BINARY hook {action} --harness grok; if ($LASTEXITCODE -ne 0) {{ exit 2 }} }} catch {{ [Console]::Error.WriteLine('Sanctum hook unavailable'); exit 2 }}"
+    );
+    serde_json::json!([{
+        "type": "command", "command": shell, "timeout": 10, "failClosed": true,
+        "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        "env": { "SANCTUM_HOOK_BINARY": binary }
+    }])
+}
+
 /// Build the hooks JSON value for Grok CLI.
 ///
 /// Grok fires the same `PreToolUse`/`PostToolUse` events as Claude Code but
@@ -387,41 +427,34 @@ fn write_json_atomically(
 /// `server__tool` name, which Claude Code's `mcp__.*` pattern never matches —
 /// without the second alternative, MCP policy simply would not run under Grok.
 fn build_grok_hooks_json() -> serde_json::Value {
-    let handler = |action: &str| {
-        serde_json::json!([{
-            "type": "command",
-            "command": format!("{} --harness grok", hook_command(action)),
-            "timeout": 10
-        }])
-    };
     serde_json::json!({
         "hooks": {
             "PreToolUse": [
                 {
                     "matcher": "run_terminal_cmd|run_terminal_command|bash|Bash",
-                    "hooks": handler("pre-bash")
+                    "hooks": grok_handler("pre-bash")
                 },
                 {
                     "matcher": "search_replace|create_file|write_file|write|Write|Edit|MultiEdit|NotebookEdit",
-                    "hooks": handler("pre-write")
+                    "hooks": grok_handler("pre-write")
                 },
                 {
                     "matcher": "read_file|Read",
-                    "hooks": handler("pre-read")
+                    "hooks": grok_handler("pre-read")
                 },
                 {
                     "matcher": "mcp__.*|.*__.*|use_tool|search_tool",
-                    "hooks": handler("pre-mcp")
+                    "hooks": grok_handler("pre-mcp")
                 }
             ],
             "PostToolUse": [
                 {
                     "matcher": "run_terminal_cmd|run_terminal_command|bash|Bash",
-                    "hooks": handler("post-bash")
+                    "hooks": grok_handler("post-bash")
                 },
                 {
                     "matcher": "mcp__.*|.*__.*|use_tool",
-                    "hooks": handler("post-mcp")
+                    "hooks": grok_handler("post-mcp")
                 }
             ]
         }
@@ -435,19 +468,25 @@ fn build_grok_hooks_json() -> serde_json::Value {
 /// the write check rides on `preToolUse` filtered to the `Write` tool — the
 /// only place in Cursor where a dangerous write can still be stopped.
 fn build_cursor_hooks_json() -> serde_json::Value {
-    let handler = |action: &str| serde_json::json!([{ "command": hook_command(action) }]);
+    let permission =
+        |action: &str| serde_json::json!([{ "command": hook_command(action), "failClosed": true }]);
     serde_json::json!({
         "version": 1,
         "hooks": {
-            "beforeShellExecution": handler("pre-bash"),
-            "afterShellExecution": handler("post-bash"),
-            "beforeReadFile": handler("pre-read"),
-            "beforeTabFileRead": handler("pre-read"),
-            "beforeMCPExecution": handler("pre-mcp"),
-            "afterMCPExecution": handler("post-mcp"),
+            "beforeShellExecution": permission("pre-bash"),
+            "afterShellExecution": [{ "command": hook_command("post-bash") }],
+            "beforeReadFile": permission("pre-read"),
+            "beforeTabFileRead": permission("pre-read"),
+            "beforeMCPExecution": permission("pre-mcp"),
+            "postToolUse": [{
+                "matcher": "^MCP:",
+                "command": hook_command("post-mcp --harness cursor"),
+                "failClosed": true
+            }],
             "preToolUse": [{
                 "matcher": "Write|Edit|StrReplace|MultiEdit|Delete|EditNotebook",
-                "command": hook_command("pre-write")
+                "command": hook_command("pre-write"),
+                "failClosed": true
             }]
         }
     })
@@ -655,10 +694,18 @@ fn install_cursor_hooks() -> Result<(), CliError> {
         if merged.get("version").is_none() {
             merged["version"] = new_hooks["version"].clone();
         }
-        let existing_hooks = existing
+        let mut existing_hooks = existing
             .get("hooks")
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
+        // Older installs scanned the observational event. Remove our old
+        // command while preserving other tools subscribed to that event.
+        if let Some(entries) = existing_hooks
+            .get_mut("afterMCPExecution")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            entries.retain(|entry| !is_sanctum_command_entry(entry));
+        }
         merged["hooks"] = merge_cursor_hooks(&existing_hooks, &new_hooks["hooks"]);
         merged
     } else {
@@ -1116,38 +1163,92 @@ mod tests {
     #[test]
     fn grok_hooks_cover_every_handler() {
         let hooks = build_grok_hooks_json();
-        let commands: Vec<String> = ["PreToolUse", "PostToolUse"]
-            .iter()
-            .flat_map(|event| {
-                hooks["hooks"][event]
-                    .as_array()
-                    .expect("event array")
-                    .iter()
-                    .flat_map(|group| {
-                        group["hooks"]
-                            .as_array()
-                            .expect("handler array")
-                            .iter()
-                            .map(|h| h["command"].as_str().expect("command").to_owned())
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-
-        for action in [
-            "pre-bash",
-            "pre-write",
-            "pre-read",
-            "pre-mcp",
-            "post-bash",
-            "post-mcp",
+        for (event, actions) in [
+            (
+                "PreToolUse",
+                ["pre-bash", "pre-write", "pre-read", "pre-mcp"].as_slice(),
+            ),
+            ("PostToolUse", ["post-bash", "post-mcp"].as_slice()),
         ] {
-            assert!(
-                commands.contains(&format!("sanctum hook {action} --harness grok")),
-                "Grok hooks must register {action}"
-            );
+            let groups = hooks["hooks"][event].as_array().unwrap();
+            assert_eq!(groups.len(), actions.len());
+            for (group, action) in groups.iter().zip(actions) {
+                let entries = group["hooks"].as_array().unwrap();
+                assert_eq!(entries.len(), 1);
+                let entry = &entries[0];
+                assert_eq!(
+                    entry["failClosed"].as_bool(),
+                    (event == "PreToolUse").then_some(true)
+                );
+                if cfg!(windows) && event == "PreToolUse" {
+                    assert_eq!(entry["env"]["SANCTUM_HOOK_BINARY"], "sanctum");
+                    assert!(entry["args"][4]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("hook {action} --harness grok")));
+                } else {
+                    let suffix = if event == "PreToolUse" {
+                        " || exit 2"
+                    } else {
+                        ""
+                    };
+                    assert_eq!(
+                        entry["command"],
+                        format!("sanctum hook {action} --harness grok{suffix}")
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn grok_windows_wrapper_keeps_executable_outside_its_script() {
+        let executable = r"C:\Program Files\Sanctum's build\sanctum.exe";
+        let handler = &grok_windows_pre_handler("pre-read", executable)[0];
+        assert_eq!(handler["env"]["SANCTUM_HOOK_BINARY"], executable);
+        assert!(handler["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("powershell.exe"));
+        let script = handler["args"][4].as_str().unwrap();
+        assert!(script.contains("& $env:SANCTUM_HOOK_BINARY hook pre-read --harness grok"));
+        assert!(script.contains("exit 2"));
+        assert!(!script.contains(executable));
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn grok_missing_pre_tool_executable_returns_explicit_denial() {
+        let temp = tempfile::tempdir().unwrap();
+        let handler = &grok_handler("pre-read")[0];
+        #[cfg(unix)]
+        let mut command = {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", handler["command"].as_str().unwrap()]);
+            cmd
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let mut cmd = std::process::Command::new(handler["command"].as_str().unwrap());
+            cmd.args(
+                handler["args"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap()),
+            );
+            cmd.env(
+                "SANCTUM_HOOK_BINARY",
+                temp.path().join("missing executable.exe"),
+            );
+            cmd
+        };
+        let output = command
+            .current_dir(temp.path())
+            .env("PATH", temp.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
     }
 
     #[test]
@@ -1186,7 +1287,7 @@ mod tests {
             ("afterShellExecution", "post-bash"),
             ("beforeReadFile", "pre-read"),
             ("beforeMCPExecution", "pre-mcp"),
-            ("afterMCPExecution", "post-mcp"),
+            ("postToolUse", "post-mcp --harness cursor"),
         ] {
             let entries = hooks["hooks"][event].as_array().expect("event array");
             assert_eq!(entries[0]["command"], format!("sanctum hook {action}"));

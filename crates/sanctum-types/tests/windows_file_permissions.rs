@@ -146,11 +146,17 @@ fn assert_private_dacl(path: &Path, mask: u32, flags: u32) {
 fn private_files_and_directories_have_only_the_requested_owner_rights() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let private = root.path().join("private");
+    // The CLI secures an existing directory, including children with inherited ACLs.
+    fs::create_dir(&private)?;
+    fs::write(private.join("existing"), b"preserve")?;
     ensure_secure_dir(&private)?;
     let read_only = private.join("read-only");
     let writable = private.join("writable");
     write_private_file(&read_only, b"read only", 0o400)?;
+    write_private_file(&read_only, b"renewed", 0o400)?;
+    assert_eq!(fs::read(&read_only)?, b"renewed");
     write_private_file(&writable, b"writable", 0o600)?;
+    ensure_secure_dir(&private)?;
     drop(safe_append_open(&writable)?);
 
     assert_private_dacl(

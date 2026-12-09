@@ -154,15 +154,33 @@ pub fn reject_reparse_point(path: &Path) -> io::Result<()> {
 pub fn restrict_path_to_current_user(path: &Path, access: WindowsAclAccess) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, WRITE_DAC,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_READ_ATTRIBUTES, FILE_TRAVERSE, WRITE_DAC,
     };
 
+    // SetSecurityInfo propagates inheritable ACEs to existing children. It must
+    // be able to inspect the DACL, enumerate the directory and traverse it.
+    let handle_rights = match access {
+        WindowsAclAccess::DirectoryFullControl => FILE_GENERIC_READ | FILE_TRAVERSE | WRITE_DAC,
+        WindowsAclAccess::Read | WindowsAclAccess::ReadWrite => FILE_READ_ATTRIBUTES | WRITE_DAC,
+    };
     let file = std::fs::File::options()
         .read(true)
-        .access_mode(FILE_READ_ATTRIBUTES | WRITE_DAC)
+        .access_mode(handle_rights)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    restrict_file_to_current_user(&file, access)
+        .open(path)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("opening {} to secure its ACL: {error}", path.display()),
+            )
+        })?;
+    restrict_file_to_current_user(&file, access).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("securing the ACL of {}: {error}", path.display()),
+        )
+    })
 }
 
 #[cfg(windows)]

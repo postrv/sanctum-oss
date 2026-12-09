@@ -10,11 +10,13 @@ import socket
 import subprocess
 import tarfile
 import tempfile
+import time
 
 
 # Release asset digests from https://github.com/nolabs-ai/nono/releases/tag/v0.81.0.
 DIGESTS = {
     ("Linux", "x86_64"): "7ecc33ff9c349bdfa84b4496e7a7555f67bcc33f1e125c7df9efb653c6c4e569",
+    ("Linux", "aarch64"): "a4d87ddb0917ef96224bcc41a2587318d7d0e92441e7ff454696e5980c9f7924",
     ("Darwin", "arm64"): "728b1deefbf6390c9b74fc982efbded1e1c4b37b99dcdefa2e07266dfef4d9e9",
 }
 
@@ -47,28 +49,117 @@ def smoke(binary, archive, root):
     # Only the digest-verified backend and system executables are on this PATH.
     env = {"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin", "LC_ALL": "C"}
 
-    def run(*cmd):
+    def run(*cmd, expect_error=None):
         result = subprocess.run(
             cmd, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, timeout=35, check=False,
         )
         print(result.stdout, end="", flush=True)
-        result.check_returncode()
+        if expect_error is None:
+            result.check_returncode()
+        elif result.returncode == 0 or expect_error not in result.stdout:
+            raise RuntimeError(f"Expected launch refusal: {expect_error}")
         return result.stdout.splitlines()
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as proxy_listener,
+    ):
         listener.bind(("127.0.0.1", 0))
         listener.listen(4)
         port = str(listener.getsockname()[1])
 
-        def probe(mode, *prefix):
-            output = run(*prefix, "/usr/bin/perl", "probe.pl", mode, port)
+        proxy_listener.bind(("127.0.0.1", 0))
+        proxy_listener.listen(4)
+        proxy_port = str(proxy_listener.getsockname()[1])
+
+        def probe(mode, *prefix, allowed_port=None):
+            probe_args = ["/usr/bin/perl", "probe.pl", mode, port]
+            if allowed_port is not None:
+                probe_args.append(allowed_port)
+            output = run(*prefix, *probe_args)
             if f"sandbox probe passed ({mode})" not in output:
                 raise RuntimeError(f"Missing child completion marker for {mode}")
 
+        def with_proxy(check):
+            with tempfile.TemporaryFile(mode="w+") as log:
+                process = subprocess.Popen(
+                    [binary, "proxy", "start"], cwd=work, env=env,
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                )
+                try:
+                    for _ in range(100):
+                        if process.poll() is not None:
+                            log.seek(0)
+                            raise RuntimeError(f"Proxy startup failed: {log.read()}")
+                        try:
+                            with socket.create_connection(("127.0.0.1", int(proxy_port)), timeout=0.1):
+                                break
+                        except ConnectionRefusedError:
+                            time.sleep(0.05)
+                    else:
+                        raise RuntimeError("Proxy did not listen")
+                    check()
+                finally:
+                    process.terminate()
+                    process.wait(timeout=10)
+
+        config_file = home / ".sanctum/config.toml"
+        policy = '[fail_mode]\non_daemon_unavailable = "block"\n'
+        proxy_policy = policy + f"[proxy]\nenabled = true\nlisten_port = {proxy_port}\n"
         probe("control")
+        # Ambient backend flags cannot widen the configured grants or route
+        # around the Sanctum upstream.
+        env["NONO_ALLOW"] = str(root)
+        env["NONO_UPSTREAM_BYPASS"] = "localhost"
         try:
             probe("confined", binary, "run", "--sandbox", "--")
+            # A listening socket alone is not evidence of a Sanctum policy endpoint.
+            config_file.write_text(proxy_policy)
+            run(binary, "run", "--sandbox", "--", "/usr/bin/true",
+                expect_error="Sanctum proxy is unavailable for this policy")
+            proxy_listener.close()
+
+            # The upstream address is local and no service listens on its port:
+            # a verified certificate and Sanctum's 502 prove real TLS mediation.
+            config_file.write_text(
+                proxy_policy + '[proxy.custom_hosts.localhost]\n'
+                'provider = "openai"\nallow_private_ip = true\n'
+                '[sandbox]\nallow_network_hosts = ["localhost"]\n'
+            )
+            run(binary, "proxy", "install-ca")
+            launch = (binary, "run", "--sandbox", "--")
+            def check_mitm():
+                # The running process must own the policy, not just the port.
+                saved_config = config_file.read_text()
+                config_file.write_text(saved_config.replace('["localhost"]', '["api.openai.com"]'))
+                try:
+                    run(*launch, "/usr/bin/true", expect_error="Sanctum proxy is unavailable for this policy")
+                finally:
+                    config_file.write_text(saved_config)
+                probe("confined", *launch)
+                run(*launch, "/usr/bin/curl", "--noproxy", "", "--silent",
+                    "--show-error", "--max-time", "5", "--output", "/dev/null",
+                    "--write-out", "host-list CONNECT %{http_connect}\n",
+                    "https://blocked.invalid", expect_error="host-list CONNECT 403")
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_port:
+                    closed_port.bind(("127.0.0.1", 0))
+                    url = f"https://localhost:{closed_port.getsockname()[1]}/v1/models"
+                    lines = run(*launch, "/usr/bin/curl", "--noproxy", "", "--silent",
+                                "--show-error", "--max-time", "8", "--output", "/dev/null",
+                                "--write-out", "fixture TLS %{ssl_verify_result} HTTP %{http_code}\n", url)
+                    if "fixture TLS 0 HTTP 502" not in lines:
+                        raise RuntimeError("Missing verified TLS response from Sanctum")
+            with_proxy(check_mitm)
+
+            config_file.write_text(proxy_policy + 'mode = "gateway"\n')
+            def check_gateway():
+                if platform.system() == "Darwin":
+                    probe("confined-proxy", *launch, allowed_port=proxy_port)
+                else:
+                    run(*launch, "/usr/bin/true",
+                        expect_error="sandboxed gateway and registry listeners require macOS")
+            with_proxy(check_gateway)
             probe("control")
         finally:
             run(binary, "daemon", "stop")

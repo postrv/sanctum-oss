@@ -16,7 +16,7 @@ use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE
 use windows_sys::Win32::Security::{
     EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation, TokenUser,
     ACCESS_ALLOWED_ACE, ACE_HEADER, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-    OBJECT_INHERIT_ACE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    INHERITED_ACE, OBJECT_INHERIT_ACE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -108,10 +108,11 @@ fn assert_private_dacl(path: &Path, mask: u32, flags: u32) {
     let ok =
         unsafe { GetSecurityDescriptorControl(descriptor.0, &raw mut control, &raw mut revision) };
     assert_ne!(ok, 0);
-    assert_ne!(
-        control & SE_DACL_PROTECTED,
-        0,
-        "DACL must be protected from inheritance"
+    assert_eq!(
+        control & SE_DACL_PROTECTED != 0,
+        flags & INHERITED_ACE == 0,
+        "unexpected inheritance protection on {}",
+        path.display()
     );
     // SAFETY: GetNamedSecurityInfoW returned a nonnull ACL within the live descriptor.
     assert_eq!(unsafe { (*acl).AceCount }, 1, "expected exactly one ACE");
@@ -164,6 +165,7 @@ fn private_files_and_directories_have_only_the_requested_owner_rights() -> io::R
         FILE_ALL_ACCESS,
         OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
     );
+    assert_private_dacl(&private.join("existing"), FILE_ALL_ACCESS, INHERITED_ACE);
     assert_private_dacl(&read_only, FILE_GENERIC_READ, 0);
     assert_private_dacl(
         &writable,

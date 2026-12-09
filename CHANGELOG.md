@@ -9,10 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 0.6.0 candidate
 
-- Added layered policy configuration, a fail-closed sandbox launcher, client-specific agent hooks and a Claude MCP result-replacement hook.
+- Added layered policy configuration, a fail-closed sandbox launcher, client-specific agent hooks and model-visible MCP result replacement for Claude and Grok.
 - Added version-specific package advisory checks, lockfile scanning and opt-in registry routing for npm and Python clients.
-- Added incremental LLM response inspection, request-aware token reservations, UTC monthly budgeting and separate rates for Anthropic cache-write durations.
-- Added signed release manifests, per-binary SBOMs and a verified upgrade and rollback check. The installer accepts a published tag via `SANCTUM_VERSION`.
+- Added incremental LLM response inspection, request-aware token reservations, UTC monthly budgeting and separate rates for Anthropic cache-write durations. Interrupted successful streams settle before the reservation is released.
+- Added signed release manifests, per-binary SBOMs and a verified upgrade and rollback check. The installer accepts a published tag via `SANCTUM_VERSION` and restores the prior binary pair if the second replacement fails.
+- Sandboxed MITM uses a policy-checked Sanctum upstream. Linux domain filtering requires user and network namespaces. Direct sandboxed gateway and registry access is available on macOS with an empty host list.
 - Candidate branches run bounded Windows and Linux checks. Full proofs and reproducible builds run on manual or tagged CI, and extended fuzzing is opt-in.
 
 ### Security

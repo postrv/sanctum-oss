@@ -139,6 +139,8 @@ pub const CRITICAL_KEYWORDS: &[&str] = &[
     "builtins.",
 ];
 
+const _: () = assert!(CRITICAL_KEYWORDS.len() <= u32::BITS as usize);
+
 /// Null bytes and invisible Unicode format characters stripped before analysis
 /// to defeat keyword-splitting evasion.
 const EVASION_CHARS: &[char] = &[
@@ -151,8 +153,33 @@ const EVASION_CHARS: &[char] = &[
     '\u{2060}', // word joiner
 ];
 
+/// Simple byte check without `core::slice::memchr` SWAR loops.
+fn bytes_contain(bytes: &[u8], needle: u8) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Strip null bytes and invisible format characters used for evasion.
 fn strip_evasion_chars(input: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = input.as_bytes();
+    if bytes.is_ascii() {
+        if !bytes_contain(bytes, 0) {
+            return std::borrow::Cow::Borrowed(input);
+        }
+        let mut out = String::with_capacity(bytes.len());
+        for &b in bytes {
+            if b != 0 {
+                out.push(char::from(b));
+            }
+        }
+        return std::borrow::Cow::Owned(out);
+    }
     if !input.chars().any(|c| EVASION_CHARS.contains(&c)) {
         return std::borrow::Cow::Borrowed(input);
     }
@@ -164,11 +191,112 @@ fn strip_evasion_chars(input: &str) -> std::borrow::Cow<'_, str> {
     )
 }
 
+/// Index of the first byte that is neither ASCII whitespace nor NUL.
+fn first_non_ws_or_nul(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(
+            bytes[i],
+            0 | b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'
+        ) {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Zero-allocation case-insensitive ASCII keyword matcher that skips NUL
+/// evasion bytes and horizontal whitespace immediately before `'('` (matching
+/// `exec ('...')`, `os.system\t('id')`, `e\0xec(1)`, etc.).
+fn contains_ascii_keyword(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let mut start = 0;
+    while start <= haystack.len() - needle_lower.len() {
+        // Only the first real keyword byte can begin a match. Starting a
+        // search at every NUL would rescan long runs of padding quadratically.
+        if haystack[start].to_ascii_lowercase() != needle_lower[0] {
+            start += 1;
+            continue;
+        }
+        let mut hi = start + 1;
+        let mut ni = 1;
+        while hi < haystack.len() && ni < needle_lower.len() {
+            let b = haystack[hi];
+            if b == 0 {
+                hi += 1;
+                continue;
+            }
+            if needle_lower[ni] == b'(' && matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c') {
+                hi += 1;
+                continue;
+            }
+            if b.to_ascii_lowercase() != needle_lower[ni] {
+                break;
+            }
+            hi += 1;
+            ni += 1;
+        }
+        if ni == needle_lower.len() {
+            return true;
+        }
+        start += 1;
+    }
+    false
+}
+
+/// Check whether `bytes` starts with an ASCII case-insensitive `"import"`
+/// directive (ignoring NUL evasion bytes, exact `"import"` or followed by
+/// horizontal/form-feed/vtab whitespace).
+fn starts_with_import_directive(bytes: &[u8]) -> bool {
+    let prefix = b"import";
+    let mut hi = 0;
+    let mut pi = 0;
+    while hi < bytes.len() {
+        let b = bytes[hi];
+        if b == 0 {
+            hi += 1;
+            continue;
+        }
+        if pi < prefix.len() {
+            if b.to_ascii_lowercase() != prefix[pi] {
+                return false;
+            }
+            pi += 1;
+            hi += 1;
+        } else {
+            return matches!(b, b' ' | b'\t' | b'\x0c' | b'\x0b');
+        }
+    }
+    pi == prefix.len()
+}
+
 /// Collapse ASCII horizontal whitespace immediately preceding `(` so call-sink
 /// patterns like `exec ('...')` or `os.system\t('id')` match `exec(` / `os.system(`.
 fn collapse_whitespace_before_paren(input: &str) -> std::borrow::Cow<'_, str> {
-    if !input.contains('(') {
+    let bytes = input.as_bytes();
+    if !bytes_contain(bytes, b'(') {
         return std::borrow::Cow::Borrowed(input);
+    }
+    if bytes.is_ascii() {
+        // Fast path: if no `(` is immediately preceded by horizontal whitespace, borrow.
+        let mut needs_collapse = false;
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'(' && matches!(bytes[i - 1], b' ' | b'\t' | b'\x0b' | b'\x0c') {
+                needs_collapse = true;
+                break;
+            }
+            i += 1;
+        }
+        if !needs_collapse {
+            return std::borrow::Cow::Borrowed(input);
+        }
     }
     let mut out = String::with_capacity(input.len());
     let mut pending_ws = String::new();
@@ -344,15 +472,131 @@ fn has_homoglyph_keyword(line: &str) -> bool {
 /// * `line` — A single line from a `.pth` file (without trailing newline).
 #[must_use]
 pub fn analyse_pth_line(line: &str) -> PthVerdict {
-    // Strip null bytes and invisible format characters for evasion resistance
+    if line.is_ascii() {
+        return analyse_ascii_pth_line(line);
+    }
+    analyse_unicode_pth_line(line)
+}
+
+/// Collect explanations for the highest severity returned by the ASCII classifier.
+fn analyse_ascii_pth_line(line: &str) -> PthVerdict {
+    let mut reasons = Vec::new();
+    let level = classify_ascii_pth_line(line.as_bytes(), |part, level, mask, higher| {
+        if higher {
+            reasons.clear();
+        }
+        append_ascii_reasons(&mut reasons, part, level, mask);
+    });
+    PthVerdict { level, reasons }
+}
+
+/// Classify a single ASCII line, returning its severity and matching keyword bits.
+/// The parent length is an upper bound on every sub-line's length and lets
+/// bounded verification discard keywords longer than its input.
+fn classify_ascii_pth_line_single_bounded(bytes: &[u8], max_len: usize) -> (ThreatLevel, u32) {
+    let first = first_non_ws_or_nul(bytes);
+    if first == bytes.len() || bytes[first] == b'#' {
+        return (ThreatLevel::Info, 0);
+    }
+
+    // Scan `bytes` directly (preserving concrete length bounds): leading/trailing
+    // whitespace cannot affect substring keyword matches, and empty/comment lines
+    // were already filtered above.
+    let mut mask: u32 = 0;
+    let mut idx = 0;
+    while idx + 4 <= CRITICAL_KEYWORDS.len() {
+        for offset in 0..4 {
+            let kw = CRITICAL_KEYWORDS[idx + offset].as_bytes();
+            if max_len >= kw.len() && contains_ascii_keyword(bytes, kw) {
+                mask |= 1u32 << (idx + offset);
+            }
+        }
+        idx += 4;
+    }
+    while idx < CRITICAL_KEYWORDS.len() {
+        let kw = CRITICAL_KEYWORDS[idx].as_bytes();
+        if max_len >= kw.len() && contains_ascii_keyword(bytes, kw) {
+            mask |= 1u32 << idx;
+        }
+        idx += 1;
+    }
+    if mask != 0 {
+        return (ThreatLevel::Critical, mask);
+    }
+
+    if (max_len >= 6 && starts_with_import_directive(&bytes[first..]))
+        || bytes_contain(bytes, b';')
+        || (max_len >= 2 && bytes_contain(bytes, b'(') && bytes_contain(bytes, b')'))
+    {
+        return (ThreatLevel::Warning, 0);
+    }
+
+    (ThreatLevel::Info, 0)
+}
+
+/// Classify the same bytes in production and in bounded verification. Report
+/// each finding that ties or raises the highest severity seen so far.
+fn classify_ascii_pth_line(
+    bytes: &[u8],
+    mut report: impl FnMut(&[u8], ThreatLevel, u32, bool),
+) -> ThreatLevel {
+    let mut worst = ThreatLevel::Info;
+    let mut classify_part = |part: &[u8]| {
+        let (level, mask) = classify_ascii_pth_line_single_bounded(part, bytes.len());
+        if level != ThreatLevel::Info && level >= worst {
+            report(part, level, mask, level > worst);
+            worst = level;
+        }
+    };
+    if bytes_contain(bytes, b'\r') || bytes_contain(bytes, b'\n') {
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' || bytes[i] == b'\n' {
+                classify_part(&bytes[start..i]);
+                start = i + 1;
+            }
+            i += 1;
+        }
+        classify_part(&bytes[start..]);
+    } else {
+        classify_part(bytes);
+    }
+    worst
+}
+
+fn append_ascii_reasons(reasons: &mut Vec<String>, bytes: &[u8], level: ThreatLevel, mask: u32) {
+    match level {
+        ThreatLevel::Info => {}
+        ThreatLevel::Critical => {
+            for (idx, &keyword) in CRITICAL_KEYWORDS.iter().enumerate() {
+                if (mask & (1u32 << idx)) != 0 {
+                    reasons.push(keyword.trim_end_matches('(').to_string());
+                }
+            }
+        }
+        ThreatLevel::Warning => {
+            let first = first_non_ws_or_nul(bytes);
+            let reason = if starts_with_import_directive(&bytes[first..]) {
+                "import statement"
+            } else if bytes_contain(bytes, b';') {
+                "semicolon (multiple statements)"
+            } else {
+                "function call syntax"
+            };
+            reasons.push(reason.to_string());
+        }
+    }
+}
+
+/// Full Unicode-aware analysis path (handles invisible format characters,
+/// Cyrillic/Greek/fullwidth/NFKC homoglyphs, and Unicode whitespace/casing).
+fn analyse_unicode_pth_line(line: &str) -> PthVerdict {
     let cleaned = strip_evasion_chars(line);
 
-    // Handle embedded CR/LF (e.g., bare `\r` comment bypass `# comment\rexec(x)`)
-    // by normalising line endings and returning the highest-severity verdict.
-    if cleaned.contains('\r') || cleaned.contains('\n') {
-        let normalized = cleaned.replace("\r\n", "\n").replace('\r', "\n");
+    if cleaned.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
         let mut worst = PthVerdict::benign();
-        for sub in normalized.split('\n') {
+        for sub in cleaned.split(['\r', '\n']) {
             let v = analyse_pth_line_single(sub);
             if v.level() > worst.level() {
                 worst = v;
@@ -1291,6 +1535,49 @@ mod tests {
         let math_base64 = "base\u{1D7D4}\u{1D7D2}.b64decode('payload')";
         assert_eq!(analyse_pth_line(math_base64).level(), ThreatLevel::Critical);
     }
+    #[test]
+    fn long_nul_padding_preserves_keyword_and_safe_path_verdicts() {
+        let padding = "\0".repeat(32 * 1024);
+        assert_eq!(
+            analyse_pth_line(&format!("safe{padding}path")).level(),
+            ThreatLevel::Info
+        );
+        assert_eq!(
+            analyse_pth_line(&format!("EX{padding}ec (1)")).level(),
+            ThreatLevel::Critical
+        );
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_unicode_analyser_including_reasons() {
+        let cases = [
+            "",
+            "   \t ",
+            "# comment",
+            "  # exec(1)",
+            "/usr/local/lib/python3.12/site-packages",
+            "exec('id')",
+            "exec  \t('id')",
+            "e\0xec('id')",
+            "# ok\rexec('id')",
+            "# ok\r\nimport os",
+            "import sys",
+            "  IMPORT\tos",
+            "foo;bar",
+            "foo()",
+            "foo(",
+            "a/b.c-d_e",
+            "foo();bar\rOPEN (x)\nfoo()\nOpEn(x)",
+            "x\0y;\r\n#OPEN(x)\nimport sample",
+        ];
+        for case in cases {
+            assert_eq!(
+                analyse_pth_line(case),
+                analyse_unicode_pth_line(case),
+                "mismatch on {case:?}"
+            );
+        }
+    }
 }
 
 // ── Kani bounded model checking proofs ──────────────────────────────────────
@@ -1306,47 +1593,57 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// Proof 1: `analyse_pth_line` is a total function on bounded symbolic
-    /// ASCII inputs — it never panics regardless of content.
+    /// Proof 1: `classify_ascii_pth_line` (the exact classification core of
+    /// `analyse_pth_line`) is a total function on bounded symbolic ASCII
+    /// inputs — it never panics regardless of content.
     #[kani::proof]
-    #[kani::unwind(32)]
+    #[kani::unwind(7)]
     fn pth_analyser_never_panics() {
         let bytes: [u8; 5] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        for &b in &bytes[..len] {
+        kani::assume(len <= 5);
+        for b in bytes {
             kani::assume(b < 128);
         }
-        if let Ok(line) = std::str::from_utf8(&bytes[..len]) {
-            let verdict = analyse_pth_line(line);
-            assert!(matches!(
-                verdict.level(),
-                ThreatLevel::Info | ThreatLevel::Warning | ThreatLevel::Critical
-            ));
-        }
+        let level = match len {
+            0 => classify_ascii_pth_line(&bytes[..0], |_, _, _, _| {}),
+            1 => classify_ascii_pth_line(&bytes[..1], |_, _, _, _| {}),
+            2 => classify_ascii_pth_line(&bytes[..2], |_, _, _, _| {}),
+            3 => classify_ascii_pth_line(&bytes[..3], |_, _, _, _| {}),
+            4 => classify_ascii_pth_line(&bytes[..4], |_, _, _, _| {}),
+            _ => classify_ascii_pth_line(&bytes[..5], |_, _, _, _| {}),
+        };
+        assert!(matches!(
+            level,
+            ThreatLevel::Info | ThreatLevel::Warning | ThreatLevel::Critical
+        ));
     }
 
     /// Proof 2: A line composed strictly of safe path characters (`[a-d/._-]`)
     /// that cannot form any Python keyword always receives `ThreatLevel::Info`.
     #[kani::proof]
-    #[kani::unwind(32)]
+    #[kani::unwind(7)]
     fn pure_path_is_always_benign() {
         let bytes: [u8; 4] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        for &b in &bytes[..len] {
+        kani::assume(len <= 4);
+        for b in bytes {
             kani::assume(matches!(b, b'a'..=b'd' | b'/' | b'.' | b'_' | b'-'));
         }
-        if let Ok(line) = std::str::from_utf8(&bytes[..len]) {
-            let verdict = analyse_pth_line(line);
-            assert_eq!(verdict.level(), ThreatLevel::Info);
-        }
+        let level = match len {
+            0 => classify_ascii_pth_line(&bytes[..0], |_, _, _, _| {}),
+            1 => classify_ascii_pth_line(&bytes[..1], |_, _, _, _| {}),
+            2 => classify_ascii_pth_line(&bytes[..2], |_, _, _, _| {}),
+            3 => classify_ascii_pth_line(&bytes[..3], |_, _, _, _| {}),
+            _ => classify_ascii_pth_line(&bytes[..4], |_, _, _, _| {}),
+        };
+        assert_eq!(level, ThreatLevel::Info);
     }
 
     /// Proof 3: Check a seven-byte ASCII template containing `exec(`
     /// with symbolic prefix and suffix characters.
     #[kani::proof]
-    #[kani::unwind(32)]
+    #[kani::unwind(9)]
     fn exec_is_never_benign() {
         let prefix: u8 = kani::any();
         let suffix: u8 = kani::any();
@@ -1354,9 +1651,7 @@ mod kani_proofs {
         kani::assume(matches!(prefix, b' ' | b';' | b'a'..=b'z'));
         kani::assume(matches!(suffix, b' ' | b'\'' | b')' | b'a'..=b'z'));
         let buf = [prefix, b'e', b'x', b'e', b'c', b'(', suffix];
-        if let Ok(line) = std::str::from_utf8(&buf) {
-            let verdict = analyse_pth_line(line);
-            assert_eq!(verdict.level(), ThreatLevel::Critical);
-        }
+        let level = classify_ascii_pth_line(&buf, |_, _, _, _| {});
+        assert_eq!(level, ThreatLevel::Critical);
     }
 }

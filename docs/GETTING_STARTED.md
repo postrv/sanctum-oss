@@ -31,7 +31,7 @@ The installer requires cosign by default and verifies the signed release manifes
 
 ```bash
 sanctum --version
-# sanctum 0.1.0
+# sanctum 0.6.0
 ```
 
 ## Step 2: Initialise
@@ -52,7 +52,7 @@ sanctum status
 
 Expected output:
 ```
-Sanctum daemon v0.1.0
+Sanctum daemon v0.6.0
   Uptime:     0h 0m 1s
   Watchers:   2 active
   Quarantine: 0 items
@@ -76,19 +76,56 @@ sanctum init --shell fish | source
 ## Step 4: Install agent hooks
 
 ```bash
-sanctum hooks install all      # or: claude | grok | cursor
+sanctum hooks install all      # or: claude | grok | cursor | codex | gemini | windsurf | opencode | cline
 ```
 
-This configures Claude Code (`~/.claude/settings.json`), Grok CLI
-(`~/.grok/hooks/sanctum.json`), and Cursor (`~/.cursor/hooks.json`) to route
-tool calls through Sanctum's AI firewall. The hooks intercept:
-- **pre-bash**: blocks credential exfiltration via shell commands
-- **pre-write**: blocks credentials from being written to files
+This configures your installed coding agents — Claude Code (`~/.claude/settings.json`), Grok CLI (`~/.grok/hooks/sanctum.json`), Cursor (`~/.cursor/hooks.json`), Codex (`~/.codex/hooks.json`), Gemini CLI (`~/.gemini/settings.json`), legacy Windsurf Cascade, OpenCode v2, and Cline — to route tool calls through Sanctum's AI firewall. The hooks intercept:
+- **pre-bash**: blocks credential exfiltration and unsafe package installs via shell commands
+- **pre-write**: blocks credentials from being written to files and `.pth`/`sitecustomize.py` injection
 - **pre-read**: blocks reading of sensitive files (SSH keys, `.env`, etc.)
 - **pre-mcp**: audits MCP tool calls against policy rules
-- **post-bash**: monitors command output for credential leakage Grok Build loads these hooks after you trust the workspace. Use `grok inspect --json` in the workspace to check the active hooks.
+- **post-bash**: monitors command output for credential leakage
+- **post-mcp**: scans MCP tool outputs for prompt-injection attempts and leaked secrets (in Claude Code and Grok CLI when `mcp.scan_outputs_for_injection = true`)
 
-## Step 5: Verify your setup
+Grok CLI loads these hooks after you trust the workspace. Use `grok inspect --json` in the workspace to check active hooks.
+
+## Step 5: Set up `nono.sh` OS containment (macOS & Linux)
+
+Sanctum delegates kernel-enforced filesystem and network isolation (macOS Seatbelt / Linux Landlock) to [nono.sh](https://nono.sh) and fails closed by default when `--sandbox` is requested.
+
+1. Install `nono`:
+   ```bash
+   # macOS (Homebrew)
+   brew install nono
+
+   # Linux: download the release binary from https://nono.sh and place it on PATH
+   ```
+2. Verify kernel sandbox support on your host:
+   ```bash
+   nono setup --check-only
+   ```
+3. Launch an agent inside a fail-closed workspace sandbox:
+   ```bash
+   # Pure workspace isolation (no outbound or loopback network access by default)
+   sanctum run --sandbox -- claude
+   ```
+4. For an agent that needs an LLM connection, enable `[proxy] enabled = true` in the global config. Generate the CA and run the proxy from the workspace in a separate terminal.
+
+   ```bash
+   sanctum proxy install-ca
+   sanctum proxy start
+   ```
+
+   Then launch the client with `sanctum run --sandbox -- <cmd>`. The launcher checks the proxy's port and effective policy before starting the client. Keep the proxy running for the client’s lifetime and choose a workspace outside the Sanctum data directory. These checks assume the host user account and its control files are trusted. In MITM mode nono's session proxy forwards permitted hosts to Sanctum. The generated policy grants read access to the public CA certificate and the loaded global and managed policy files. Linux uses `--isolate net`, which requires the host to allow creation of user and network namespaces.
+
+   The default MITM domain list includes built-in exact provider names and configured custom hosts. Set `sandbox.allow_network_hosts = ["api.anthropic.com"]` to supply an explicit list. Include the actual hostname for regional cloud endpoints. A sandboxed launch in `both` mode uses the MITM route unless the direct registry listener is enabled.
+
+   Gateway-only mode and the package registry need direct access to the verified loopback listener. The generated policy supports this on macOS with an empty sandbox host list. Seatbelt also permits binding local listening sockets when this grant is active. On Linux, a port grant would allow connections to that port on any IP address, so Sanctum refuses these modes at sandbox launch. [nono 0.81.0 port grants](https://github.com/nolabs-ai/nono/blob/v0.81.0/docs/cli/usage/flags.mdx#--open-port)
+
+5. To delegate workspace and network permissions to a named nono profile, disable the proxy, run `nono profile list`, and set `sandbox.profile = "rust-dev"` or the name of an installed pack. Sanctum accepts the profile's workspace permission with `--allow-cwd`. Sandboxed proxy routing requires the generated policy.
+
+
+## Step 6: Verify your setup
 
 ```bash
 sanctum doctor
@@ -144,9 +181,9 @@ sudo cp target/release/sanctum target/release/sanctum-daemon /usr/local/bin/
 ```
 
 **Hook not firing**
-Verify hooks are installed for every agent you use:
+Verify hooks and sandbox health for every agent you use:
 ```bash
-sanctum doctor        # reports Claude, Grok, and Cursor hook status
+sanctum doctor        # reports daemon, nono sandbox readiness, proxy CA, and all agent hooks
 ```
 If any is missing, reinstall: `sanctum hooks install all`
 

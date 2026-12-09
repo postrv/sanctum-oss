@@ -13,6 +13,7 @@ export TEST_ASSETS
 case "$(uname -s)" in Darwin) os=apple-darwin ;; Linux) os=unknown-linux-gnu ;; *) exit 1 ;; esac
 case "$(uname -m)" in arm64|aarch64) arch=aarch64 ;; x86_64) arch=x86_64 ;; *) exit 1 ;; esac
 target="$arch-$os"
+live_path=$PATH
 export PATH="$fixture/bin:$PATH"
 cat > "$fixture/bin/curl" <<'CURL'
 #!/bin/sh
@@ -96,19 +97,49 @@ expect_refusal() {
     test ! -e "$SANCTUM_INSTALL_DIR/sanctum-daemon"
 }
 
+check_daemon_version() (
+    # Keep the same user state and checkout through all three installations.
+    export HOME="$fixture/test-home" PATH="$SANCTUM_INSTALL_DIR:$live_path"
+    unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR
+    cd "$fixture/workspace"
+    case "$2" in
+        original) sanctum init ;;
+        upgrade) sanctum config validate ;;
+    esac
+    trap 'sanctum daemon stop >/dev/null 2>&1 || true' EXIT
+    sanctum daemon start
+    attempts=0
+    until sanctum status | grep -Fx "Sanctum daemon v$1"; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 10 ] || exit 1
+        sleep 1
+    done
+    sanctum daemon stop
+    attempts=0
+    until sanctum status | grep -Fx "Sanctum daemon: offline"; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 10 ] || exit 1
+        sleep 1
+    done
+    trap - EXIT
+)
+
 if [ "$#" -eq 2 ]; then
     # Fetch the historical release with real curl and verify its logged signature.
     # The current assets are still staged, so the fixture resolves their URLs locally.
-    live_path=${PATH#*:}
+    mkdir -m 700 "$fixture/test-home" "$fixture/workspace"
     PATH="$live_path" SANCTUM_VERSION=v0.5.0 sh "$script_dir/install.sh"
     "$SANCTUM_INSTALL_DIR/sanctum" --version | grep -F '0.5.0'
+    check_daemon_version 0.5.0 original
     SANCTUM_VERSION="$TEST_RELEASE_TAG" sh "$script_dir/install.sh"
     for binary in sanctum sanctum-daemon; do
         cmp "$SANCTUM_INSTALL_DIR/$binary" "$TEST_ASSETS/$binary-$target"
     done
     "$SANCTUM_INSTALL_DIR/sanctum" --version | grep -F "${TEST_RELEASE_TAG#v}"
+    check_daemon_version "${TEST_RELEASE_TAG#v}" upgrade
     PATH="$live_path" SANCTUM_VERSION=v0.5.0 sh "$script_dir/install.sh"
     "$SANCTUM_INSTALL_DIR/sanctum" --version | grep -F '0.5.0'
+    check_daemon_version 0.5.0 rollback
 else
     expect_install
     echo invalid > "$TEST_ASSETS/SHA256SUMS.sigstore.json"
@@ -123,6 +154,29 @@ else
     echo fixture > "$TEST_ASSETS/SHA256SUMS.sigstore.json"
     expect_install SANCTUM_VERSION=v0.6.0 TEST_RELEASE_TAG=v0.6.0
     expect_refusal SANCTUM_VERSION=invalid
+
+    # An upgrade failure after the first rename must restore both installed
+    # versions. Simulate only that filesystem failure, using real mv otherwise.
+    export TEST_SYSTEM_MV
+    TEST_SYSTEM_MV=$(command -v mv)
+    cat > "$fixture/bin/mv" <<'MOVE'
+#!/bin/sh
+if [ "$3" = "$SANCTUM_INSTALL_DIR/sanctum" ]; then exit 1; fi
+exec "$TEST_SYSTEM_MV" "$@"
+MOVE
+    chmod +x "$fixture/bin/mv"
+    expect_refusal
+    echo old-cli > "$SANCTUM_INSTALL_DIR/sanctum"
+    echo old-daemon > "$fixture/prior-daemon"
+    ln -s "$fixture/prior-daemon" "$SANCTUM_INSTALL_DIR/sanctum-daemon"
+    if sh "$script_dir/install.sh"; then exit 1; fi
+    test "$(cat "$SANCTUM_INSTALL_DIR/sanctum")" = old-cli
+    test -L "$SANCTUM_INSTALL_DIR/sanctum-daemon"
+    test "$(cat "$SANCTUM_INSTALL_DIR/sanctum-daemon")" = old-daemon
+    test ! -e "$SANCTUM_INSTALL_DIR/.sanctum-install"
+    rm "$fixture/bin/mv"
+    expect_install
+
     echo mismatched > "$TEST_ASSETS/sanctum-daemon-$target"
     expect_refusal
 fi

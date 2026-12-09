@@ -312,14 +312,14 @@ fn policy_digest(config: &sanctum_types::config::SanctumConfig) -> Result<String
     Ok(hex::encode(Sha256::digest(policy.to_string().as_bytes())))
 }
 
-/// Ensure the registered daemon serving the registry uses this checkout's policy.
-pub(super) fn verify_registry_proxy(
+/// Verify the running proxy owns the endpoint and loaded this checkout's effective policy.
+pub(super) fn verify_running_proxy(
     data_dir: &Path,
     config: &sanctum_types::config::SanctumConfig,
 ) -> Result<(), CliError> {
     let unavailable = || {
         CliError::CommandFailed(
-        "registry firewall is unavailable for this policy. Start `sanctum proxy start` from this workspace with the configured port".to_owned()
+        "Sanctum proxy is unavailable for this policy. Start `sanctum proxy start` from this workspace with the configured port".to_owned()
     )
     };
     let pid = read_pid(&data_dir.join(PROXY_PID_FILE)).ok_or_else(unavailable)?;

@@ -512,6 +512,13 @@ fn visit_deltas(json: &Value, mut visit: impl FnMut(String, String, &str)) {
     if let Some(choices) = json["choices"].as_array() {
         for (i, choice) in choices.iter().enumerate() {
             let choice_id = choice["index"].as_u64().unwrap_or(i as u64);
+            if let Some(text) = choice["text"].as_str() {
+                visit(
+                    format!("choice/{choice_id}/text"),
+                    format!("/choices/{i}/text"),
+                    text,
+                );
+            }
             let delta = &choice["delta"];
             for field in ["content", "reasoning_content", "refusal"] {
                 if let Some(text) = delta[field].as_str() {
@@ -583,8 +590,10 @@ fn visit_deltas(json: &Value, mut visit: impl FnMut(String, String, &str)) {
 }
 
 /// Redact a buffered SSE response using the same framing and limits as the live transport.
-pub fn redact_sse_stream(body: &str) -> Result<(String, usize), ProxyError> {
-    let mut processor = SseStreamingProcessor::new();
+pub fn redact_sse_stream(
+    body: &str,
+    processor: &mut SseStreamingProcessor,
+) -> Result<(String, usize), ProxyError> {
     let mut output = processor.push_bytes(body.as_bytes())?;
     output.extend(processor.finish()?);
     if processor.total_redactions() == 0 && processor.frame.is_empty() {
@@ -598,6 +607,21 @@ pub fn redact_sse_stream(body: &str) -> Result<(String, usize), ProxyError> {
     }
 }
 
+/// Some providers send cumulative counts before their terminal usage event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageEnd {
+    Interim,
+    AtDone,
+    AtEof,
+    Final,
+}
+
+#[derive(Debug)]
+struct UsageReport {
+    usage: TokenUsage,
+    end: UsageEnd,
+}
+
 /// Incremental usage accumulator for streaming SSE responses.
 ///
 /// Tracks usage across `OpenAI` Chat Completions, `OpenAI` Responses API, Anthropic
@@ -605,9 +629,9 @@ pub fn redact_sse_stream(body: &str) -> Result<(String, usize), ProxyError> {
 /// and Google Gemini streams without needing to retain the entire response body.
 #[derive(Debug, Default)]
 struct StreamingUsageAccumulator {
-    openai_responses: Option<TokenUsage>,
-    openai_chat: Option<TokenUsage>,
-    google: Option<TokenUsage>,
+    openai_responses: Option<UsageReport>,
+    openai_chat: Option<UsageReport>,
+    google: Option<UsageReport>,
     google_model: Option<String>,
     anthropic_model: Option<String>,
     anthropic_input: Option<u64>,
@@ -615,6 +639,7 @@ struct StreamingUsageAccumulator {
     anthropic_cache_5m: u64,
     anthropic_cache_1h: u64,
     anthropic_cache_read: u64,
+    anthropic_saw_final_output: bool,
 }
 
 impl StreamingUsageAccumulator {
@@ -626,7 +651,17 @@ impl StreamingUsageAccumulator {
             .or(event.event_type.as_deref());
         if event_type.is_some_and(|t| t.starts_with("response.")) {
             if let Some(usage) = try_openai_responses_sse(std::slice::from_ref(event)) {
-                self.openai_responses = Some(usage);
+                let terminal = matches!(
+                    event_type,
+                    Some("response.completed" | "response.incomplete" | "response.failed")
+                );
+                let response = json.get("response").unwrap_or(json);
+                let end = if terminal && response["usage"]["output_tokens"].as_u64().is_some() {
+                    UsageEnd::Final
+                } else {
+                    UsageEnd::Interim
+                };
+                self.openai_responses = Some(UsageReport { usage, end });
                 return;
             }
         }
@@ -649,6 +684,13 @@ impl StreamingUsageAccumulator {
             }
             Some("message_delta") => {
                 if let Some(usage) = json.get("usage") {
+                    if usage
+                        .get("output_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some()
+                    {
+                        self.anthropic_saw_final_output = true;
+                    }
                     self.observe_anthropic_usage(usage, false);
                 }
                 return;
@@ -660,6 +702,11 @@ impl StreamingUsageAccumulator {
         if let Some(model) = json.get("modelVersion").and_then(serde_json::Value::as_str) {
             self.google_model = Some(model.to_owned());
         }
+        if json.get("candidates").is_some() {
+            if let Some(report) = &mut self.google {
+                report.end = UsageEnd::Interim;
+            }
+        }
         if let Some(mut usage) = json
             .get("usageMetadata")
             .and_then(|_| try_google_sse(std::slice::from_ref(event)))
@@ -669,17 +716,39 @@ impl StreamingUsageAccumulator {
                     usage.model.clone_from(model);
                 }
             }
-            self.google = Some(usage);
+            let terminal = json["candidates"]
+                .as_array()
+                .is_none_or(|candidates| candidates.iter().all(|c| c["finishReason"].is_string()));
+            let end = if terminal {
+                UsageEnd::AtEof
+            } else {
+                UsageEnd::Interim
+            };
+            self.google = Some(UsageReport { usage, end });
             return;
         }
 
         // 4. OpenAI Chat Completions `usage`
+        if json.get("choices").is_some() {
+            if let Some(report) = &mut self.openai_chat {
+                report.end = UsageEnd::Interim;
+            }
+        }
         if let Some(usage) = json
             .get("usage")
             .filter(|u| !u.is_null())
             .and_then(|_| try_openai_chat_sse(std::slice::from_ref(event)))
         {
-            self.openai_chat = Some(usage);
+            // OpenAI's include_usage terminal frame has an empty choices array.
+            // Some compatible APIs attach cumulative usage to generation frames.
+            let end = match json["choices"].as_array() {
+                Some(choices) if choices.is_empty() => UsageEnd::Final,
+                Some(choices) if choices.iter().all(|c| c["finish_reason"].is_string()) => {
+                    UsageEnd::AtEof
+                }
+                _ => UsageEnd::AtDone,
+            };
+            self.openai_chat = Some(UsageReport { usage, end });
         }
     }
 
@@ -727,52 +796,55 @@ impl StreamingUsageAccumulator {
         }
     }
 
-    fn current_usage(
-        &self,
-        provider_override: Option<BudgetProvider>,
-        dialect: Option<&str>,
-    ) -> Option<TokenUsage> {
+    fn current_report(&self, dialect: Option<&str>) -> Option<(TokenUsage, UsageEnd)> {
         let anthropic = || {
             let has_usage = self.anthropic_input.is_some()
                 || self.anthropic_output.is_some()
                 || self.anthropic_cache_5m > 0
                 || self.anthropic_cache_1h > 0
                 || self.anthropic_cache_read > 0;
-            has_usage.then(|| TokenUsage {
-                provider: BudgetProvider::Anthropic,
-                model: self
-                    .anthropic_model
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_owned()),
-                input_tokens: self.anthropic_input.unwrap_or(0),
-                output_tokens: self.anthropic_output.unwrap_or(0),
-                cache_creation_tokens: self.anthropic_cache_5m,
-                cache_creation_1h_tokens: self.anthropic_cache_1h,
-                cache_read_tokens: self.anthropic_cache_read,
-                thinking_tokens: 0,
+            has_usage.then(|| {
+                (
+                    TokenUsage {
+                        provider: BudgetProvider::Anthropic,
+                        model: self
+                            .anthropic_model
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        input_tokens: self.anthropic_input.unwrap_or(0),
+                        output_tokens: self.anthropic_output.unwrap_or(0),
+                        cache_creation_tokens: self.anthropic_cache_5m,
+                        cache_creation_1h_tokens: self.anthropic_cache_1h,
+                        cache_read_tokens: self.anthropic_cache_read,
+                        thinking_tokens: 0,
+                    },
+                    if self.anthropic_saw_final_output {
+                        UsageEnd::Final
+                    } else {
+                        UsageEnd::Interim
+                    },
+                )
             })
         };
-        let usage = match dialect {
+        let report = |value: &Option<UsageReport>| value.as_ref().map(|r| (r.usage.clone(), r.end));
+        match dialect {
             Some("anthropic") => anthropic(),
-            Some("google") => self.google.clone(),
-            Some("openai_responses") => self.openai_responses.clone(),
-            Some("openai") => self
-                .openai_chat
-                .clone()
-                .or_else(|| self.openai_responses.clone()),
-            _ => self
-                .openai_responses
-                .clone()
+            Some("google") => report(&self.google),
+            Some("openai_responses") => report(&self.openai_responses),
+            Some("openai") => report(&self.openai_chat).or_else(|| report(&self.openai_responses)),
+            _ => report(&self.openai_responses)
                 .or_else(anthropic)
-                .or_else(|| self.google.clone())
-                .or_else(|| self.openai_chat.clone()),
-        }?;
-        Some(if let Some(p) = provider_override {
-            usage.for_provider(p)
-        } else {
-            usage
-        })
+                .or_else(|| report(&self.google))
+                .or_else(|| report(&self.openai_chat)),
+        }
     }
+}
+
+/// Counts in the original wire dialect, before mapping them to a billing provider.
+pub struct StreamUsageReport {
+    pub usage: TokenUsage,
+    pub reported_input: bool,
+    pub final_output: bool,
 }
 
 /// Incrementally inspect independent provider delta channels while preserving SSE frame order.
@@ -786,6 +858,7 @@ pub struct SseStreamingProcessor {
     channels: HashMap<String, DeltaChannel>,
     usage: StreamingUsageAccumulator,
     total_redactions: usize,
+    observed_delta_bytes: u64,
 }
 
 impl SseStreamingProcessor {
@@ -799,12 +872,29 @@ impl SseStreamingProcessor {
         self.total_redactions
     }
 
-    pub fn current_usage(
+    /// Total bytes of assistant text, reasoning, or tool-argument deltas observed
+    /// across SSE frames so far (used for conservative spend reconciliation when
+    /// a stream terminates before the provider's final usage frame).
+    #[must_use]
+    pub const fn observed_delta_bytes(&self) -> u64 {
+        self.observed_delta_bytes
+    }
+
+    /// Preserve the distinction between absent counts and a provider-reported zero.
+    pub(crate) fn usage_report(
         &self,
-        provider_override: Option<BudgetProvider>,
         dialect: Option<&str>,
-    ) -> Option<TokenUsage> {
-        self.usage.current_usage(provider_override, dialect)
+        upstream_eof: bool,
+    ) -> Option<StreamUsageReport> {
+        let (usage, end) = self.usage.current_report(dialect)?;
+        // The other dialect parsers require an explicit input count.
+        let reported_input =
+            usage.provider != BudgetProvider::Anthropic || self.usage.anthropic_input.is_some();
+        Some(StreamUsageReport {
+            usage,
+            reported_input,
+            final_output: end == UsageEnd::Final || (end == UsageEnd::AtEof && upstream_eof),
+        })
     }
 
     /// Accept LF, CRLF and CR, including a CRLF split across network reads. Each byte
@@ -885,6 +975,13 @@ impl SseStreamingProcessor {
             .map(closed_channel_prefixes)
             .unwrap_or_default();
         let done = data.as_deref() == Some("[DONE]");
+        if done {
+            if let Some(report) = &mut self.usage.openai_chat {
+                if matches!(report.end, UsageEnd::AtEof | UsageEnd::AtDone) {
+                    report.end = UsageEnd::Final;
+                }
+            }
+        }
         self.pending.push_back(PendingFrame {
             modified,
             wire_len: frame.len() + 2,
@@ -919,6 +1016,7 @@ impl SseStreamingProcessor {
             if text.is_empty() {
                 return;
             }
+            self.observed_delta_bytes = self.observed_delta_bytes.saturating_add(text.len() as u64);
             let structured = pointer.ends_with("/arguments")
                 || pointer == "/delta/partial_json"
                 || (pointer == "/delta"
@@ -1465,7 +1563,7 @@ mod tests {
             "data: [DONE]\n\n"
         );
 
-        let (redacted, count) = redact_sse_stream(body).unwrap();
+        let (redacted, count) = redact_sse_stream(body, &mut SseStreamingProcessor::new()).unwrap();
         assert!(count >= 1, "must catch split credential across chunks");
         assert!(
             !redacted.contains("abcdef1234567890"),
@@ -1495,7 +1593,7 @@ mod tests {
             "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"abcdefghij1234567890abcdef done\"}}\n\n"
         );
 
-        let (redacted, count) = redact_sse_stream(body).unwrap();
+        let (redacted, count) = redact_sse_stream(body, &mut SseStreamingProcessor::new()).unwrap();
         assert!(
             count >= 1,
             "must catch split GitHub token across Anthropic chunks"
@@ -1513,7 +1611,7 @@ mod tests {
             "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"world!\"}}]}\n\n",
             "data: [DONE]\n\n"
         );
-        let (redacted, count) = redact_sse_stream(body).unwrap();
+        let (redacted, count) = redact_sse_stream(body, &mut SseStreamingProcessor::new()).unwrap();
         assert_eq!(count, 0);
         assert_eq!(redacted, body);
     }
@@ -1566,10 +1664,10 @@ mod tests {
         assert!(String::from_utf8_lossy(&out4).contains("[DONE]"));
 
         let _tail = proc.finish().unwrap();
-        let usage = proc.current_usage(Some(Provider::OpenAI), None);
-        let usage = usage.expect("usage must be captured incrementally");
-        assert_eq!(usage.input_tokens, 100);
-        assert_eq!(usage.output_tokens, 25);
+        let report = proc.usage_report(None, false).unwrap();
+        assert!(report.final_output);
+        assert_eq!(report.usage.input_tokens, 100);
+        assert_eq!(report.usage.output_tokens, 25);
     }
 
     fn choice(index: u64, text: &str) -> String {
@@ -1794,6 +1892,41 @@ mod tests {
     }
 
     #[test]
+    fn interim_usage_becomes_final_only_on_provider_completion() {
+        let cases = [
+            (
+                "google",
+                serde_json::json!({"candidates":[{"content":{"parts":[{"text":"working "}]}}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":1}}),
+                serde_json::json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":0}}),
+            ),
+            (
+                "openai_responses",
+                serde_json::json!({"type":"response.in_progress","response":{"usage":{"input_tokens":12,"output_tokens":1}}}),
+                serde_json::json!({"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":0}}}),
+            ),
+            (
+                "openai",
+                serde_json::json!({"choices":[{"delta":{"content":"working "},"finish_reason":null}],"usage":{"prompt_tokens":12,"completion_tokens":1}}),
+                serde_json::json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":0}}),
+            ),
+        ];
+        for (dialect, interim, terminal) in cases {
+            let mut proc = SseStreamingProcessor::new();
+            proc.push_bytes(format!("data: {interim}\n\n").as_bytes())
+                .unwrap();
+            assert!(
+                !proc.usage_report(Some(dialect), true).unwrap().final_output,
+                "{dialect} interim count"
+            );
+            proc.push_bytes(format!("data: {terminal}\n\n").as_bytes())
+                .unwrap();
+            let report = proc.usage_report(Some(dialect), true).unwrap();
+            assert!(report.final_output, "{dialect} terminal count");
+            assert_eq!(report.usage.output_tokens, 0);
+        }
+    }
+
+    #[test]
     fn streaming_processor_tracks_anthropic_1h_cache_and_partial_stream_usage() {
         let mut proc = SseStreamingProcessor::new();
         let start_chunk = concat!(
@@ -1803,9 +1936,11 @@ mod tests {
         let _ = proc.push_bytes(start_chunk.as_bytes()).unwrap();
 
         // Even if the client cancels before `message_delta` arrives, usage is already captured!
-        let partial = proc
-            .current_usage(Some(Provider::Anthropic), None)
+        let report = proc
+            .usage_report(None, false)
             .expect("partial stream usage must be available immediately after message_start");
+        assert!(!report.final_output);
+        let partial = report.usage;
         assert_eq!(partial.input_tokens, 500);
         assert_eq!(partial.cache_creation_tokens, 1000);
         assert_eq!(partial.cache_creation_1h_tokens, 2000);

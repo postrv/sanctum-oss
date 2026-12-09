@@ -590,7 +590,13 @@ pub fn estimate_request_pending_cents(
     model: Option<&str>,
     budget_config: &BudgetConfig,
 ) -> u64 {
-    request_reservation(request, provider, model, budget_config, false).0
+    request_reservation(request, provider, model, budget_config, false).cents
+}
+
+struct RequestReservation {
+    cents: u64,
+    output_tokens: u64,
+    capped_body: Option<Vec<u8>>,
 }
 
 fn request_reservation(
@@ -599,26 +605,31 @@ fn request_reservation(
     model: Option<&str>,
     budget_config: &BudgetConfig,
     bind_default: bool,
-) -> (u64, Option<Vec<u8>>) {
+) -> RequestReservation {
     if matches!(
         request.method.as_str(),
         "GET" | "HEAD" | "OPTIONS" | "DELETE"
     ) {
-        return (0, None);
+        return RequestReservation {
+            cents: 0,
+            output_tokens: 0,
+            capped_body: None,
+        };
     }
     let (output, body) = generation_reservation(request, bind_default);
     // One token per transmitted byte allows short-token text such as punctuation.
     let input = body.as_ref().map_or(request.body.len(), Vec::len) as u64;
-    (
-        sanctum_budget::estimate_max_cost_cents(
+    RequestReservation {
+        cents: sanctum_budget::estimate_max_cost_cents(
             provider,
             model,
             input,
             output,
             Some(&budget_config.custom_pricing),
         ),
-        body,
-    )
+        output_tokens: output,
+        capped_body: body,
+    }
 }
 
 /// Resolve an explicit API usage format override from the request or budget config.
@@ -661,6 +672,7 @@ pub struct StreamingProxyResponse {
     budget_provider: BudgetProvider,
     record_usage: bool,
     api_format: Option<String>,
+    charge_estimate: StreamChargeEstimate,
     cost_guard: PendingCostGuard,
     offline_owner: Option<std::fs::File>,
     max_body: u64,
@@ -684,13 +696,17 @@ impl StreamingProxyResponse {
         let write_timeout = Duration::from_secs(self.state.proxy_config.idle_timeout_secs.max(1));
         let header_bytes =
             crate::connect::format_chunked_response_headers(self.status, &self.headers, keep_alive);
-        write_stream_bytes(writer, &[&header_bytes], write_timeout).await?;
+        // The provider has already accepted the request even if the client left
+        // before receiving the HTTP headers. Route that failure through settlement.
+        let mut stream_err = write_stream_bytes(writer, &[&header_bytes], write_timeout)
+            .await
+            .err();
 
         let mut processor = crate::sse::SseStreamingProcessor::new();
         let mut total_bytes: u64 = 0;
-        let mut stream_err: Option<ProxyError> = None;
+        let mut upstream_eof = false;
 
-        loop {
+        while stream_err.is_none() {
             match self.upstream_response.chunk().await {
                 Ok(Some(chunk)) => {
                     total_bytes = total_bytes.saturating_add(chunk.len() as u64);
@@ -717,7 +733,10 @@ impl StreamingProxyResponse {
                         }
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    upstream_eof = true;
+                    break;
+                }
                 Err(e) => {
                     tracing::debug!(error = %e, "upstream streaming chunk failed");
                     stream_err = Some(ProxyError::Upstream(
@@ -746,23 +765,21 @@ impl StreamingProxyResponse {
                 "redacted credentials from streaming SSE response"
             );
         }
-        let observed_usage =
-            processor.current_usage(Some(self.budget_provider), self.api_format.as_deref());
-        if let Some(usage) = observed_usage.filter(|_| self.record_usage) {
-            let recorded = {
-                let mut tracker = self
-                    .state
-                    .budget_tracker
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                tracker.maybe_reset_daily();
-                let recorded = crate::usage::record_detailed_usage(&mut tracker, usage);
-                drop(tracker);
-                recorded
-            };
-
+        let usage = self
+            .record_usage
+            .then(|| {
+                self.charge_estimate.reconcile(
+                    self.status,
+                    self.budget_provider,
+                    &processor,
+                    self.api_format.as_deref(),
+                    upstream_eof,
+                )
+            })
+            .flatten();
+        if let Some(usage) = usage {
             if let Err(e) =
-                persist_recorded_usage(&self.state, &recorded, &mut self.offline_owner).await
+                record_and_persist_usage(&self.state, usage, &mut self.offline_owner).await
             {
                 tracing::warn!(error = %e, "failed to persist streaming usage after headers sent");
                 stream_err.get_or_insert(e);
@@ -777,6 +794,24 @@ impl StreamingProxyResponse {
         }
         write_stream_bytes(writer, &[b"0\r\n\r\n"], write_timeout).await
     }
+}
+
+async fn record_and_persist_usage(
+    state: &HandlerState,
+    usage: TokenUsage,
+    offline_owner: &mut Option<std::fs::File>,
+) -> Result<(), ProxyError> {
+    let recorded = {
+        let mut tracker = state
+            .budget_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.maybe_reset_daily();
+        let recorded = crate::usage::record_detailed_usage(&mut tracker, usage);
+        drop(tracker);
+        recorded
+    };
+    persist_recorded_usage(state, &recorded, offline_owner).await
 }
 
 async fn write_http_chunk<W>(
@@ -892,6 +927,7 @@ pub async fn handle_request_stream(
                 budget_provider: prepared.budget_provider,
                 record_usage: prepared.record_usage,
                 api_format: prepared.api_format,
+                charge_estimate: prepared.charge_estimate,
                 cost_guard: prepared.cost_guard,
                 offline_owner: prepared.offline_owner,
                 max_body: prepared.max_body,
@@ -900,6 +936,91 @@ pub async fn handle_request_stream(
     }
     let buffered = finish_buffered_response(state, prepared).await?;
     Ok(HandledResponse::Buffered(buffered))
+}
+
+/// Fallback for a successful streaming request whose final usage is unavailable.
+/// A blocking budget charges the full reserved output allowance on an ambiguous
+/// completion. The provider may have generated more than the proxy received.
+struct StreamChargeEstimate {
+    request_model: Option<String>,
+    input_bytes: u64,
+    reserved_output_tokens: Option<u64>,
+}
+
+impl StreamChargeEstimate {
+    fn reconcile(
+        &self,
+        status: u16,
+        provider: BudgetProvider,
+        processor: &crate::sse::SseStreamingProcessor,
+        dialect: Option<&str>,
+        upstream_eof: bool,
+    ) -> Option<TokenUsage> {
+        use crate::sse::StreamUsageReport;
+        let report = processor.usage_report(dialect, upstream_eof);
+        if !(200..300).contains(&status) {
+            // Only an explicit usage report can charge an unsuccessful request.
+            return report.map(|r| r.usage.for_provider(provider));
+        }
+        let StreamUsageReport {
+            mut usage,
+            reported_input,
+            final_output,
+        } = report.unwrap_or_else(|| StreamUsageReport {
+            usage: TokenUsage {
+                provider,
+                model: "unknown".to_owned(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_creation_tokens: 0,
+                cache_creation_1h_tokens: 0,
+                cache_read_tokens: 0,
+                thinking_tokens: 0,
+            },
+            reported_input: false,
+            final_output: false,
+        });
+        if !reported_input {
+            // For Anthropic, cache reads and writes are separate billable input
+            // buckets. Estimate only the part of the inline request still unaccounted for.
+            usage.input_tokens = self
+                .input_bytes
+                .saturating_sub(usage.cache_read_tokens)
+                .saturating_sub(usage.cache_creation_tokens)
+                .saturating_sub(usage.cache_creation_1h_tokens);
+        }
+        if usage.model == "unknown" {
+            if let Some(model) = &self.request_model {
+                usage.model.clone_from(model);
+            }
+        }
+        if !final_output {
+            // One token per observed byte is conservative for inline text. With
+            // a blocking cap we use the admitted output allowance instead.
+            let estimated = self
+                .reserved_output_tokens
+                .unwrap_or_else(|| processor.observed_delta_bytes());
+            let visible = if usage.provider == BudgetProvider::Google {
+                estimated.saturating_sub(usage.thinking_tokens)
+            } else {
+                estimated
+            };
+            usage.output_tokens = usage.output_tokens.max(visible);
+        }
+        if !reported_input || !final_output {
+            tracing::warn!(
+                provider = ?provider,
+                model = %usage.model,
+                estimated_input_tokens = usage.input_tokens,
+                estimated_output_tokens = usage.output_tokens,
+                estimated_input = !reported_input,
+                estimated_output = !final_output,
+                reserved_output = self.reserved_output_tokens.is_some(),
+                "stream ended without final usage; recording estimated spend"
+            );
+        }
+        Some(usage.for_provider(provider))
+    }
 }
 
 struct PreparedUpstream {
@@ -915,6 +1036,7 @@ struct PreparedUpstream {
     budget_provider: BudgetProvider,
     record_usage: bool,
     api_format: Option<String>,
+    charge_estimate: StreamChargeEstimate,
     max_body: u64,
 }
 
@@ -968,7 +1090,7 @@ async fn prepare_upstream(
     let is_streaming_request = request_body_has_stream_flag(&request.body);
     request.body =
         maybe_inject_openai_stream_options(request.provider, &request.path, request.body);
-    let (pending_estimate, capped_body) = request_reservation(
+    let reservation = request_reservation(
         &request,
         budget_provider,
         extracted_model.as_deref(),
@@ -981,7 +1103,7 @@ async fn prepare_upstream(
     let cost_guard = PendingCostGuard::new(
         Arc::clone(&provider_counter),
         Some(Arc::clone(&state.pending_cost)),
-        pending_estimate,
+        reservation.cents,
     )?;
 
     let mut offline_owner = None;
@@ -1071,11 +1193,12 @@ async fn prepare_upstream(
     }
 
     if bind_default {
-        if let Some(body) = capped_body {
+        if let Some(body) = reservation.capped_body {
             request.body = body;
         }
     }
     let outbound_body = std::mem::take(&mut request.body);
+    let request_input_bytes = outbound_body.len() as u64;
 
     // 7. Send the upstream request. On error, `cost_guard` drops and releases automatically.
     let upstream_response = send_upstream(state, &request, &upstream_url, outbound_body).await?;
@@ -1151,6 +1274,11 @@ async fn prepare_upstream(
             "GET" | "HEAD" | "OPTIONS" | "DELETE"
         ),
         api_format,
+        charge_estimate: StreamChargeEstimate {
+            request_model: extracted_model,
+            input_bytes: request_input_bytes,
+            reserved_output_tokens: bind_default.then_some(reservation.output_tokens),
+        },
         max_body,
     })
 }
@@ -1160,8 +1288,28 @@ async fn finish_buffered_response(
     mut prepared: PreparedUpstream,
 ) -> Result<ProxyResponse, ProxyError> {
     // 9. Read response body with size limit (reqwest transparently decompresses gzip/br/deflate).
-    let response_body =
-        read_response_body_limited(prepared.upstream_response, prepared.max_body).await?;
+    let response = read_response_body_limited(prepared.upstream_response, prepared.max_body).await;
+    if prepared.is_sse_response {
+        let mut processor = crate::sse::SseStreamingProcessor::new();
+        let body = response.and_then(|body| redact_sse_response_body(&body, &mut processor));
+        if prepared.record_usage {
+            if let Some(usage) = prepared.charge_estimate.reconcile(
+                prepared.status,
+                prepared.budget_provider,
+                &processor,
+                prepared.api_format.as_deref(),
+                body.is_ok(),
+            ) {
+                record_and_persist_usage(state, usage, &mut prepared.offline_owner).await?;
+            }
+        }
+        return Ok(ProxyResponse {
+            status: prepared.status,
+            headers: prepared.response_headers,
+            body: body?,
+        });
+    }
+    let response_body = response?;
 
     // 10. Extract and record usage BEFORE releasing `cost_guard` (zero TOCTOU window!).
     let recorded_usage = if !prepared.record_usage
@@ -1177,7 +1325,7 @@ async fn finish_buffered_response(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         tracker.maybe_reset_daily();
 
-        let extracted = if prepared.is_sse_response || prepared.is_streaming_request {
+        let extracted = if prepared.is_streaming_request {
             crate::usage::record_sse_token_usage_with_format_if_available(
                 &mut tracker,
                 body_str,
@@ -1214,15 +1362,11 @@ async fn finish_buffered_response(
     prepared.cost_guard.defuse();
 
     // 11. Redact credentials from response body (overlap-aware for SSE, binary-safe otherwise).
-    let final_body = if prepared.is_sse_response {
-        redact_sse_response_body(&response_body)?
-    } else {
-        redact_response_body_aware(
-            response_body,
-            prepared.raw_content_type.as_deref(),
-            prepared.raw_content_encoding.as_deref(),
-        )
-    };
+    let final_body = redact_response_body_aware(
+        response_body,
+        prepared.raw_content_type.as_deref(),
+        prepared.raw_content_encoding.as_deref(),
+    );
 
     Ok(ProxyResponse {
         status: prepared.status,
@@ -1255,10 +1399,13 @@ pub(crate) fn is_binary_payload(
 }
 
 /// Redact credentials from SSE streaming response body using sliding-window / delta reassembly.
-fn redact_sse_response_body(response_body: &[u8]) -> Result<Vec<u8>, ProxyError> {
+fn redact_sse_response_body(
+    response_body: &[u8],
+    processor: &mut crate::sse::SseStreamingProcessor,
+) -> Result<Vec<u8>, ProxyError> {
     let body = std::str::from_utf8(response_body)
         .map_err(|_| ProxyError::Upstream("invalid UTF-8 in SSE response".into()))?;
-    let (redacted, count) = crate::sse::redact_sse_stream(body)?;
+    let (redacted, count) = crate::sse::redact_sse_stream(body, processor)?;
     if count > 0 {
         tracing::warn!(count, "redacted credentials from SSE response stream");
     }
@@ -1694,6 +1841,11 @@ mod tests {
             budget_provider: provider,
             record_usage: true,
             api_format: Some("anthropic".to_owned()),
+            charge_estimate: StreamChargeEstimate {
+                request_model: Some("claude-sonnet-4-6".to_owned()),
+                input_bytes: 0,
+                reserved_output_tokens: None,
+            },
             cost_guard: PendingCostGuard::new(
                 state.provider_pending_counter(provider),
                 Some(state.pending_cost.clone()),
@@ -1718,6 +1870,201 @@ mod tests {
                 .session_spent_cents,
             300
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_openai_stream_without_usage_frame_reconciles_conservative_spend() {
+        use tokio::io::AsyncReadExt;
+        let config = BudgetConfig::default();
+        let provider = BudgetProvider::OpenAI;
+        let state = HandlerState::new(
+            reqwest::Client::new(),
+            BudgetTracker::new(&config),
+            config,
+            ProxyConfig::default(),
+        );
+        let headers = vec![("content-type".to_owned(), "text/event-stream".to_owned())];
+        let capacity = crate::connect::format_chunked_response_headers(200, &headers, false).len();
+        let (mut writer, mut reader) = tokio::io::duplex(capacity);
+        // The proxy has received a large delta but no provider usage report.
+        let big_text = "x".repeat(40_000);
+        let delta_frame = format!(
+            "data: {{\"id\":\"chatcmpl-1\",\"choices\":[{{\"delta\":{{\"content\":\"{big_text}\"}}}}]}}\n\n"
+        );
+        let upstream_response = hyper::Response::new(delta_frame).into();
+        let response = StreamingProxyResponse {
+            status: 200,
+            headers,
+            upstream_response,
+            state: state.clone(),
+            budget_provider: provider,
+            record_usage: true,
+            api_format: Some("openai".to_owned()),
+            charge_estimate: StreamChargeEstimate {
+                request_model: Some("gpt-4o".to_owned()),
+                input_bytes: 40_000,
+                reserved_output_tokens: None,
+            },
+            cost_guard: PendingCostGuard::new(
+                state.provider_pending_counter(provider),
+                Some(state.pending_cost.clone()),
+                100,
+            )
+            .unwrap(),
+            offline_owner: None,
+            max_body: DEFAULT_MAX_BODY_BYTES,
+        };
+        let task = tokio::spawn(async move { response.stream_to(&mut writer, false).await });
+        let mut data = vec![0u8; capacity];
+        reader.read_exact(&mut data).await.unwrap();
+        drop(reader);
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(state.pending_cost_for(provider), 0);
+        let spent = state
+            .budget_tracker
+            .lock()
+            .unwrap()
+            .status(provider)
+            .session_spent_cents;
+        assert!(
+            spent > 0,
+            "cancelled stream without final usage must still reconcile non-zero spend, got {spent}"
+        );
+    }
+
+    #[test]
+    fn streaming_reconciliation_preserves_partial_usage_and_charges_missing_output() {
+        let mut processor = crate::sse::SseStreamingProcessor::new();
+        processor.push_bytes(b"event: message_start\ndata: {\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":1}}}\n\n").unwrap();
+        processor
+            .push_bytes(b"data: {\"delta\":{\"text\":\"sixteen letters \"}}\n\n")
+            .unwrap();
+        let mut estimate = StreamChargeEstimate {
+            request_model: None,
+            input_bytes: 4000,
+            reserved_output_tokens: None,
+        };
+        let charge = |estimate: &StreamChargeEstimate,
+                      processor: &crate::sse::SseStreamingProcessor| {
+            estimate
+                .reconcile(
+                    200,
+                    BudgetProvider::Anthropic,
+                    processor,
+                    Some("anthropic"),
+                    false,
+                )
+                .unwrap()
+        };
+        let usage = charge(&estimate, &processor);
+        assert_eq!(usage.input_tokens, 1000);
+        assert_eq!(usage.output_tokens, 16);
+        estimate.reserved_output_tokens = Some(8000);
+        assert_eq!(charge(&estimate, &processor).output_tokens, 8000);
+        processor
+            .push_bytes(b"event: message_delta\ndata: {\"usage\":{\"output_tokens\":3}}\n\n")
+            .unwrap();
+        assert_eq!(charge(&estimate, &processor).output_tokens, 3);
+        assert!(estimate
+            .reconcile(
+                429,
+                BudgetProvider::Anthropic,
+                &crate::sse::SseStreamingProcessor::new(),
+                None,
+                false
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn anthropic_output_only_usage_estimates_only_missing_uncached_input() {
+        let estimate = StreamChargeEstimate {
+            request_model: Some("claude-sonnet-4-6".into()),
+            input_bytes: 4000,
+            reserved_output_tokens: Some(8000),
+        };
+        for (input, uncached) in [(None, 2200), (Some(0), 0), (Some(42), 42)] {
+            let mut usage = serde_json::json!({
+                "output_tokens": 7,
+                "cache_creation": { "ephemeral_5m_input_tokens": 300, "ephemeral_1h_input_tokens": 500 },
+                "cache_read_input_tokens": 1000
+            });
+            if let Some(input) = input {
+                usage["input_tokens"] = serde_json::json!(input);
+            }
+            let mut processor = crate::sse::SseStreamingProcessor::new();
+            let start = serde_json::json!({"type":"message_start", "message":{"usage":usage}});
+            processor
+                .push_bytes(format!("data: {start}\n\n").as_bytes())
+                .unwrap();
+            let charge = |provider, processor: &crate::sse::SseStreamingProcessor| {
+                estimate
+                    .reconcile(200, provider, processor, None, false)
+                    .unwrap()
+            };
+            let partial = charge(BudgetProvider::Anthropic, &processor);
+            assert_eq!(partial.input_tokens, uncached);
+            assert_eq!(partial.output_tokens, 8000);
+            processor
+                .push_bytes(b"event: message_delta\ndata: {\"usage\":{\"output_tokens\":7}}\n\n")
+                .unwrap();
+            for (provider, expected_input) in [
+                (BudgetProvider::Anthropic, uncached),
+                (BudgetProvider::Custom, uncached + 1000),
+            ] {
+                let final_usage = charge(provider, &processor);
+                assert_eq!(
+                    (final_usage.input_tokens, final_usage.output_tokens),
+                    (expected_input, 7)
+                );
+                assert_eq!(final_usage.cache_read_tokens, 1000);
+                assert_eq!(final_usage.cache_creation_tokens, 300);
+                assert_eq!(final_usage.cache_creation_1h_tokens, 500);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_before_headers_settles_blocking_allowance_to_disk() {
+        let config = BudgetConfig::default();
+        let provider = BudgetProvider::OpenAI;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("budget.json");
+        let state = HandlerState::new(
+            reqwest::Client::new(),
+            BudgetTracker::new(&config),
+            config.clone(),
+            ProxyConfig::default(),
+        )
+        .with_state_file(path.clone());
+        let response = StreamingProxyResponse {
+            status: 200,
+            headers: vec![],
+            upstream_response: hyper::Response::new("").into(),
+            state: state.clone(),
+            budget_provider: provider,
+            record_usage: true,
+            api_format: Some("openai".into()),
+            charge_estimate: StreamChargeEstimate {
+                request_model: Some("gpt-4o".into()),
+                input_bytes: 40_000,
+                reserved_output_tokens: Some(10_000),
+            },
+            cost_guard: PendingCostGuard::new(
+                state.provider_pending_counter(provider),
+                Some(state.pending_cost.clone()),
+                20,
+            )
+            .unwrap(),
+            offline_owner: None,
+            max_body: DEFAULT_MAX_BODY_BYTES,
+        };
+        let (mut writer, reader) = tokio::io::duplex(8);
+        drop(reader);
+        assert!(response.stream_to(&mut writer, false).await.is_err());
+        assert_eq!(state.pending_cost_for(provider), 0);
+        let ledger = BudgetTracker::load_from_file(&path, &config).unwrap();
+        assert_eq!(ledger.status(provider).session_spent_cents, 20);
     }
 
     #[test]

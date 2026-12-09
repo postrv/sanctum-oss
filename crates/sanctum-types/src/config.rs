@@ -368,7 +368,8 @@ pub struct SandboxConfig {
     pub backend: SandboxBackend,
     /// Fail closed (refuse to run) if the sandbox backend is not installed or fails.
     pub fail_closed: bool,
-    /// Optional named `nono` profile (e.g. `"claude-code"`). When `None`, Sanctum compiles a
+    /// Optional named `nono` profile (e.g. `"default"`, `"rust-dev"`, or an installed pack
+    /// such as `"nolabs-ai/claude"` via `nono pull`). When `None`, Sanctum compiles a
     /// strict profile automatically from the active Sanctum policy.
     pub profile: Option<String>,
     /// Extra hostnames allowed through the sandbox network boundary.

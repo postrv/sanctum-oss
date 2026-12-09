@@ -251,12 +251,17 @@ fn detect_nono() {
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
                 match version {
-                    Some(v) => println!("nono: {v} ({})", path.display()),
+                    Some(v) => println!(
+                        "nono: {v} ({}) — use `sanctum run --sandbox -- <cmd>` for kernel isolation",
+                        path.display()
+                    ),
                     None => println!("nono: found at {}", path.display()),
                 }
             }
             None => {
-                println!("nono: not found (optional — install https://nono.sh for OS sandboxing)");
+                println!(
+                    "nono: not found (optional — install via `brew install nono` or https://nono.sh, then run `nono setup --check-only`)"
+                );
             }
         }
         println!();
@@ -374,8 +379,9 @@ fn print_next_steps() {
         println!("Recommended next steps:");
         println!("  1. Start the daemon:     sanctum daemon start");
         println!("  2. Install shell hook:    eval \"$(sanctum init --shell zsh)\"");
-        println!("  3. Install Claude hooks:  sanctum hooks install claude");
+        println!("  3. Install agent hooks:   sanctum hooks install all");
         println!("  4. Run a full scan:       sanctum scan");
+        println!("  5. Run in OS sandbox:     sanctum run --sandbox -- <cmd>");
         println!();
     }
 }

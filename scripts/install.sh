@@ -10,8 +10,25 @@ set -eu
 REPO="postrv/sanctum-oss"
 INSTALL_DIR="${SANCTUM_INSTALL_DIR:-/usr/local/bin}"
 _tmpdir=""
+_install_stage=""
+_replacing_pair=0
 
 cleanup() {
+    if [ -n "$_install_stage" ]; then
+        # Both renames stay on the installation filesystem. If the CLI is
+        # still staged after the daemon was replaced, restore the old pair.
+        if [ "$_replacing_pair" = 1 ] && [ ! -e "$_install_stage/sanctum-daemon" ] && [ -e "$_install_stage/sanctum" ]; then
+            if [ -e "$_install_stage/previous-daemon" ] || [ -L "$_install_stage/previous-daemon" ]; then
+                mv -f "$_install_stage/previous-daemon" "$INSTALL_DIR/sanctum-daemon" || {
+                    echo "error: rollback failed. Recovery files are in $_install_stage" >&2
+                    return 1
+                }
+            else
+                rm -f "$INSTALL_DIR/sanctum-daemon" || return 1
+            fi
+        fi
+        rm -rf "$_install_stage"
+    fi
     if [ -n "$_tmpdir" ] && [ -d "$_tmpdir" ]; then
         rm -rf "$_tmpdir"
     fi
@@ -135,9 +152,25 @@ main() {
     fi
     echo "Checksums verified."
 
-    # Install binaries with executable permissions ONLY after verification succeeds
-    install -m 755 "${_tmpdir}/sanctum" "${INSTALL_DIR}/sanctum"
-    install -m 755 "${_tmpdir}/sanctum-daemon" "${INSTALL_DIR}/sanctum-daemon"
+    # Stage the verified pair before replacing any installed executable. The
+    # fixed staging name also serializes installers targeting the same prefix.
+    mkdir -m 700 "$INSTALL_DIR/.sanctum-install" \
+        || err "cannot stage in $INSTALL_DIR/.sanctum-install (check write access or a previous installation)"
+    _install_stage="$INSTALL_DIR/.sanctum-install"
+    for _binary in sanctum sanctum-daemon; do
+        _destination="$INSTALL_DIR/$_binary"
+        if [ -d "$_destination" ] || { [ -e "$_destination" ] && [ ! -f "$_destination" ] && [ ! -L "$_destination" ]; }; then
+            err "expected an executable file at $_destination"
+        fi
+        install -m 755 "$_tmpdir/$_binary" "$_install_stage/$_binary"
+    done
+    if [ -e "$INSTALL_DIR/sanctum-daemon" ] || [ -L "$INSTALL_DIR/sanctum-daemon" ]; then
+        cp -pP "$INSTALL_DIR/sanctum-daemon" "$_install_stage/previous-daemon"
+    fi
+    _replacing_pair=1
+    mv -f "$_install_stage/sanctum-daemon" "$INSTALL_DIR/sanctum-daemon"
+    mv -f "$_install_stage/sanctum" "$INSTALL_DIR/sanctum"
+    _replacing_pair=0
 
     echo ""
     echo "Sanctum ${_latest} installed to ${INSTALL_DIR}/"

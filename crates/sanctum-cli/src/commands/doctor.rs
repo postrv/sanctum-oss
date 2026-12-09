@@ -259,17 +259,44 @@ fn check_python() -> CheckResult {
     }
 }
 
-/// Check whether `nono` sandbox is available.
+/// Check whether `nono` sandbox is available and its kernel backend is ready.
 fn check_nono() -> CheckResult {
     crate::commands::find_in_path("nono").map_or_else(
         || {
             CheckResult::Warn(
                 "not installed (optional \u{2014} provides kernel-enforced filesystem sandboxing for `sanctum run --sandbox`). \
-                 See: https://nono.sh"
+                 Install via `brew install nono` (macOS) or https://nono.sh, then run `nono setup --check-only`"
                     .to_string(),
             )
         },
-        |path| CheckResult::Pass(path.display().to_string()),
+        |path| {
+            let version = std::process::Command::new(&path)
+                .arg("--version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|v| !v.is_empty());
+
+            let setup_ok = std::process::Command::new(&path)
+                .args(["setup", "--check-only", "--silent"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|o| o.status.success());
+
+            if setup_ok {
+                version.map_or_else(
+                    || CheckResult::Pass(format!("{} (sandbox ready)", path.display())),
+                    |v| CheckResult::Pass(format!("{v} ({}, sandbox ready)", path.display())),
+                )
+            } else {
+                let label = version.unwrap_or_else(|| path.display().to_string());
+                CheckResult::Warn(format!(
+                    "{label} found at {}, but `nono setup --check-only` did not pass — run `nono setup --check-only` to diagnose kernel sandbox support",
+                    path.display()
+                ))
+            }
+        },
     )
 }
 
@@ -383,12 +410,8 @@ mod tests {
             CheckResult::Pass(p) => assert!(!p.is_empty(), "pass should have a path"),
             CheckResult::Warn(w) => {
                 assert!(
-                    w.contains("nono.sh"),
-                    "warn should contain URL reference, got: {w}"
-                );
-                assert!(
-                    w.contains("filesystem sandboxing"),
-                    "warn should explain purpose, got: {w}"
+                    w.contains("nono.sh") || w.contains("nono setup --check-only"),
+                    "warn should contain nono guidance, got: {w}"
                 );
             }
             CheckResult::Fail(_) => panic!("nono check should never fail"),

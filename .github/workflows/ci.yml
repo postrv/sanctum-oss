@@ -131,7 +131,7 @@ jobs:
 
   kani-core:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1
@@ -142,46 +142,18 @@ jobs:
   kani-full:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Keep this list in sync with #[kani::proof] harnesses. Splitting by
-        # harness preserves coverage while avoiding one opaque long-running
-        # workspace proof job.
-        include:
-          - package: sanctum-budget
-            harness: picodollar_zero_cost_is_zero
-          - package: sanctum-budget
-            harness: picodollar_whole_units_are_exact
-          - package: sanctum-budget
-            harness: picodollar_fractional_cents_round_up
-          - package: sanctum-budget
-            harness: picodollar_fractional_microdollars_round_up
-          - package: sanctum-budget
-            harness: picodollar_saturation_boundaries
-          - package: sanctum-firewall
-            harness: shannon_entropy_never_panics
-          - package: sanctum-firewall
-            harness: glob_matches_exact_match_works
-          - package: sanctum-sentinel
-            harness: quarantine_state_transitions
-          - package: sanctum-sentinel
-            harness: validate_id_rejects_traversal
-          - package: sanctum-sentinel
-            harness: exfiltration_record_bytes_never_panics
-          - package: sanctum-sentinel
-            harness: pth_analyser_never_panics
-          - package: sanctum-sentinel
-            harness: pure_path_is_always_benign
-          - package: sanctum-sentinel
-            harness: exec_is_never_benign
+        # kani-core already checks every budget harness on this revision.
+        package: [sanctum-firewall, sanctum-sentinel]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1
         with:
           kani-version: 0.68.0
-          args: -p ${{ matrix.package }} --harness ${{ matrix.harness }} --default-unwind 10
+          args: -p ${{ matrix.package }} --default-unwind 10
 
   fuzz:
     runs-on: ubuntu-latest

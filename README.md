@@ -51,7 +51,7 @@ Actions:
 
 Install hooks and `sanctum scan --deps` check supported registry package versions against OSV, including OpenSSF malicious-package advisories. Policy can set a release cooldown, require review for install scripts, and route matching private package names to a configured registry. The scanner reads npm, Cargo, uv and Poetry lockfiles and pinned entries in requirements files. A scan exits unsuccessfully when policy blocks an entry, requires approval, or the selected lockfile cannot be audited.
 
-To use the local registry, enable `packages.registry_proxy` and `proxy.enabled`, start `sanctum proxy start` from the checkout, then launch the package manager with `sanctum run -- …`. Sanctum checks the running proxy's port and effective policy before launching. Its npm endpoint filters metadata and checks routed tarball bytes against the registry digest. Its Python endpoint filters the index and supplies SHA-256 links for pip or uv to verify when downloading from the artifact host. Alternate registries, direct URLs, and cached artifacts can follow other paths. OS egress restrictions and package-manager configuration determine which paths are reachable. The default network-blocked sandbox also blocks the local registry. A sandboxed install requires a reviewed network profile that permits the necessary connections.
+To use the local registry, enable `packages.registry_proxy` and `proxy.enabled`, start `sanctum proxy start` from the checkout, then launch the package manager with `sanctum run -- …`. Sanctum checks the running proxy's port and effective policy before launching. Its npm endpoint filters metadata and checks routed tarball bytes against the registry digest. Its Python endpoint filters the index and supplies SHA-256 links for pip or uv to verify when downloading from the artifact host. Alternate registries, direct URLs, and cached artifacts can follow other paths. OS egress restrictions and package-manager configuration determine which paths are reachable. The generated offline sandbox blocks the local registry. On macOS, enable the proxy and registry gateway with an empty sandbox host list to grant access to the verified loopback listener. Linux sandboxed launches refuse this direct port grant.
 
 Beyond existence checks, Sanctum enforces install-time safety across ecosystems:
 
@@ -283,12 +283,20 @@ Hook handlers read the effective policy locally. Some operations also consult th
 Sanctum integrates [nono.sh](https://nono.sh) as its first-class, **fail-closed** OS-kernel sandbox backend (macOS Seatbelt / Linux Landlock):
 
 ```bash
-# Grant workspace access using the configured nono profile or generated grants
-# The default policy requires nono when sandboxing is requested
+# Install nono (macOS via Homebrew, or Linux release binary from https://nono.sh)
+brew install nono
+nono setup --check-only
+
+# Grant workspace access using Sanctum's compiled policy (fails closed if nono is absent)
 sanctum run --sandbox -- claude
 ```
 
-Configure custom profiles and grants under `[sandbox]` in `~/.sanctum/config.toml`. Sanctum also runs independently without `nono` for runtime hooks, supply-chain protection, and TLS MITM proxy enforcement.
+- With the generated policy and no proxy or host grants, nono grants workspace access and blocks IP networking. Its base filesystem permissions also cover system runtime files.
+- With the proxy enabled, `sanctum run` checks the live listener's port and effective policy before launching. Sandboxed MITM clients use nono's session proxy, which forwards allowed destinations through Sanctum. The default domain list covers built-in exact provider names and configured custom hosts. Set `sandbox.allow_network_hosts` for a different list, including regional endpoints. Linux domain filtering requires user and network namespace support. With `proxy.mode = "both"`, the generated sandbox uses the MITM route unless the direct registry listener is enabled.
+- The macOS gateway and package registry use a direct loopback grant and require an empty sandbox host list. Seatbelt's port grant also permits listening on other local ports. Linux refuses these direct listener modes because its Landlock grant covers the same TCP port on every IP address. [nono 0.81.0 port grants](https://github.com/nolabs-ai/nono/blob/v0.81.0/docs/cli/usage/flags.mdx#--open-port)
+- With the proxy disabled, set `sandbox.profile = "rust-dev"` to use a named nono profile. Review its capabilities before use. Sanctum passes `--allow-cwd` to accept the profile's workspace permission.
+
+Sanctum also runs independently without `nono` for runtime hooks, supply-chain protection, and TLS MITM proxy enforcement.
 
 ## Architecture
 

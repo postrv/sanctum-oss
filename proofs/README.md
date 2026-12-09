@@ -20,7 +20,7 @@ Kani checks thirteen harnesses declared in the crate source under `#[cfg(kani)]`
 
 ## CI jobs
 
-`kani-core` runs the five budget harnesses on every CI run. `kani-full` runs individual harnesses in a matrix on manual CI dispatch and when the tag-triggered release workflow calls CI. A completed Kani job reports the harnesses verified and any failures.
+`kani-core` runs the five budget harnesses on every full CI run with a 20-minute timeout. On a tag or manual full CI run, `kani-full` checks every harness in the firewall and sentinel crates in two jobs capped at 30 minutes each. A candidate-branch push runs only the bounded native checks. A completed Kani job reports the harnesses verified and any failures.
 
 CI uses Kani 0.68.0. To run the same verifier locally, install its matching tools and select a crate or individual harness.
 

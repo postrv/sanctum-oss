@@ -36,11 +36,13 @@
 
 **Mitigation**: The Budget Controller tracks per-provider spending with session and daily limits:
 
-- **Tracking**: A `BudgetTracker` maintains per-provider spend accumulators with **sub-cent picodollar precision** (`u128`) across 12 providers (OpenAI, Anthropic, Google, xAI, DeepSeek, Groq, Mistral, Cohere, OpenRouter, Azure OpenAI, Bedrock, Custom) for session, daily, and aggregate `total_daily` caps, including prompt cache creation/read tokens, thinking/reasoning tokens, and user-supplied `custom_pricing`. Daily counters reset automatically at UTC day boundaries (including on startup load).
+- **Tracking**: A `BudgetTracker` maintains per-provider spend accumulators with **sub-cent picodollar precision** (`u128`) across 12 providers (OpenAI, Anthropic, Google, xAI, DeepSeek, Groq, Mistral, Cohere, OpenRouter, Azure OpenAI, Bedrock, Custom) for session, daily, and aggregate `total_daily` and `total_monthly` caps, including prompt cache creation/read tokens, thinking/reasoning tokens, and user-supplied `custom_pricing`. Daily and monthly counters follow UTC boundaries.
 - **Enforcement & Transparent Proxy**: `sanctum-proxy` runs a full localhost transparent TLS MITM proxy (with Name-Constrained zeroized CA) and/or HTTP gateway that enforces `CheckBudget` / `RecordUsage` via daemon IPC (with offline locked atomic fallback), glob-based `allowed_models`, sliding-window SSE secret redaction, and DNS-pinned SSRF protection.
 - **Persistence**: Tracker state (including spend, sub-cent remainders, and runtime limit updates) is persisted atomically under an exclusive `File::lock()` with unique temporary filenames and `0o600` permissions.
 
-**Residual risk**: Cost tracking relies on token-based pricing tables (overrideable via `[budgets.custom_pricing]`). Spend estimates cover traffic sent through the proxy and depend on providers reporting usage. Each in-flight request reserves $1. The provider can charge more, and a response without usable token counts can leave spend unrecorded. The proxy buffers server-sent events before redaction and delivery, so clients wait for the response to finish. Direct provider access is outside this accounting boundary, including in a sandbox whose network policy permits it.
+For supported text generation, the proxy reserves an amount based on the model, request size and output allowance. It releases SSE frames as soon as pending text can be inspected safely. If a successful stream ends without final usage, the ledger uses provider-reported counts where available. Under a blocking monetary limit it charges the admitted output allowance. Otherwise it estimates missing counts from request and observed output bytes. This also applies if the client disconnects while receiving response headers.
+
+**Residual risk.** A missing final receipt can produce a charge above actual usage. Reservations live in memory until settlement, so killing the proxy can lose an unsettled charge. Provider-managed context, tool fees, custom tariffs and traffic that bypasses the proxy can also produce a different invoice. Provider-side spending limits cover that separate boundary.
 
 ### 5. Quarantine metadata tampering
 

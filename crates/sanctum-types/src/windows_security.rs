@@ -155,14 +155,16 @@ pub fn restrict_path_to_current_user(path: &Path, access: WindowsAclAccess) -> i
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-        FILE_READ_ATTRIBUTES, FILE_TRAVERSE, WRITE_DAC,
+        FILE_READ_ATTRIBUTES, FILE_TRAVERSE, READ_CONTROL, WRITE_DAC,
     };
 
     // SetSecurityInfo propagates inheritable ACEs to existing children. It must
     // be able to inspect the DACL, enumerate the directory and traverse it.
     let handle_rights = match access {
         WindowsAclAccess::DirectoryFullControl => FILE_GENERIC_READ | FILE_TRAVERSE | WRITE_DAC,
-        WindowsAclAccess::Read | WindowsAclAccess::ReadWrite => FILE_READ_ATTRIBUTES | WRITE_DAC,
+        WindowsAclAccess::Read | WindowsAclAccess::ReadWrite => {
+            FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC
+        }
     };
     let file = std::fs::File::options()
         .read(true)

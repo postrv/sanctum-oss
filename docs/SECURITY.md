@@ -84,11 +84,11 @@ Sanctum is a security tool with elevated filesystem access. We take its own secu
 - **Workspace tests** covering all eight workspace crates (unit, integration, E2E, loom concurrency)
 - **Fuzz testing targets** for security-critical parsers (PTH file analyser, config parser) in `fuzz/fuzz_targets/`
 - **Property-based tests** using proptest (6 sentinel + 3 budget) that verify invariants such as analyser totality, determinism, quarantine roundtrip identity, pricing overflow safety, and spend monotonicity
-- **Kani bounded model checking harnesses** for core algorithms (analyser panic-freedom, path classification, exec detection, quarantine state machine, ID traversal rejection, ceiling cost overflow, Shannon entropy panic-freedom, glob exact-match correctness, exfiltration counter overflow safety) -- integrated as `#[cfg(kani)]` modules with CI enforcement
+- **Kani bounded model checking.** The thirteen harnesses cover selected arithmetic, startup-file classification and other core properties over the inputs specified in the [proof inventory](../proofs/README.md).
 
 ### Binary verification
 
-Set `SANCTUM_VERSION=v0.6.0` to select a published tag for installation, or `SANCTUM_VERSION=v0.5.0` for a binary rollback. The installer verifies the selected tag's identity. Back up state separately when changing versions.
+Set `SANCTUM_VERSION=v0.6.0` to select a published tag for installation, or `SANCTUM_VERSION=v0.5.0` for a binary rollback. The installer verifies the selected tag's identity. Back up state separately when changing versions. The installer stages both verified binaries in `.sanctum-install` under the installation directory, replaces each file by rename and restores the prior daemon if replacing the CLI fails. After a power loss or forced kill, that directory may remain. Before retrying, confirm the installer has stopped, inspect the installed pair and any `previous-daemon` backup, and move the staging directory aside. Reinstall the desired verified tag to restore a matching pair.
 
 The release workflow signs each binary, the CLI and daemon SBOMs, and the SHA-256 manifest with keyless Sigstore. Each asset has a corresponding `.sigstore.json` bundle. The installer verifies the manifest against the expected issuer and exact tag before comparing the two local binary digests. For supported historical tags, including v0.5.0, the installer can reconstruct a bundle from the detached manifest signature, certificate and Rekor entry. This path requires a cosign version that supports `bundle create`. Verification of a new release requires a successful tagged workflow run. [Sigstore blob verification](https://docs.sigstore.dev/cosign/verifying/verify/)
 

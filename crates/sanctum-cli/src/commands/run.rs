@@ -7,7 +7,7 @@ use std::process::Stdio;
 use super::hook::{attach_runtime_policies, build_package_manager_configs};
 use sanctum_firewall::hooks::claude::pre_bash_with_configs;
 use sanctum_firewall::hooks::protocol::{HookDecision, HookInput, SecretPolicyContext};
-use sanctum_types::config::SanctumConfig;
+use sanctum_types::config::{ProxyMode, SanctumConfig};
 use sanctum_types::errors::CliError;
 
 /// Wait for the daemon IPC endpoint to become reachable, polling up to 2 seconds.
@@ -22,39 +22,87 @@ fn wait_for_daemon_ready(paths: &sanctum_types::paths::WellKnownPaths) -> bool {
     false
 }
 
-/// Compile Sanctum's `[sandbox]` policy into strict `nono` CLI arguments.
-///
-/// If `config.sandbox.profile` is set, delegates to `nono run --profile <name>`.
-/// Otherwise constructs a least-privilege `nono run` invocation granting RW only
-/// to the current workspace and configured extra paths, plus explicit network hosts.
-#[must_use]
-pub fn build_nono_args(config: &SanctumConfig, cwd: &Path, command: &[String]) -> Vec<String> {
-    let mut args = vec!["run".to_owned()];
-    if let Some(ref profile) = config.sandbox.profile {
-        args.push("--profile".to_owned());
-        args.push(profile.clone());
-    } else {
-        args.push("--allow".to_owned());
-        args.push(cwd.display().to_string());
-        if config.sandbox.allow_network_hosts.is_empty() {
-            args.push("--block-net".to_owned());
+/// Build the backend command from the trusted effective policy. A direct socket
+/// grant and a domain-filtered proxy are distinct enforcement boundaries.
+fn build_nono_args(
+    config: &SanctumConfig,
+    cwd: &Path,
+    read_files: &[&Path],
+    command: &[String],
+) -> Result<Vec<String>, CliError> {
+    let sandbox = &config.sandbox;
+    let mut args = vec!["run".to_owned(), "--no-diagnostics".to_owned()];
+    if let Some(profile) = &sandbox.profile {
+        if config.proxy.enabled {
+            return Err(CliError::InvalidArgs(
+                "sandboxed proxy routing requires Sanctum's generated sandbox policy. Remove sandbox.profile to use it".to_owned(),
+            ));
         }
+        args.extend([
+            "--profile".to_owned(),
+            profile.clone(),
+            "--allow-cwd".to_owned(),
+        ]);
+    } else {
+        args.extend(["--allow".to_owned(), cwd.display().to_string()]);
     }
-    for read_path in &config.sandbox.extra_read_paths {
-        args.push("--read".to_owned());
-        args.push(read_path.clone());
+    for path in &sandbox.extra_read_paths {
+        args.extend(["--read".to_owned(), path.clone()]);
     }
-    for write_path in &config.sandbox.extra_write_paths {
-        args.push("--allow".to_owned());
-        args.push(write_path.clone());
+    for path in &sandbox.extra_write_paths {
+        args.extend(["--allow".to_owned(), path.clone()]);
     }
-    for host in &config.sandbox.allow_network_hosts {
-        args.push("--allow-domain".to_owned());
-        args.push(host.clone());
+    for path in read_files {
+        args.extend(["--read-file".to_owned(), path.display().to_string()]);
     }
+
+    let direct_proxy = config.proxy.enabled
+        && (config.proxy.mode == ProxyMode::Gateway || config.packages.registry_proxy);
+    if direct_proxy {
+        if !cfg!(target_os = "macos") || !sandbox.allow_network_hosts.is_empty() {
+            return Err(CliError::InvalidArgs(
+                "sandboxed gateway and registry listeners require macOS and an empty sandbox.allow_network_hosts. Use MITM mode without registry_proxy for domain-filtered access".to_owned(),
+            ));
+        }
+        // Seatbelt constrains the destination address as well as the port.
+        // Landlock's TCP rule grants that port on every IP.
+        args.extend([
+            "--block-net".to_owned(),
+            "--open-port".to_owned(),
+            config.proxy.listen_port.to_string(),
+        ]);
+    } else if config.proxy.enabled || !sandbox.allow_network_hosts.is_empty() {
+        if cfg!(target_os = "linux") {
+            // The host-side supervisor handles egress. Inside this namespace
+            // only nono's session proxy is reachable, even on the same TCP port.
+            args.extend(["--isolate".to_owned(), "net".to_owned()]);
+        }
+        if sandbox.allow_network_hosts.is_empty() {
+            for host in sanctum_proxy::provider::INTERCEPT_HOSTS
+                .iter()
+                .copied()
+                .chain(config.proxy.custom_hosts.keys().map(String::as_str))
+            {
+                args.extend(["--allow-domain".to_owned(), host.to_owned()]);
+            }
+        } else {
+            for host in &sandbox.allow_network_hosts {
+                args.extend(["--allow-domain".to_owned(), host.clone()]);
+            }
+        }
+        if config.proxy.enabled {
+            args.extend([
+                "--upstream-proxy".to_owned(),
+                format!("127.0.0.1:{}", config.proxy.listen_port),
+            ]);
+        }
+    } else if sandbox.profile.is_none() {
+        args.push("--block-net".to_owned());
+    }
+
     args.push("--".to_owned());
     args.extend_from_slice(command);
-    args
+    Ok(args)
 }
 
 /// Require an affirmative answer on a real terminal; a piped stdin belongs to the child.
@@ -99,13 +147,13 @@ pub fn run(sandbox: bool, command: &[String]) -> Result<(), CliError> {
         .map_err(|e| CliError::CommandFailed(format!("configuration error (fail-closed): {e}")))?;
     let config = resolved.config;
     let paths = sanctum_types::paths::WellKnownPaths::default();
-    if config.packages.registry_proxy {
-        if !config.proxy.enabled {
-            return Err(CliError::InvalidArgs(
-                "packages.registry_proxy requires proxy.enabled = true".to_owned(),
-            ));
-        }
-        super::proxy::verify_registry_proxy(&paths.data_dir, &config)?;
+    if config.packages.registry_proxy && !config.proxy.enabled {
+        return Err(CliError::InvalidArgs(
+            "packages.registry_proxy requires proxy.enabled = true".to_owned(),
+        ));
+    }
+    if config.proxy.enabled {
+        super::proxy::verify_running_proxy(&paths.data_dir, &config)?;
     }
 
     // 2. Evaluate the command through Sanctum's AI firewall BEFORE executing!
@@ -151,14 +199,27 @@ pub fn run(sandbox: bool, command: &[String]) -> Result<(), CliError> {
     // Resolve required containment before starting any background services.
     let cwd = std::env::current_dir()?;
     let sandbox = sandbox || config.profile == sanctum_types::config::SecurityProfile::Paranoid;
-    let (program, args) = if sandbox {
+    let (program, args, uses_nono) = if sandbox {
         if let Some(nono_path) = super::find_in_path("nono") {
             #[allow(clippy::print_stdout)]
             {
                 println!("Running inside fail-closed nono kernel sandbox...");
             }
-            let nono_args = build_nono_args(&config, &cwd, command);
-            (nono_path.to_string_lossy().to_string(), nono_args)
+            let ca_cert = (config.proxy.enabled && config.proxy.mode != ProxyMode::Gateway)
+                .then(|| sanctum_proxy::ca::default_cert_path(&paths.data_dir));
+            // Never promote a repository-controlled path into an independent
+            // filesystem capability. Its symlink target could change between
+            // policy resolution and nono opening the path. Workspace files
+            // are already covered by the workspace grant.
+            let mut read_files: Vec<&Path> = resolved
+                .layers
+                .iter()
+                .filter(|layer| matches!(layer.kind, "global" | "managed"))
+                .map(|layer| Path::new(&layer.source))
+                .collect();
+            read_files.extend(ca_cert.as_deref());
+            let nono_args = build_nono_args(&config, &cwd, &read_files, command)?;
+            (nono_path.to_string_lossy().to_string(), nono_args, true)
         } else {
             let must_fail_closed =
                 config.sandbox.fail_closed || config.fail_mode.on_sandbox_unavailable.is_blocking();
@@ -179,10 +240,10 @@ pub fn run(sandbox: bool, command: &[String]) -> Result<(), CliError> {
                     "Warning: --sandbox specified but nono is not installed (sandbox.fail_closed = false). Running without sandbox."
                 );
             }
-            (command[0].clone(), command[1..].to_vec())
+            (command[0].clone(), command[1..].to_vec(), false)
         }
     } else {
-        (command[0].clone(), command[1..].to_vec())
+        (command[0].clone(), command[1..].to_vec(), false)
     };
 
     // Ensure daemon is reachable (cross-platform IPC probe, works on Windows named pipes too!).
@@ -227,6 +288,15 @@ pub fn run(sandbox: bool, command: &[String]) -> Result<(), CliError> {
     // 5. Execute command with `SANCTUM_ACTIVE=1` and proxy env vars when proxy is enabled.
     let mut cmd = std::process::Command::new(&program);
     cmd.args(&args).env("SANCTUM_ACTIVE", "1");
+    if uses_nono {
+        // nono accepts capability grants and routing overrides from NONO_* as
+        // well as argv. Only the effective Sanctum policy controls this launch.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("NONO_") {
+                cmd.env_remove(name);
+            }
+        }
+    }
     if config.proxy.enabled {
         let proxy_url = format!("http://127.0.0.1:{}", config.proxy.listen_port);
         if config.proxy.mode == sanctum_types::config::ProxyMode::Gateway {
@@ -284,7 +354,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_nono_args_uses_workspace_and_policy_grants() {
+    fn build_nono_args_uses_workspace_and_policy_grants() -> Result<(), CliError> {
         let mut cfg = SanctumConfig::default();
         cfg.sandbox.extra_read_paths.push("/opt/sdk".to_owned());
         cfg.sandbox
@@ -294,8 +364,9 @@ mod tests {
         let args = build_nono_args(
             &cfg,
             Path::new("/work/repo"),
+            &[],
             &["claude".to_owned(), "--help".to_owned()],
-        );
+        )?;
         assert_eq!(args[0], "run");
         assert!(args.contains(&"--allow".to_owned()));
         assert!(args.contains(&"/work/repo".to_owned()));
@@ -304,27 +375,109 @@ mod tests {
         assert!(args.contains(&"--allow-domain".to_owned()));
         assert!(!args.contains(&"--block-net".to_owned()));
         assert!(args.contains(&"api.anthropic.com".to_owned()));
+        assert_eq!(
+            args.windows(2).any(|w| w == ["--isolate", "net"]),
+            cfg!(target_os = "linux")
+        );
         assert_eq!(&args[args.len() - 3..], &["--", "claude", "--help"]);
+        Ok(())
     }
 
     #[test]
-    fn generated_sandbox_without_network_grants_blocks_egress() {
+    fn generated_sandbox_without_network_grants_blocks_egress() -> Result<(), CliError> {
         let args = build_nono_args(
             &SanctumConfig::default(),
             Path::new("/work/repo"),
+            &[],
             &["echo".into()],
-        );
+        )?;
         assert!(args.contains(&"--block-net".into()));
+        Ok(())
     }
 
     #[test]
-    fn build_nono_args_uses_named_profile_when_configured() {
+    fn build_nono_args_uses_named_profile_when_configured() -> Result<(), CliError> {
         let mut cfg = SanctumConfig::default();
-        cfg.sandbox.profile = Some("claude-code".to_owned());
-        let args = build_nono_args(&cfg, Path::new("/work/repo"), &["claude".to_owned()]);
+        cfg.sandbox.profile = Some("rust-dev".to_owned());
+        let args = build_nono_args(&cfg, Path::new("/work/repo"), &[], &["claude".to_owned()])?;
         assert_eq!(
             args,
-            vec!["run", "--profile", "claude-code", "--", "claude"]
+            vec![
+                "run",
+                "--no-diagnostics",
+                "--profile",
+                "rust-dev",
+                "--allow-cwd",
+                "--",
+                "claude"
+            ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mediated_mitm_uses_session_proxy_without_direct_port_grants() -> Result<(), CliError> {
+        let mut cfg = SanctumConfig::default();
+        cfg.proxy.enabled = true;
+        let ca = Path::new("/home/dev/.local/share/sanctum/ca.pem");
+        let policy = Path::new("/home/dev/.sanctum/config.toml");
+        let cmd = ["agent".to_owned()];
+        let args = build_nono_args(&cfg, Path::new("/work"), &[ca, policy], &cmd)?;
+        assert!(!args.iter().any(|arg| arg == "--open-port"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--allow-domain", "api.openai.com"]));
+        assert!(args.windows(2).any(|w| w
+            == [
+                "--upstream-proxy",
+                &format!("127.0.0.1:{}", cfg.proxy.listen_port)
+            ]));
+        assert_eq!(
+            args.windows(2).any(|w| w == ["--isolate", "net"]),
+            cfg!(target_os = "linux")
+        );
+        for file in [ca, policy] {
+            assert!(args
+                .windows(2)
+                .any(|w| w[0] == "--read-file" && Path::new(&w[1]) == file));
+        }
+
+        cfg.sandbox.allow_network_hosts = vec!["api.anthropic.com".to_owned()];
+        let args = build_nono_args(&cfg, Path::new("/work"), &[], &cmd)?;
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--allow-domain", "api.anthropic.com"]));
+        assert!(!args.iter().any(|arg| arg == "api.openai.com"));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_proxy_grants_require_an_enforceable_network_boundary() -> Result<(), CliError> {
+        let mut cfg = SanctumConfig::default();
+        cfg.proxy.enabled = true;
+        cfg.sandbox.profile = Some("rust-dev".to_owned());
+        let build = |config: &SanctumConfig| {
+            build_nono_args(config, Path::new("/work"), &[], &["agent".to_owned()])
+        };
+        assert!(build(&cfg).is_err());
+        cfg.sandbox.profile = None;
+        for (mode, registry) in [(ProxyMode::Gateway, false), (ProxyMode::Both, true)] {
+            cfg.proxy.mode = mode;
+            cfg.packages.registry_proxy = registry;
+            cfg.sandbox.allow_network_hosts.clear();
+            let args = build(&cfg);
+            if cfg!(target_os = "macos") {
+                let args = args?;
+                assert!(args.iter().any(|arg| arg == "--block-net"));
+                assert!(args
+                    .windows(2)
+                    .any(|w| w == ["--open-port", &cfg.proxy.listen_port.to_string()]));
+            } else {
+                assert!(args.is_err());
+            }
+            cfg.sandbox.allow_network_hosts = vec!["api.anthropic.com".to_owned()];
+            assert!(build(&cfg).is_err());
+        }
+        Ok(())
     }
 }

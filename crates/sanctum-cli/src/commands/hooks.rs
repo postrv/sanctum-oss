@@ -444,7 +444,7 @@ fn build_cursor_hooks_json() -> serde_json::Value {
             "beforeReadFile": handler("pre-read"),
             "beforeTabFileRead": handler("pre-read"),
             "beforeMCPExecution": handler("pre-mcp"),
-            "afterMCPExecution": handler("post-bash"),
+            "afterMCPExecution": handler("post-mcp"),
             "preToolUse": [{
                 "matcher": "Write|Edit|StrReplace|MultiEdit|Delete|EditNotebook",
                 "command": hook_command("pre-write")
@@ -575,7 +575,8 @@ fn build_windsurf_hooks() -> serde_json::Value {
             "post_run_command": [{ "command": hook_command("post-bash") }],
             "pre_read_code": [{ "command": hook_command("pre-read") }],
             "pre_write_code": [{ "command": hook_command("pre-write") }],
-            "pre_mcp_tool_use": [{ "command": hook_command("pre-mcp") }]
+            "pre_mcp_tool_use": [{ "command": hook_command("pre-mcp") }],
+            "post_mcp_tool_use": [{ "command": hook_command("post-mcp") }]
         }
     })
 }
@@ -1185,6 +1186,7 @@ mod tests {
             ("afterShellExecution", "post-bash"),
             ("beforeReadFile", "pre-read"),
             ("beforeMCPExecution", "pre-mcp"),
+            ("afterMCPExecution", "post-mcp"),
         ] {
             let entries = hooks["hooks"][event].as_array().expect("event array");
             assert_eq!(entries[0]["command"], format!("sanctum hook {action}"));
@@ -1229,6 +1231,22 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn windsurf_hooks_declare_every_handler() {
+        let hooks = build_windsurf_hooks();
+        for (event, action) in [
+            ("pre_run_command", "pre-bash"),
+            ("post_run_command", "post-bash"),
+            ("pre_read_code", "pre-read"),
+            ("pre_write_code", "pre-write"),
+            ("pre_mcp_tool_use", "pre-mcp"),
+            ("post_mcp_tool_use", "post-mcp"),
+        ] {
+            let entries = hooks["hooks"][event].as_array().expect("event array");
+            assert_eq!(entries[0]["command"], format!("sanctum hook {action}"));
+        }
     }
 
     #[test]

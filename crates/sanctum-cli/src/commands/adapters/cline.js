@@ -18,7 +18,10 @@ try {
     throw new Error("Invalid Cline tool event");
   }
   const args = Object.fromEntries(Object.entries(event.parameters).map(([k, v]) => [k, decode(v)]));
-  toolCheck("cline", event.toolName, args, process.cwd(), __CLINE_POST__, event.result);
+  const cwd = Array.isArray(raw.workspaceRoots) && raw.workspaceRoots.length === 1 && typeof raw.workspaceRoots[0] === "string" && raw.workspaceRoots[0].length > 0
+    ? raw.workspaceRoots[0]
+    : process.cwd();
+  toolCheck("cline", event.toolName, args, cwd, __CLINE_POST__, event.result);
   process.stdout.write(JSON.stringify({cancel: false}));
 } catch (error) {
   process.stdout.write(JSON.stringify({cancel: true, errorMessage: String(error.message || error)}));

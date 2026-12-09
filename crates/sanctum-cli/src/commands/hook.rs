@@ -412,7 +412,16 @@ fn run_inner(action: &str, verbose: bool, client: Option<&str>) -> Result<(), (H
     }
     // Hook executables can start in the client's launch directory. Resolve policy
     // and relative paths from the workspace reported by the native event.
-    if let Some(cwd) = raw.get("cwd") {
+    let event_cwd = raw.get("cwd").or_else(|| match harness {
+        Harness::Cursor => raw
+            .get("workspace_roots")
+            .and_then(serde_json::Value::as_array)
+            .filter(|roots| roots.len() == 1)
+            .and_then(|roots| roots.first()),
+        Harness::Windsurf => raw.pointer("/tool_info/cwd"),
+        _ => None,
+    });
+    if let Some(cwd) = event_cwd {
         let path = cwd.as_str().map(std::path::Path::new);
         if !path.is_some_and(|p| p.is_absolute() && std::env::set_current_dir(p).is_ok()) {
             emit_block(harness, action, "cannot resolve hook workspace directory");

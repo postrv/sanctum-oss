@@ -285,9 +285,29 @@ fn check_nono() -> CheckResult {
                 .is_ok_and(|o| o.status.success());
 
             if setup_ok {
+                let userns_note = if cfg!(target_os = "linux")
+                    && std::fs::read_to_string(
+                        "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+                    )
+                    .is_ok_and(|v| v.trim() == "1")
+                {
+                    "; AppArmor restricts unprivileged userns — sandboxed MITM proxy needs a nono userns profile (https://nono.sh/docs/cli/features/namespace-isolation)"
+                } else {
+                    ""
+                };
                 version.map_or_else(
-                    || CheckResult::Pass(format!("{} (sandbox ready)", path.display())),
-                    |v| CheckResult::Pass(format!("{v} ({}, sandbox ready)", path.display())),
+                    || {
+                        CheckResult::Pass(format!(
+                            "{} (sandbox ready{userns_note})",
+                            path.display()
+                        ))
+                    },
+                    |v| {
+                        CheckResult::Pass(format!(
+                            "{v} ({}, sandbox ready{userns_note})",
+                            path.display()
+                        ))
+                    },
                 )
             } else {
                 let label = version.unwrap_or_else(|| path.display().to_string());

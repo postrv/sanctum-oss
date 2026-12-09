@@ -900,11 +900,13 @@ mod tests {
             message: Some("confirm force push".to_owned()),
         });
 
+        let repo = std::env::temp_dir().join("sanctum-cel-repo");
+        let repo_str = repo.display().to_string();
         let ctx = UniversalCelContext {
             scope: RuleScope::Bash,
             cmd_name: "git".to_owned(),
             cmd_args: vec!["push".to_owned(), "--force".to_owned()],
-            workspace: "/tmp/repo".to_owned(),
+            workspace: repo_str.clone(),
             ..Default::default()
         };
 
@@ -919,7 +921,7 @@ mod tests {
             package: None,
             path: None,
             tool: None,
-            repo: Some("/tmp/repo".to_owned()),
+            repo: Some(repo_str),
             expires_at: Some("2099-01-01T00:00:00Z".to_owned()),
             reason: "release branch".to_owned(),
         });

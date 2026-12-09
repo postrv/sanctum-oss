@@ -120,10 +120,12 @@ fn edit_exceptions<T>(
     let parent = path
         .parent()
         .ok_or_else(|| CliError::InvalidArgs("config path has no parent".into()))?;
-    if let Some(grandparent) = parent.parent() {
-        fs::create_dir_all(grandparent)?;
+    if !parent.exists() {
+        if let Some(grandparent) = parent.parent() {
+            fs::create_dir_all(grandparent)?;
+        }
+        sanctum_types::fs_safety::ensure_secure_dir(parent)?;
     }
-    sanctum_types::fs_safety::ensure_secure_dir(parent)?;
     // Preserve a user's config symlink and coordinate writers addressing its target.
     let target = match path.symlink_metadata() {
         Ok(_) => path.canonicalize()?,
@@ -131,14 +133,11 @@ fn edit_exceptions<T>(
         Err(e) => return Err(e.into()),
     };
     let lock_path = target.with_added_extension("lock");
-    let lock = match sanctum_types::fs_safety::safe_create_exclusive(&lock_path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            sanctum_types::fs_safety::open_regular_file(&lock_path)?
-        }
-        Err(e) => return Err(e.into()),
-    };
+    // Open with read+append access so exclusive file locks succeed on Windows
+    // (`LockFileEx` requires write access in addition to read access).
+    let lock = sanctum_types::fs_safety::safe_append_open(&lock_path)?;
     lock.lock()?;
+    sanctum_types::fs_safety::ensure_secure_dir(parent)?;
     let text = read_global_text(&target)?;
     let config = parse_global_config(&text)?;
     let mut document: DocumentMut = text

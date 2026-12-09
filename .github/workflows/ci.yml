@@ -280,6 +280,9 @@ jobs:
           archive="$RUNNER_TEMP/nono-v0.81.0-$TARGET.tar.gz"
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
             "https://github.com/nolabs-ai/nono/releases/download/v0.81.0/nono-v0.81.0-$TARGET.tar.gz" -o "$archive"
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = "1" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
           python3 scripts/test-sandbox.py "$RUNNER_TEMP/sanctum-release" "$archive"
 
   test-installer:

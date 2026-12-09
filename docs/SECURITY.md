@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| 0.5.x | Current |
+| 0.6.1 | Supported upon publication of signed release assets |
+| 0.5.x | Supported |
 | 0.4.x | Security fixes |
 | <= 0.3.x | Unsupported |
 
@@ -88,7 +89,7 @@ Sanctum is a security tool with elevated filesystem access. We take its own secu
 
 ### Binary verification
 
-Set `SANCTUM_VERSION=v0.6.0` to select a published tag for installation, or `SANCTUM_VERSION=v0.5.0` for a binary rollback. The installer verifies the selected tag's identity. Back up state separately when changing versions. The installer stages both verified binaries in `.sanctum-install` under the installation directory, replaces each file by rename and restores the prior daemon if replacing the CLI fails. After a power loss or forced kill, that directory may remain. Before retrying, confirm the installer has stopped, inspect the installed pair and any `previous-daemon` backup, and move the staging directory aside. Reinstall the desired verified tag to restore a matching pair.
+Set `SANCTUM_VERSION` to a tag with published release assets. For example, use `SANCTUM_VERSION=v0.6.1` after its signed assets are available, or `SANCTUM_VERSION=v0.5.0` for a binary rollback. The v0.6.0 tag has no published binaries. The installer verifies the selected tag's identity. Back up state separately when changing versions. The installer stages both verified binaries in `.sanctum-install` under the installation directory, replaces each file by rename and restores the prior daemon if replacing the CLI fails. After a power loss or forced kill, that directory may remain. Before retrying, confirm the installer has stopped, inspect the installed pair and any `previous-daemon` backup, and move the staging directory aside. Reinstall the desired verified tag to restore a matching pair.
 
 The release workflow signs each binary, the CLI and daemon SBOMs, and the SHA-256 manifest with keyless Sigstore. Each asset has a corresponding `.sigstore.json` bundle. The installer verifies the manifest against the expected issuer and exact tag before comparing the two local binary digests. For supported historical tags, including v0.5.0, the installer can reconstruct a bundle from the detached manifest signature, certificate and Rekor entry. This path requires a cosign version that supports `bundle create`. Verification of a new release requires a successful tagged workflow run. [Sigstore blob verification](https://docs.sigstore.dev/cosign/verifying/verify/)
 

@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### 0.6.0 candidate
+## [0.6.1]
+
+This release includes the changes since v0.5.0. The v0.6.0 tag remains at `7c2bddd`. Its workflow stopped before signing or publishing binaries.
+
+### Release highlights
 
 - Added layered policy configuration, a fail-closed sandbox launcher, client-specific agent hooks and model-visible MCP result replacement for Claude and Grok.
 - Added version-specific package advisory checks, lockfile scanning and opt-in registry routing for npm and Python clients.
@@ -15,8 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added signed release manifests, per-binary SBOMs and a verified upgrade and rollback check. The installer accepts a published tag via `SANCTUM_VERSION` and restores the prior binary pair if the second replacement fails.
 - Sandboxed MITM uses a policy-checked Sanctum upstream. Linux domain filtering requires user and network namespaces. Direct sandboxed gateway and registry access is available on macOS with an empty host list.
 - Candidate branches run bounded Windows and Linux checks. Full proofs and reproducible builds run on manual or tagged CI, and extended fuzzing is opt-in.
+- The dependency audit installs cargo-audit with its locked dependencies so the audit tool builds with the workspace's Rust 1.94.0 toolchain.
+
+When upgrading from v0.5.0, rerun `sanctum hooks install <client>` for each installed client to refresh its hook registrations.
 
 ### Security
+- Updated the optional QUIC dependencies in the workspace lockfile to resolve eight RustSec advisories. Updated `anyhow`, `rustix` and Tokio in the workspace and fuzz lockfiles to address RustSec unsoundness warnings.
 - Guarded `~/.grok/` and `~/.codex/`, which were previously unprotected: Grok CLI's `auth.json` and `config.toml` hold live OAuth tokens and API keys that any agent could read.
 - Post-tool hooks now read the tool result (`tool_response`, Grok's `toolResult`, Cursor's `output`) instead of only the tool input, so output scanning for leaked credentials and API spend actually sees command output.
 

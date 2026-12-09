@@ -1,6 +1,6 @@
 # Production readiness review
 
-**9 December 2026 · v0.6.0 release candidate.** Hosted native Windows and Ubuntu 24.04 checks passed at `5511075` ([run `48425794901`](https://github.com/postrv/sanctum-oss/actions/runs/48425794901)). The latest commit differs from `5511075` only in this report. Public release still requires merging to `main` and running the tagged `v0.6.0` Sigstore signing/upgrade release workflow (plus optional live GUI checks in Cursor, Cline, legacy Windsurf, and Windows Grok).
+**v0.6.1 release preparation.** Hosted native Windows and Ubuntu 24.04 checks passed at `5511075`. The v0.6.0 tag points to `7c2bddd`, which added the candidate results to this report. Its tagged workflow stopped before signing, upgrade/rollback and publication. The RustSec action failed while installing cargo-audit because some unlocked tool dependencies required Rust 1.95. The v0.6.1 workflow installs the audit tool with its locked dependencies on Rust 1.94.0. [Native candidate results](https://github.com/postrv/sanctum-oss/actions/runs/48425794901) · [v0.6.0 release attempt](https://github.com/postrv/sanctum-oss/actions/runs/48431786677)
 
 ## Competitive comparison
 
@@ -32,8 +32,10 @@ Sanctum serves developers who want checkout-level OS isolation, tool hooks, pack
 
 ## Local release follow-up
 
+- On 9 December 2026, cargo-audit 0.23.0 with its published lockfile built under Rust 1.94.0. The original workspace lockfile had eight advisories in optional QUIC dependencies. Both workspace and fuzz lockfiles had three unsoundness warnings. The v0.6.1 lockfiles pass `cargo audit --deny warnings` against the updated RustSec database.
+
 - Rust 1.94.0 passed 2,159 tests on ARM64 macOS and 2,160 on ARM64 Linux, including the separately run ignored tests. Formatting, strict workspace Clippy, Cargo Deny, actionlint, ShellCheck and the installer fixtures passed.
-- The optimized macOS binaries passed the Seatbelt test. Using one temporary home and checkout, the daemon started and reported the expected version at each step from the verified public v0.5.0 binaries to the local v0.6.0 build and back to v0.5.0. The tagged workflow repeats this check with signed v0.6.0 artifacts.
+- The optimized macOS binaries passed the Seatbelt test. Using one temporary home and checkout, the daemon started and reported the expected version at each step from the verified public v0.5.0 binaries to the local v0.6.0 build and back to v0.5.0.
 - In a fresh ARM64 Ubuntu 24.04.5 virtual machine, the candidate sandbox test loaded an AppArmor profile for a digest-verified, root-owned nono 0.81.0 executable. The host user-namespace restriction read `1` before and after the run. The confined process could read the workspace, while sibling-file and direct-loopback access were denied. The domain filter returned HTTP 403 for a disallowed host. The permitted TLS request verified the Sanctum certificate and received the expected HTTP 502 from the unavailable fixture upstream. Linux refused the direct gateway mode. The test removed the profile and staged executable. The guest used kernel 6.8.0-147 and reported Landlock V4.
 - The updated exception lock passed concurrent edits on macOS. Regression tests cover re-opening an existing lock, refusing a Unix FIFO, preserving a config-file symlink and rejecting a linked config directory before creating a lock. Daemon startup now limits stale Unix socket cleanup to Unix. The Windows storage code cross-checked for MSVC and the full workspace passed strict all-target Clippy for Windows GNU. Native NTFS results below apply to the preceding revision.
 - A trusted Grok CLI 1.0.70 session sent the contents of a benign test file to a loopback model when the registered executable was missing, even with `failClosed: true`. With the updated registration, the same client allowed a permitted read, preserved a policy denial and withheld the file when the executable was missing or exited with an error. The Windows handler’s argument and environment handling also passed through Grok with PowerShell on macOS. Native Windows Grok remains unqualified. The client’s bundled hook guide documents fail-open behavior for host-managed timeouts.
@@ -94,7 +96,7 @@ The Google `gemini-2.5-pro*` and `gemini-3*-pro*` tables apply tiered prompt-tok
 ## Remaining release-candidate qualification gates
 
 1. **Optional live client smoke checks.** Cursor, Cline and legacy Windsurf have compiled-hook fixture coverage, and five CLI clients passed live sessions. Before certifying those editors or native Windows Grok, observe their allow, deny and approval-required behavior in live sessions (and check Cursor's next model request for benign vs flagged MCP results).
-2. **Merge and run the tagged `v0.6.0` release workflow after release approval.** Merge `codex/release-0.6.0` into `main` and push the `v0.6.0` tag to launch the full matrix, Kani, reproducible builds, all five release targets and kernel sandbox tests. The workflow signs the binaries and SBOMs with Sigstore OIDC and verifies the signed `v0.5.0` → `v0.6.0` → `v0.5.0` upgrade and rollback before publishing.
+2. **Verify the tagged v0.6.1 release.** The workflow runs the full CI matrix, Kani, reproducible builds, all five release targets and kernel sandbox tests. Publication requires Sigstore signatures for the binaries, SBOMs and manifest, and a successful signed `v0.5.0` → `v0.6.1` → `v0.5.0` upgrade and rollback.
 
 ## Evidence required for billing and competitive claims
 

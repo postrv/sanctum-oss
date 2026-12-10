@@ -21,18 +21,31 @@ jobs:
         os: [windows-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
           toolchain: 1.94.0
-      - run: cargo test --locked --workspace --all-features --no-fail-fast
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Windows'
+        run: cargo check --locked --target x86_64-pc-windows-msvc --all-targets --all-features
+      - if: runner.os == 'Windows'
+        run: cargo test --locked --workspace --all-features
+      - name: Repeat concurrent policy edits on NTFS
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
+          foreach ($sample in 1..4) {
+            Write-Host "Concurrent edit sample $sample"
+            cargo test --locked --workspace --all-features --test e2e_hardening concurrent_exception_edits_preserve_admin_changes_and_comments -- --exact
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - if: runner.os == 'Linux'
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          cargo test --locked --workspace --all-features --no-fail-fast
           cargo test --locked --workspace --all-features -- --ignored
           cargo build --locked --workspace --bins
           archive="$RUNNER_TEMP/nono.tar.gz"

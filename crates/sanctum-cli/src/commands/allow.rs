@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sanctum_types::config::{SanctumConfig, ScopedException};
 use sanctum_types::errors::CliError;
@@ -91,24 +91,17 @@ fn io_context<'a>(
     }
 }
 
-fn read_global_text(path: &Path) -> Result<String, CliError> {
-    let canonical = match fs::canonicalize(path) {
-        Ok(path) => path,
-        Err(e)
-            if e.kind() == io::ErrorKind::NotFound
-                && matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) =>
-        {
-            return Ok(String::new())
-        }
-        Err(e) => return Err(io_context("resolve config", path)(e).into()),
+fn read_regular_text(path: &Path) -> Result<String, CliError> {
+    let file = match sanctum_types::fs_safety::open_regular_file(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(io_context("open config", path)(e).into()),
     };
     let limit = sanctum_types::policy_loader::MAX_CONFIG_SIZE;
     let mut text = String::new();
-    sanctum_types::fs_safety::open_regular_file(&canonical)
-        .map_err(io_context("open config", &canonical))?
-        .take(limit + 1)
+    file.take(limit + 1)
         .read_to_string(&mut text)
-        .map_err(io_context("read config", &canonical))?;
+        .map_err(io_context("read config", path))?;
     if text.len() as u64 > limit {
         return Err(CliError::InvalidArgs(
             "configuration exceeds size limit".into(),
@@ -123,7 +116,17 @@ fn parse_global_config(text: &str) -> Result<SanctumConfig, CliError> {
 }
 
 fn load_global_config(path: &Path) -> Result<SanctumConfig, CliError> {
-    parse_global_config(&read_global_text(path)?)
+    let target = match resolve_config_entry(path) {
+        Ok(resolved) => resolved,
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) =>
+        {
+            return parse_global_config("")
+        }
+        Err(e) => return Err(e.into()),
+    };
+    parse_global_config(&read_regular_text(&target)?)
 }
 
 fn prepare_config_dir(parent: &Path) -> io::Result<()> {
@@ -146,6 +149,78 @@ fn prepare_config_dir(parent: &Path) -> io::Result<()> {
     sanctum_types::fs_safety::ensure_secure_dir(parent)
 }
 
+/// A replaced file handle on NTFS can report a name in the volume's deletion
+/// directory. Identify the config by its parent directory and entry name.
+fn config_entry_path(path: &Path) -> io::Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "config path has no file name")
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let directory =
+        fs::canonicalize(parent).map_err(io_context("resolve config directory", parent))?;
+    Ok(directory.join(name))
+}
+
+fn lock_config_entry(entry: &Path) -> io::Result<fs::File> {
+    let lock_path = entry.with_added_extension("lock");
+    let lock = sanctum_types::fs_safety::open_lock_file(&lock_path)
+        .map_err(io_context("open config lock", &lock_path))?;
+    lock.lock()
+        .map_err(io_context("acquire config lock", &lock_path))?;
+    Ok(lock)
+}
+
+/// Follow actual links one hop at a time without opening the final file to
+/// retrieve its name. Intermediate link directories may be read-only.
+fn resolve_config_entry(path: &Path) -> io::Result<PathBuf> {
+    const MAX_SYMLINKS: usize = 63;
+    let mut next = path.to_owned();
+    for depth in 0..=MAX_SYMLINKS {
+        let entry = config_entry_path(&next)?;
+        match entry.symlink_metadata() {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let dest = entry
+                    .read_link()
+                    .map_err(io_context("read config link", &entry))?;
+                next = entry.with_file_name(dest);
+                continue;
+            }
+            Ok(metadata) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("unsupported config reparse point: {}", entry.display()),
+                        ));
+                    }
+                }
+                if !metadata.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("expected a regular config file at {}", entry.display()),
+                    ));
+                }
+            }
+            Err(e) if depth == 0 && e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_context("inspect config", &entry)(e)),
+        }
+        return Ok(entry);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "too many config symlinks while resolving {}",
+            path.display()
+        ),
+    ))
+}
+
 /// Keep a stable sibling lock across the complete read, edit and atomic replacement.
 fn edit_exceptions<T>(
     path: &Path,
@@ -155,23 +230,14 @@ fn edit_exceptions<T>(
         .parent()
         .ok_or_else(|| CliError::InvalidArgs("config path has no parent".into()))?;
     prepare_config_dir(parent).map_err(io_context("prepare config directory", parent))?;
-    // Preserve a user's config symlink and coordinate writers addressing its target.
-    let target = match path.symlink_metadata() {
-        Ok(_) => path
-            .canonicalize()
-            .map_err(io_context("resolve config", path))?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
-        Err(e) => return Err(io_context("inspect config", path)(e).into()),
-    };
-    let lock_path = target.with_added_extension("lock");
-    let lock = sanctum_types::fs_safety::open_lock_file(&lock_path)
-        .map_err(io_context("open config lock", &lock_path))?;
-    lock.lock()
-        .map_err(io_context("acquire config lock", &lock_path))?;
+    let target = resolve_config_entry(path)?;
+    let lock = lock_config_entry(&target)?;
     #[cfg(windows)]
     sanctum_types::fs_safety::ensure_secure_dir(parent)
         .map_err(io_context("secure config directory", parent))?;
-    let text = read_global_text(&target)?;
+    // Open without following links and check the opened file's type while
+    // holding the lock, even when another process replaced the directory entry.
+    let text = read_regular_text(&target)?;
     let config = parse_global_config(&text)?;
     let mut document: DocumentMut = text
         .parse()
@@ -454,6 +520,107 @@ mod tests {
         assert!(fs::read_to_string(&target)
             .unwrap()
             .starts_with("# managed config"));
+    }
+
+    #[test]
+    fn config_lock_name_belongs_to_the_directory_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let expected = dir.path().canonicalize().unwrap().join("config.toml");
+        assert_eq!(config_entry_path(&path).unwrap(), expected);
+        fs::write(&path, "old").unwrap();
+        let mut previous = fs::File::open(&path).unwrap();
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, "new").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let entry = resolve_config_entry(&path).unwrap();
+        let _guard = lock_config_entry(&entry).unwrap();
+        assert_eq!(entry, expected);
+        let contender =
+            sanctum_types::fs_safety::open_lock_file(&expected.with_added_extension("lock"))
+                .unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let mut old = String::new();
+        previous.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "old");
+        assert_eq!(fs::read_to_string(entry).unwrap(), "new");
+    }
+
+    #[cfg(any(unix, windows))]
+    fn test_file_symlink(dest: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dest, link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(dest, link) {
+            assert_eq!(e.raw_os_error(), Some(1314), "creating file symlink: {e}");
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn relative_config_links_converge_on_the_final_sibling_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("managed.toml");
+        let alias = root.join("config.toml");
+        fs::write(&target, "# policy\n").unwrap();
+        fs::create_dir(root.join("links")).unwrap();
+        if !test_file_symlink(Path::new("links/second.toml"), &alias) {
+            return;
+        }
+        assert!(test_file_symlink(
+            Path::new("../managed.toml"),
+            &root.join("links/second.toml")
+        ));
+        assert_eq!(config_entry_path(&alias).unwrap(), alias);
+        let entry = resolve_config_entry(&alias).unwrap();
+        let guard = lock_config_entry(&entry).unwrap();
+        assert_eq!(entry, target);
+        let contender =
+            sanctum_types::fs_safety::open_lock_file(&target.with_added_extension("lock")).unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        cmd_add(
+            &alias,
+            Some("review"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            "reviewed",
+        )
+        .unwrap();
+        assert!(alias.is_symlink());
+        assert!(!alias.with_added_extension("lock").exists());
+        assert!(!root.join("links/second.toml.lock").exists());
+        assert_eq!(load_global_config(&target).unwrap().exceptions.len(), 1);
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn missing_config_is_empty_but_dangling_and_cyclic_links_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.toml");
+        let second = dir.path().join("second.toml");
+        assert!(load_global_config(&first).unwrap().exceptions.is_empty());
+        if !test_file_symlink(Path::new("second.toml"), &first) {
+            return;
+        }
+        assert!(load_global_config(&first).is_err());
+        assert!(edit_exceptions(&first, |_, _| Ok(())).is_err());
+        assert!(!second.exists());
+        assert!(test_file_symlink(Path::new("first.toml"), &second));
+        assert!(load_global_config(&first).is_err());
+        assert!(edit_exceptions(&first, |_, _| Ok(())).is_err());
     }
 
     #[test]

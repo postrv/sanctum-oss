@@ -17,11 +17,11 @@ workspace = true
 [dependencies]
 shlex = "1.3"
 tempfile = { workspace = true }
-sanctum-types = { path = "../sanctum-types", version = "0.6.2" }
-sanctum-firewall = { path = "../sanctum-firewall", version = "0.6.2" }
-sanctum-budget = { path = "../sanctum-budget", version = "0.6.2" }
-sanctum-proxy = { path = "../sanctum-proxy", version = "0.6.2" }
-sanctum-sentinel = { path = "../sanctum-sentinel", version = "0.6.2" }
+sanctum-types = { path = "../sanctum-types", version = "0.6.3" }
+sanctum-firewall = { path = "../sanctum-firewall", version = "0.6.3" }
+sanctum-budget = { path = "../sanctum-budget", version = "0.6.3" }
+sanctum-proxy = { path = "../sanctum-proxy", version = "0.6.3" }
+sanctum-sentinel = { path = "../sanctum-sentinel", version = "0.6.3" }
 clap = { version = "4", features = ["derive"] }
 tokio = { workspace = true }
 serde = { workspace = true }

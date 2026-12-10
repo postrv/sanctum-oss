@@ -31,7 +31,7 @@ The installer requires cosign by default and verifies the signed release manifes
 
 ```bash
 sanctum --version
-# sanctum 0.6.2
+# sanctum 0.6.3
 ```
 
 ## Step 2: Initialise
@@ -52,7 +52,7 @@ sanctum status
 
 Expected output:
 ```
-Sanctum daemon v0.6.2
+Sanctum daemon v0.6.3
   Uptime:     0h 0m 1s
   Watchers:   2 active
   Quarantine: 0 items

@@ -11,7 +11,7 @@ description = "Core runtime integrity monitoring: .pth watcher, process lineage,
 workspace = true
 
 [dependencies]
-sanctum-types = { path = "../sanctum-types", version = "0.6.2" }
+sanctum-types = { path = "../sanctum-types", version = "0.6.3" }
 notify = "8"
 serde = { workspace = true }
 serde_json = { workspace = true }

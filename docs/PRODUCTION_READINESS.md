@@ -1,8 +1,12 @@
 # Production readiness review
 
-**v0.6.2 release preparation.** The v0.6.0 tag at `7c2bddd` stopped during cargo-audit installation. Some unlocked tool dependencies required Rust 1.95. The v0.6.1 tag at `ead5e64` passed the dependency audit with cargo-audit's locked dependencies on Rust 1.94.0. Its native Windows test then reported an access-denied error during concurrent exception edits. Neither tag published signed binaries. [v0.6.0 release attempt](https://github.com/postrv/sanctum-oss/actions/runs/48431786677) · [v0.6.1 release attempt](https://github.com/postrv/sanctum-oss/actions/runs/48432699393)
+**v0.6.3 release preparation.** The v0.6.0 tag at `7c2bddd` stopped during cargo-audit installation. Some unlocked tool dependencies required Rust 1.95. The v0.6.1 tag at `ead5e64` passed the dependency audit with cargo-audit's locked dependencies on Rust 1.94.0. Its native Windows test reported an access-denied error during concurrent exception edits. Neither tag published signed binaries. [v0.6.0 release attempt](https://github.com/postrv/sanctum-oss/actions/runs/48431786677) · [v0.6.1 release attempt](https://github.com/postrv/sanctum-oss/actions/runs/48432699393)
 
-The corrected candidate at `d4436e3` passed 2,094 tests on native Windows MSVC and 2,161 on Ubuntu 24.04. Ubuntu also passed the kernel sandbox smoke check. Windows verified a reader holding the old file open and 24 rounds of eight simultaneous exception edits. The v0.6.2 tagged workflow must separately verify signed artifacts, upgrade and rollback before publication. [Candidate checks](https://github.com/postrv/sanctum-oss/actions/runs/48434742244)
+The corrected candidate at `d4436e3` passed 2,094 tests on native Windows MSVC and 2,161 on Ubuntu 24.04. Ubuntu also passed the kernel sandbox smoke check. Windows verified a reader holding the old file open and 24 rounds of eight simultaneous exception edits. [Candidate checks](https://github.com/postrv/sanctum-oss/actions/runs/48434742244)
+
+The v0.6.2 tag at `ec8c75f` exposed a second race. While one Windows process replaced the config, another derived the lock name from an open handle to the old file. NTFS returned a path in `$Extend\$Deleted`, and creating the lock there failed with access denied. The workflow stopped before signing or publication. [v0.6.2 release attempt](https://github.com/postrv/sanctum-oss/actions/runs/48446843868)
+
+Candidate `d09a180` derives the sibling lock from the resolved parent directory and entry name, follows actual file symlinks, and reads the config from the opened file. It passed 2,097 native Windows tests using the tagged job's Rust 1.94.0 MSVC check and test commands. Four additional runs of the concurrent edit regression brought the total to 120 rounds of eight writers. The same candidate passed 2,164 Ubuntu tests and its kernel sandbox checks. [Candidate checks](https://github.com/postrv/sanctum-oss/actions/runs/48448722943)
 
 ## Competitive comparison
 
@@ -98,7 +102,7 @@ The Google `gemini-2.5-pro*` and `gemini-3*-pro*` tables apply tiered prompt-tok
 ## Remaining release-candidate qualification gates
 
 1. **Optional live client smoke checks.** Cursor, Cline and legacy Windsurf have compiled-hook fixture coverage, and five CLI clients passed live sessions. Before certifying those editors or native Windows Grok, observe their allow, deny and approval-required behavior in live sessions (and check Cursor's next model request for benign vs flagged MCP results).
-2. **Verify the tagged v0.6.2 release.** The workflow runs the full CI matrix, Kani, reproducible builds, all five release targets and kernel sandbox tests. Publication requires Sigstore signatures for the binaries, SBOMs and manifest, and a successful signed `v0.5.0` → `v0.6.2` → `v0.5.0` upgrade and rollback.
+2. **Verify the tagged v0.6.3 release.** The workflow runs the full CI matrix, Kani, reproducible builds, all five release targets and kernel sandbox tests. Publication requires Sigstore signatures for the binaries, SBOMs and manifest, and a successful signed `v0.5.0` → `v0.6.3` → `v0.5.0` upgrade and rollback.
 
 ## Evidence required for billing and competitive claims
 

@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.6.2]
+## [0.6.3]
 
-This release includes the changes since v0.5.0. The v0.6.0 and v0.6.1 tags remain at `7c2bddd` and `ead5e64`. Both workflows stopped before signing or publishing binaries.
+This release includes the changes since v0.5.0. The v0.6.0, v0.6.1 and v0.6.2 tag workflows stopped before signing or publishing binaries.
 
 ### Release highlights
 
@@ -35,7 +35,7 @@ When upgrading from v0.5.0, rerun `sanctum hooks install <client>` for each inst
 - MCP block messages name the rule that produced them (default policy, restricted path, CEL rule, built-in credential path) and how to change it.
 
 ### Fixed
-- Windows `sanctum allow add` and `revoke` can now replace the exception configuration while a reader holds the prior file open with delete sharing. Concurrent editors preserve administrative changes and comments.
+- Windows `sanctum allow add` and `revoke` can now replace the exception configuration while a reader holds the prior file open with delete sharing. Concurrent editors now lock the target directory entry by name, including when the configured path is a symlink. This preserves administrative changes and comments when readers and writers overlap.
 - The global config is read from the location it is written to: `~/.sanctum/config.toml` now resolves through one shared path resolver, instead of hooks reading the platform config directory while `status`, `doctor`, and every documented example used the dot directory. Global MCP allowlists were silently ignored by every hook.
 - A project's `.sanctum/config.toml` is merged onto the global config rather than replacing it. Any repo-local config previously discarded the user's global MCP allowlist wholesale and denied every tool on it; local values may still only tighten what the global config sets.
 - Agent working files are readable again inside otherwise-blocked agent homes: persisted tool results, session transcripts, plans, tasks, and plugin/skill assets. Credentials, settings, MCP configs, shell snapshots, and captured session environments stay blocked.

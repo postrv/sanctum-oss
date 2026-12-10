@@ -11,9 +11,9 @@ description = "Transparent HTTP proxy for LLM API budget enforcement"
 workspace = true
 
 [dependencies]
-sanctum-types = { path = "../sanctum-types", version = "0.6.1" }
-sanctum-budget = { path = "../sanctum-budget", version = "0.6.1" }
-sanctum-firewall = { path = "../sanctum-firewall", version = "0.6.1" }
+sanctum-types = { path = "../sanctum-types", version = "0.6.2" }
+sanctum-budget = { path = "../sanctum-budget", version = "0.6.2" }
+sanctum-firewall = { path = "../sanctum-firewall", version = "0.6.2" }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 base64 = { workspace = true }

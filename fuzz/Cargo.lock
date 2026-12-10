@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "sanctum-sentinel"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "hex",
  "nix",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "sanctum-types"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "getrandom 0.3.4",
  "hex",

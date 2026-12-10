@@ -1,6 +1,8 @@
 # Production readiness review
 
-**v0.6.1 release preparation.** Hosted native Windows and Ubuntu 24.04 checks passed at `5511075`. The v0.6.0 tag points to `7c2bddd`, which added the candidate results to this report. Its tagged workflow stopped before signing, upgrade/rollback and publication. The RustSec action failed while installing cargo-audit because some unlocked tool dependencies required Rust 1.95. The v0.6.1 workflow installs the audit tool with its locked dependencies on Rust 1.94.0. [Native candidate results](https://github.com/postrv/sanctum-oss/actions/runs/48425794901) · [v0.6.0 release attempt](https://github.com/postrv/sanctum-oss/actions/runs/48431786677)
+**v0.6.2 release preparation.** The v0.6.0 tag at `7c2bddd` stopped during cargo-audit installation. Some unlocked tool dependencies required Rust 1.95. The v0.6.1 tag at `ead5e64` passed the dependency audit with cargo-audit's locked dependencies on Rust 1.94.0. Its native Windows test then reported an access-denied error during concurrent exception edits. Neither tag published signed binaries. [v0.6.0 release attempt](https://github.com/postrv/sanctum-oss/actions/runs/48431786677) · [v0.6.1 release attempt](https://github.com/postrv/sanctum-oss/actions/runs/48432699393)
+
+The corrected candidate at `d4436e3` passed 2,094 tests on native Windows MSVC and 2,161 on Ubuntu 24.04. Ubuntu also passed the kernel sandbox smoke check. Windows verified a reader holding the old file open and 24 rounds of eight simultaneous exception edits. The v0.6.2 tagged workflow must separately verify signed artifacts, upgrade and rollback before publication. [Candidate checks](https://github.com/postrv/sanctum-oss/actions/runs/48434742244)
 
 ## Competitive comparison
 
@@ -96,7 +98,7 @@ The Google `gemini-2.5-pro*` and `gemini-3*-pro*` tables apply tiered prompt-tok
 ## Remaining release-candidate qualification gates
 
 1. **Optional live client smoke checks.** Cursor, Cline and legacy Windsurf have compiled-hook fixture coverage, and five CLI clients passed live sessions. Before certifying those editors or native Windows Grok, observe their allow, deny and approval-required behavior in live sessions (and check Cursor's next model request for benign vs flagged MCP results).
-2. **Verify the tagged v0.6.1 release.** The workflow runs the full CI matrix, Kani, reproducible builds, all five release targets and kernel sandbox tests. Publication requires Sigstore signatures for the binaries, SBOMs and manifest, and a successful signed `v0.5.0` → `v0.6.1` → `v0.5.0` upgrade and rollback.
+2. **Verify the tagged v0.6.2 release.** The workflow runs the full CI matrix, Kani, reproducible builds, all five release targets and kernel sandbox tests. Publication requires Sigstore signatures for the binaries, SBOMs and manifest, and a successful signed `v0.5.0` → `v0.6.2` → `v0.5.0` upgrade and rollback.
 
 ## Evidence required for billing and competitive claims
 

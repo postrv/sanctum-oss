@@ -9,8 +9,8 @@ description = "AI firewall with credential redaction and hook handlers for Sanct
 
 [dependencies]
 glob = "0.3"
-sanctum-types = { path = "../sanctum-types", version = "0.6.1" }
-sanctum-sentinel = { path = "../sanctum-sentinel", version = "0.6.1" }
+sanctum-types = { path = "../sanctum-types", version = "0.6.2" }
+sanctum-sentinel = { path = "../sanctum-sentinel", version = "0.6.2" }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
